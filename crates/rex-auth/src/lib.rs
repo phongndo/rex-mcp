@@ -1,6 +1,7 @@
 //! Single-user OAuth 2.1 Authorization Server, T3-style pairing codes, and scoped Bearer tokens.
 
 mod http_routes;
+pub mod outbound;
 mod store;
 
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ pub use http_routes::{
 };
 pub use store::{
     AuthError, AuthStore, IssuedPairingCode, IssuedToken, OAuthClient, OAuthTokenPair, TokenKind,
-    TokenSummary, sha256_hex, verify_pkce_s256,
+    TokenSummary, VerifiedCredential, sha256_hex, verify_pkce_s256,
 };
 
 /// Default state path for auth store (`$XDG_STATE_HOME/rex-mcp/auth.json` or `~/.local/state/rex-mcp/auth.json`).

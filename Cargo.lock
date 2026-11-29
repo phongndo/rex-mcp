@@ -959,6 +959,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonc-parser"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ecded084f9b9a718d39668a42657c32253663d1f6afb3fbb9134f0305f73f48"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1401,10 +1410,13 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "hex",
+ "hmac",
  "http",
  "http-body-util",
  "rand 0.9.5",
+ "reqwest",
  "rex-policy",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1414,6 +1426,7 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+ "tracing",
  "url",
  "uuid",
 ]
@@ -1453,15 +1466,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "jsonc-parser",
  "rex-auth",
  "rex-client",
  "rex-mcp-server",
  "rex-policy",
+ "rustix",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "toml_edit",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -1472,6 +1487,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "hex",
  "hmac",
  "http",
@@ -1487,6 +1503,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tracing",

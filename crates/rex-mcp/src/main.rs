@@ -408,7 +408,7 @@ async fn main() -> Result<()> {
                 TokenCommand::List { auth_store } => {
                     let store_path = auth_store.unwrap_or_else(default_auth_store_path);
                     let store = AuthStore::open(&store_path)?;
-                    let list = store.list_tokens();
+                    let list = store.list_tokens()?;
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 }
                 TokenCommand::Revoke { id, auth_store } => {
@@ -434,7 +434,8 @@ async fn main() -> Result<()> {
             };
             let store_path = auth_store.unwrap_or_else(default_auth_store_path);
             let token_count = AuthStore::open(&store_path)
-                .map(|s| s.list_tokens().len())
+                .and_then(|s| s.list_tokens())
+                .map(|tokens| tokens.len())
                 .unwrap_or(0);
             println!(
                 "{}",

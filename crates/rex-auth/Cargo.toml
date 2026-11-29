@@ -10,9 +10,15 @@ description = "Single-user OAuth 2.1 IdP (PKCE, RFC 9728/8707, DCR/CIMD), pairin
 axum.workspace = true
 base64.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
 rand.workspace = true
 rex-policy.workspace = true
+rustix.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,6 +30,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
-tempfile.workspace = true
-tokio.workspace = true
 tower.workspace = true

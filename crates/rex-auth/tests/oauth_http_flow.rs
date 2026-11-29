@@ -21,7 +21,11 @@ async fn oauth21_full_http_pkce_pairing_narrowing_and_rotation() {
     let dir = tempfile::tempdir().unwrap();
     let store = AuthStore::open(dir.path().join("auth.json")).unwrap();
     let cfg = OAuthConfig::from_public_base("https://devbox.tailnet.ts.net");
-    let app = oauth_router(cfg.clone(), store.clone());
+    // The CLI and the daemon open this path independently.
+    let app = oauth_router(
+        cfg.clone(),
+        AuthStore::open(dir.path().join("auth.json")).unwrap(),
+    );
 
     // 1. RFC 9728 Protected Resource Metadata
     let res = app
@@ -225,6 +229,7 @@ async fn oauth21_full_http_pkce_pairing_narrowing_and_rotation() {
     // 7. Refresh token rotation works once and rejects replay
     let refresh_form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_id)
         .append_pair("refresh_token", refresh_token)
         .append_pair("resource", &cfg.resource_url)
         .finish();
@@ -243,6 +248,10 @@ async fn oauth21_full_http_pkce_pairing_narrowing_and_rotation() {
         .unwrap();
     assert_eq!(rotated.status(), StatusCode::OK);
 
+    let rotated_body = rotated.into_body().collect().await.unwrap().to_bytes();
+    let rotated_tokens: Value = serde_json::from_slice(&rotated_body).unwrap();
+    let access = rotated_tokens["access_token"].as_str().unwrap();
+    store.verify_bearer(access, None).unwrap();
     let replay = app
         .oneshot(
             Request::builder()
@@ -255,4 +264,124 @@ async fn oauth21_full_http_pkce_pairing_narrowing_and_rotation() {
         .await
         .unwrap();
     assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert!(store.verify_bearer(access, None).is_err());
+}
+
+#[tokio::test]
+async fn requested_sandbox_intersects_hosts_ownership_prefixes_and_scopes() {
+    use rex_policy::{
+        ActionRequest, AuditLogger, HostRule, OwnershipRegistry, PolicyEngine, SessionRule,
+    };
+    let mut custom = GrantPolicy::from_preset(Preset::ReadOnly);
+    custom.hosts = HostRule::AllowList {
+        hosts: ["local".to_owned(), "builder".to_owned()].into(),
+    };
+    custom.sessions = SessionRule::AllowPrefixes {
+        prefixes: vec!["work-".into()],
+    };
+    let mut custom_expected = GrantPolicy::from_preset(Preset::Sandboxed);
+    custom_expected.scopes = custom.scopes.clone();
+    custom_expected.sessions = SessionRule::OwnedWithPrefixes {
+        prefixes: vec!["work-".into()],
+    };
+
+    let mut remote_only = GrantPolicy::from_preset(Preset::Operator);
+    remote_only.hosts = HostRule::AllowList {
+        hosts: ["builder".into()].into(),
+    };
+    let mut no_hosts = GrantPolicy::from_preset(Preset::Sandboxed);
+    no_hosts.hosts = HostRule::AllowList {
+        hosts: Default::default(),
+    };
+
+    for (cap, expected) in [
+        (
+            GrantPolicy::from_preset(Preset::Full),
+            GrantPolicy::from_preset(Preset::Sandboxed),
+        ),
+        (
+            GrantPolicy::from_preset(Preset::Operator),
+            GrantPolicy::from_preset(Preset::Sandboxed),
+        ),
+        (custom, custom_expected),
+        (remote_only, no_hosts),
+    ] {
+        let store = AuthStore::in_memory();
+        let app = oauth_router(
+            OAuthConfig::from_public_base("https://rex.example"),
+            store.clone(),
+        );
+        let redirect = "https://client.example/oauth";
+        let invalid_redirect = "invalid URI";
+        let client = store
+            .register_client("app".into(), vec![redirect.into()])
+            .unwrap();
+        let pair = store
+            .create_pairing_code(None, Preset::Full, cap, Duration::from_secs(60))
+            .unwrap();
+        let verifier = "x".repeat(64);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let consent = |return_to: &str| {
+            let form = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("client_id", &client.client_id)
+                .append_pair("redirect_uri", return_to)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("pairing_code", &pair.code)
+                .append_pair("preset", "sandboxed")
+                .finish();
+            Request::post("/oauth/authorize")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(consent(invalid_redirect))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = app.clone().oneshot(consent(redirect)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let callback =
+            url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let code = callback.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+        let tokens = store
+            .exchange_auth_code(&code, &client.client_id, redirect, &verifier, None)
+            .unwrap();
+        let principal = store.verify_bearer(&tokens.access_token, None).unwrap();
+        assert_eq!(principal.policy, expected);
+        assert_eq!(
+            app.oneshot(consent(redirect)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        if matches!(
+            principal.policy.sessions,
+            SessionRule::OwnedWithPrefixes { .. }
+        ) {
+            let ownership = OwnershipRegistry::new();
+            ownership.record_session(&principal.id, "local", "mine");
+            let engine = PolicyEngine::new(ownership, AuditLogger::noop());
+            let can_read = |sid, label| {
+                engine
+                    .authorize(
+                        &principal,
+                        &ActionRequest {
+                            operation: "sessions_view",
+                            required_scope: Scope::RexRead,
+                            is_mutation: false,
+                            host: "local",
+                            session_id: Some(sid),
+                            session_label: Some(label),
+                            block_id: None,
+                        },
+                    )
+                    .is_ok()
+            };
+            assert!(can_read("mine", "work-ci"));
+            assert!(!can_read("mine", "personal"));
+            assert!(!can_read("other", "work-ci"));
+        }
+    }
 }

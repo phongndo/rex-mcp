@@ -1,11 +1,14 @@
+use crate::outbound::{CheckedResolver, is_blocked_ip};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Form, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rex_policy::{GrantPolicy, Preset, Scope};
+use rex_policy::{Preset, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -41,6 +44,8 @@ impl OAuthConfig {
 struct OAuthState {
     config: OAuthConfig,
     store: AuthStore,
+    metadata_http: reqwest::Client,
+    metadata_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn www_authenticate_unauthorized(config: &OAuthConfig) -> String {
@@ -60,7 +65,21 @@ pub fn www_authenticate_insufficient_scope(config: &OAuthConfig, scope: Scope) -
 
 /// Builds the RFC 9728 / RFC 8414 / RFC 7591 / OAuth 2.1 PKCE router mounted beside `/mcp`.
 pub fn oauth_router(config: OAuthConfig, store: AuthStore) -> Router {
-    let state = OAuthState { config, store };
+    let metadata_http = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .dns_resolver(Arc::new(CheckedResolver::new(Vec::new())))
+        .build()
+        .expect("static HTTP config");
+    let state = OAuthState {
+        config,
+        store,
+        metadata_http,
+        metadata_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+    };
     Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
@@ -80,6 +99,7 @@ pub fn oauth_router(config: OAuthConfig, store: AuthStore) -> Router {
             get(authorize_page).post(authorize_submit),
         )
         .route("/oauth/token", post(token_exchange))
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
         .with_state(state)
 }
 
@@ -135,7 +155,8 @@ async fn register_client(
         .unwrap_or_else(|| "MCP Client".to_owned());
     let client = state
         .store
-        .register_client(name, req.redirect_uris)
+        .run_blocking(move |store| store.register_client(name, req.redirect_uris))
+        .await
         .map_err(oauth_error)?;
     Ok((
         StatusCode::CREATED,
@@ -161,6 +182,76 @@ struct AuthorizeQuery {
     resource: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ClientMetadata {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+}
+
+impl OAuthState {
+    async fn client_name(&self, id: &str, redirect: &str) -> Result<String, AuthError> {
+        crate::store::validate_redirect_uri(redirect)?;
+        if !id.starts_with("https://") {
+            let id = id.to_owned();
+            let redirect = redirect.to_owned();
+            return self
+                .store
+                .run_blocking(move |s| s.validate_client(&id, &redirect))
+                .await;
+        }
+        let invalid = || AuthError::InvalidRequest("invalid OAuth client metadata document".into());
+        let url = url::Url::parse(id).map_err(|_| invalid())?;
+        if id.len() > 2048
+            || url.path() == "/"
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.host_str().is_none_or(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse()
+                    .is_ok_and(is_blocked_ip)
+            })
+        {
+            return Err(invalid());
+        }
+        let _slot = self
+            .metadata_slots
+            .try_acquire()
+            .map_err(|_| AuthError::InvalidRequest("metadata lookup busy".into()))?;
+        let mut response = self
+            .metadata_http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| invalid())?;
+        if !response.status().is_success() {
+            return Err(invalid());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+            if chunk.len() > 16 * 1024 - body.len() {
+                return Err(invalid());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let doc: ClientMetadata = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        doc.verified_name(id, redirect)
+    }
+}
+
+impl ClientMetadata {
+    fn verified_name(self, id: &str, redirect: &str) -> Result<String, AuthError> {
+        crate::store::validate_metadata(&self.client_name, &self.redirect_uris)?;
+        if self.client_id != id || !self.redirect_uris.iter().any(|uri| uri == redirect) {
+            return Err(AuthError::InvalidRequest(
+                "OAuth client or redirect does not match its metadata".into(),
+            ));
+        }
+        Ok(self.client_name)
+    }
+}
+
 async fn authorize_page(
     State(state): State<OAuthState>,
     Query(q): Query<AuthorizeQuery>,
@@ -172,8 +263,8 @@ async fn authorize_page(
         ));
     }
     let client_name = state
-        .store
-        .validate_client(&q.client_id, &q.redirect_uri)
+        .client_name(&q.client_id, &q.redirect_uri)
+        .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let html = format!(
@@ -187,6 +278,8 @@ button{{background:#238636;border:none;font-weight:600;cursor:pointer}}code{{bac
 <body>
   <h1>Approve <code>rex-mcp</code></h1>
   <p><strong>Client:</strong> {client}</p>
+  <p>Client ID <code>{client_id}</code></p>
+  <p>Redirect to <code>{redirect_uri}</code></p>
   <p>Run <code>rex-mcp pair</code> on your host to generate a one-time pairing code, then pick the permission level to grant.</p>
   <form method="post" action="/oauth/authorize">
     <input type="hidden" name="client_id" value="{client_id}">
@@ -234,51 +327,42 @@ async fn authorize_submit(
     State(state): State<OAuthState>,
     Form(form): Form<AuthorizeForm>,
 ) -> Response {
-    let client_name = match state
-        .store
-        .validate_client(&form.client_id, &form.redirect_uri)
-    {
-        Ok(n) => n,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    let name = match state.client_name(&form.client_id, &form.redirect_uri).await {
+        Ok(name) => name,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     };
-    let (_pair_label, cap_policy) = match state.store.consume_pairing_code(&form.pairing_code) {
-        Ok(v) => v,
-        Err(e) => return (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
-    };
+    tokio::task::spawn_blocking(move || submit_consent(state, form, name))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
 
-    let chosen_preset = Preset::from_str(&form.preset).unwrap_or(Preset::ReadOnly);
-    let chosen_policy = GrantPolicy::from_preset(chosen_preset);
-    // Intersect chosen scopes with the pairing code's cap so browser form can only narrow, never escalate.
-    let effective = GrantPolicy {
-        scopes: chosen_policy
-            .scopes
-            .intersection(&cap_policy.scopes)
-            .copied()
-            .collect(),
-        hosts: cap_policy.hosts,
-        sessions: cap_policy.sessions,
-        allow_read_unowned: chosen_policy.allow_read_unowned && cap_policy.allow_read_unowned,
-    };
-
-    let resource = if form.resource.is_empty() {
-        Some(state.config.resource_url.clone())
-    } else {
-        Some(form.resource)
-    };
-    let code = match state.store.create_auth_code(
-        form.client_id,
-        client_name,
-        form.redirect_uri.clone(),
-        form.code_challenge,
-        resource,
-        effective,
-    ) {
-        Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-
+fn submit_consent(state: OAuthState, form: AuthorizeForm, name: String) -> Response {
     let Ok(mut url) = url::Url::parse(&form.redirect_uri) else {
         return (StatusCode::BAD_REQUEST, "invalid redirect_uri").into_response();
+    };
+    let preset = Preset::from_str(&form.preset).unwrap_or(Preset::ReadOnly);
+    let resource = if form.resource.is_empty() {
+        state.config.resource_url
+    } else {
+        form.resource
+    };
+    let code = match state.store.approve_pairing(
+        &form.pairing_code,
+        preset,
+        (form.client_id, name),
+        form.redirect_uri,
+        form.code_challenge,
+        Some(resource),
+    ) {
+        Ok(code) => code,
+        Err(err) => {
+            let status = match &err {
+                AuthError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+                AuthError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return (status, err.to_string()).into_response();
+        }
     };
     {
         let mut pairs = url.query_pairs_mut();
@@ -311,40 +395,36 @@ async fn token_exchange(
     State(state): State<OAuthState>,
     Form(form): Form<TokenForm>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let pair = match form.grant_type.as_str() {
-        "authorization_code" => state
-            .store
-            .exchange_auth_code(
+    let pair = state
+        .store
+        .run_blocking(move |store| match form.grant_type.as_str() {
+            "authorization_code" => store.exchange_auth_code(
                 form.code.as_deref().unwrap_or(""),
                 form.client_id.as_deref().unwrap_or(""),
                 form.redirect_uri.as_deref().unwrap_or(""),
                 form.code_verifier.as_deref().unwrap_or(""),
                 form.resource.as_deref(),
-            )
-            .map_err(oauth_error)?,
-        "refresh_token" => state
-            .store
-            .exchange_refresh_token(
+            ),
+            "refresh_token" => store.rotate_refresh(
                 form.refresh_token.as_deref().unwrap_or(""),
+                Some(
+                    form.client_id
+                        .as_deref()
+                        .ok_or_else(|| AuthError::InvalidRequest("missing client_id".into()))?,
+                ),
                 form.resource.as_deref(),
-            )
-            .map_err(oauth_error)?,
-        other => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "unsupported_grant_type",
-                    "error_description": format!("unsupported grant_type `{other}`"),
-                })),
-            ));
-        }
-    };
+            ),
+            other => Err(AuthError::UnsupportedGrantType(other.to_owned())),
+        })
+        .await
+        .map_err(oauth_error)?;
     Ok(Json(serde_json::to_value(pair).unwrap()))
 }
 
 fn oauth_error(err: AuthError) -> (StatusCode, Json<serde_json::Value>) {
     let (status, code) = match &err {
         AuthError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        AuthError::UnsupportedGrantType(_) => (StatusCode::BAD_REQUEST, "unsupported_grant_type"),
         AuthError::InvalidGrant(_) => (StatusCode::BAD_REQUEST, "invalid_grant"),
         AuthError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
@@ -365,4 +445,31 @@ fn escape_html(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cimd_binds_both_identity_and_callback() {
+        let id = "https://client.example/metadata.json";
+        let callback = "https://client.example/callback";
+        let doc = || ClientMetadata {
+            client_id: id.into(),
+            client_name: "Test client".into(),
+            redirect_uris: vec![callback.into()],
+        };
+        assert_eq!(doc().verified_name(id, callback).unwrap(), "Test client");
+        assert!(
+            doc()
+                .verified_name("https://other.example/client.json", callback)
+                .is_err()
+        );
+        assert!(
+            doc()
+                .verified_name(id, "https://client.example/other")
+                .is_err()
+        );
+    }
 }
