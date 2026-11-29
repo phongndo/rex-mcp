@@ -58,19 +58,33 @@ fn unauthorized_response(oauth: &OAuthConfig) -> Response {
     res
 }
 
-/// Starts the authenticated Streamable HTTP + OAuth 2.1 MCP server.
-pub async fn serve_http(
-    bind: SocketAddr,
+/// Builds the complete Streamable HTTP + OAuth 2.1 Axum [`Router`] (reusable in tests).
+pub fn build_http_app(
     oauth_config: OAuthConfig,
     auth_store: AuthStore,
     handler: RexMcpHandler,
-) -> anyhow::Result<()> {
-    let ct = CancellationToken::new();
-    let handler_factory = handler.clone();
+    ct: CancellationToken,
+) -> Router {
+    let mut http_cfg = StreamableHttpServerConfig::default().with_cancellation_token(ct);
+    if let Ok(parsed) = url::Url::parse(&oauth_config.public_base_url)
+        && let Some(host) = parsed.host_str()
+    {
+        if !http_cfg.allowed_hosts.iter().any(|h| h == host) {
+            http_cfg.allowed_hosts.push(host.to_owned());
+        }
+        if let Some(port) = parsed.port() {
+            let authority = format!("{host}:{port}");
+            if !http_cfg.allowed_hosts.iter().any(|h| h == &authority) {
+                http_cfg.allowed_hosts.push(authority);
+            }
+        }
+    }
+
+    let handler_factory = handler;
     let mcp_service = StreamableHttpService::new(
         move || Ok(handler_factory.clone()),
         Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default().with_cancellation_token(ct.child_token()),
+        http_cfg,
     );
 
     let auth_state = AuthMiddlewareState {
@@ -86,7 +100,19 @@ pub async fn serve_http(
                 require_bearer_auth,
             ));
 
-    let app = oauth_router(oauth_config.clone(), auth_store).merge(mcp_router);
+    oauth_router(oauth_config, auth_store).merge(mcp_router)
+}
+
+/// Starts the authenticated Streamable HTTP + OAuth 2.1 MCP server.
+pub async fn serve_http(
+    bind: SocketAddr,
+    oauth_config: OAuthConfig,
+    auth_store: AuthStore,
+    handler: RexMcpHandler,
+) -> anyhow::Result<()> {
+    let ct = CancellationToken::new();
+    let webhooks = handler.webhooks().clone();
+    let app = build_http_app(oauth_config.clone(), auth_store, handler, ct.child_token());
 
     tracing::info!(
         %bind,
@@ -98,6 +124,7 @@ pub async fn serve_http(
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            webhooks.shutdown_all().await;
             ct.cancel();
         })
         .await?;

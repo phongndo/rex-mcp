@@ -3,12 +3,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rex_client::{AmbientContext, OutputPattern, RexError, RexRuntimePool};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use rex_client::{AmbientContext, OutputPattern, RexError, RexPasteFile, RexRuntimePool};
 use rex_codemode::ToolDispatcher;
 use rex_policy::{ActionRequest, PolicyEngine, Principal};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{OperationKind, OperationSpec, describe_operation, search_operations};
+use crate::webhooks::{DEFAULT_WEBHOOK_TTL_SECS, SubscribeRequest, WebhookBroker};
 
 /// Policy-enforced Rex dispatcher shared by `--mode=tools` and `rex-codemode` (`djs-embed`).
 #[derive(Clone)]
@@ -18,6 +21,7 @@ pub struct RexDispatcher {
     policy: PolicyEngine,
     principal: Principal,
     ambient: AmbientContext,
+    webhooks: WebhookBroker,
 }
 
 impl RexDispatcher {
@@ -27,6 +31,7 @@ impl RexDispatcher {
         policy: PolicyEngine,
         principal: Principal,
         ambient: AmbientContext,
+        webhooks: WebhookBroker,
     ) -> Self {
         Self {
             pool,
@@ -34,6 +39,7 @@ impl RexDispatcher {
             policy,
             principal,
             ambient,
+            webhooks,
         }
     }
 
@@ -136,11 +142,63 @@ impl RexDispatcher {
             )
             .map_err(|denied| format!("PolicyDenied: {denied}"))?;
 
+        if op.name == "webhooks_list" {
+            let subs = self.webhooks.list(&self.principal.id).await;
+            return Ok(json!({ "webhooks": subs }));
+        }
+        if op.name == "webhooks_unsubscribe" {
+            let id = req_str(&obj, "id", "id")?;
+            let removed = self.webhooks.unsubscribe(&self.principal.id, id).await?;
+            return Ok(json!({ "unsubscribed": removed, "id": id }));
+        }
+
         let client = self
             .pool
             .client_for(Some(host))
             .await
             .map_err(|e| e.to_string())?;
+
+        if op.name == "webhooks_subscribe" {
+            let url = req_str(&obj, "url", "url")?.to_owned();
+            let events: Vec<String> = obj
+                .get("events")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sid = session_id.map(str::to_owned);
+            let bid = block_id.map(str::to_owned);
+            let secret = obj.get("secret").and_then(Value::as_str).map(str::to_owned);
+            let ttl_secs = obj
+                .get("ttlSec")
+                .or_else(|| obj.get("ttl_sec"))
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_WEBHOOK_TTL_SECS);
+            let once = obj.get("once").and_then(Value::as_bool).unwrap_or(false);
+            let resp = self
+                .webhooks
+                .subscribe(
+                    self.principal.clone(),
+                    self.policy.clone(),
+                    client,
+                    host.to_owned(),
+                    SubscribeRequest {
+                        url,
+                        events,
+                        session_id: sid,
+                        block_id: bid,
+                        secret,
+                        ttl_secs,
+                        once,
+                    },
+                )
+                .await?;
+            return serde_json::to_value(resp).map_err(|e| e.to_string());
+        }
 
         match op.kind {
             OperationKind::ControlMethod(method) => {
@@ -196,9 +254,10 @@ impl RexDispatcher {
                         "initial_windows".to_owned(),
                         json!([{
                             "layout": {
-                                "type": "block",
-                                "flavor": "com.superlogical.terminal.shell",
-                                "options": { "cwd": cwd }
+                                "block": {
+                                    "flavor": "com.superlogical.terminal.shell",
+                                    "options": { "cwd": cwd }
+                                }
                             }
                         }]),
                     );
@@ -239,7 +298,6 @@ impl RexDispatcher {
                         opts.insert("command".to_owned(), cmd.clone());
                     }
                     let mut block = json!({
-                        "type": "block",
                         "flavor": "com.superlogical.terminal.shell",
                     });
                     if let Some(label) = obj.get("label").and_then(Value::as_str) {
@@ -248,7 +306,7 @@ impl RexDispatcher {
                     if !opts.is_empty() {
                         block["options"] = Value::Object(opts);
                     }
-                    block
+                    json!({ "block": block })
                 };
                 let mut payload = json!({
                     "session_id": sid,
@@ -399,6 +457,104 @@ impl RexDispatcher {
                     .map_err(|e| e.to_string())?;
                 Ok(Value::String(content))
             }
+            "terminals_readFile" => {
+                let sid = req_str(obj, "sessionId", "session_id")?;
+                let bid = req_str(obj, "blockId", "block_id")?;
+                let path = req_str(obj, "path", "path")?;
+                let encoding = obj
+                    .get("encoding")
+                    .and_then(Value::as_str)
+                    .unwrap_or("utf8");
+                if encoding != "utf8" && encoding != "base64" {
+                    return Err(format!(
+                        "RexInvalidInput: encoding `{encoding}` must be \"utf8\" or \"base64\""
+                    ));
+                }
+                let max_bytes = obj
+                    .get("maxBytes")
+                    .or_else(|| obj.get("max_bytes"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(64 * 1024 * 1024) as usize);
+                let if_none_match = obj
+                    .get("ifNoneMatch")
+                    .or_else(|| obj.get("if_none_match"))
+                    .and_then(Value::as_str);
+
+                let downloaded = client
+                    .read_file(sid, bid, path, if_none_match, max_bytes, None, timeout)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                if downloaded.not_modified {
+                    return Ok(json!({
+                        "info": downloaded.info,
+                        "notModified": true,
+                    }));
+                }
+
+                let bytes_read = downloaded.bytes.len();
+                let content = if encoding == "base64" {
+                    BASE64_STANDARD.encode(&downloaded.bytes)
+                } else {
+                    String::from_utf8(downloaded.bytes).map_err(|_| {
+                        "RexInvalidInput: file is binary or invalid UTF-8; retry with encoding \"base64\"".to_owned()
+                    })?
+                };
+                Ok(json!({
+                    "info": downloaded.info,
+                    "notModified": false,
+                    "encoding": encoding,
+                    "bytesRead": bytes_read,
+                    "content": content,
+                }))
+            }
+            "terminals_pasteFiles" => {
+                let sid = req_str(obj, "sessionId", "session_id")?;
+                let bid = req_str(obj, "blockId", "block_id")?;
+                let raw_files = obj
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .ok_or_else(|| "RexInvalidInput: missing non-empty `files` array".to_owned())?;
+
+                let mut files = Vec::with_capacity(raw_files.len());
+                for (idx, item) in raw_files.iter().enumerate() {
+                    let entry = item.as_object().ok_or_else(|| {
+                        format!("RexInvalidInput: files[{idx}] must be an object")
+                    })?;
+                    let name = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            format!("RexInvalidInput: files[{idx}] missing non-empty `name`")
+                        })?
+                        .to_owned();
+                    let text = entry.get("text").and_then(Value::as_str);
+                    let b64 = entry.get("base64").and_then(Value::as_str);
+                    let bytes = match (text, b64) {
+                        (Some(t), None) => t.as_bytes().to_vec(),
+                        (None, Some(b)) => BASE64_STANDARD.decode(b).map_err(|e| {
+                            format!("RexInvalidInput: files[{idx}] invalid base64: {e}")
+                        })?,
+                        _ => {
+                            return Err(format!(
+                                "RexInvalidInput: files[{idx}] must specify exactly one of `text` or `base64`"
+                            ));
+                        }
+                    };
+                    files.push(RexPasteFile { name, bytes });
+                }
+
+                let total_bytes = client
+                    .paste_files(sid, bid, &files, None, timeout)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "pasted": files.len(),
+                    "totalBytes": total_bytes,
+                }))
+            }
             "events_waitFor" => {
                 let ev_type = obj.get("type").and_then(Value::as_str);
                 let sid = obj
@@ -473,7 +629,13 @@ fn req_str<'a>(obj: &'a Map<String, Value>, camel: &str, snake: &str) -> Result<
 
 fn req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, String> {
     obj.get(key)
-        .and_then(Value::as_u64)
+        .and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                    .map(|f| f as u64)
+            })
+        })
         .ok_or_else(|| format!("RexInvalidInput: missing required non-negative integer `{key}`"))
 }
 

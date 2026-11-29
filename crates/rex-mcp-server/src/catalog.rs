@@ -544,6 +544,51 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             ),
         },
         OperationSpec {
+            name: "terminals_readFile",
+            namespace: "terminals",
+            description: "Download a regular file from a terminal's machine via rex.data.bytes.v1 (supports relative paths, ~, ifNoneMatch, maxBytes, utf8/base64).",
+            scope: Scope::RexFiles,
+            is_mutation: false,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                block_target_props(json!({
+                    "path": { "type": "string", "description": "File path (relative to terminal cwd, ~, or absolute)." },
+                    "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Response encoding (default \"utf8\")." },
+                    "maxBytes": { "type": "integer", "minimum": 1, "description": "Maximum download size in bytes (default 1048576)." },
+                    "ifNoneMatch": { "type": "string", "description": "Cached file version from a prior readFile response." }
+                })),
+                &["sessionId", "blockId", "path"],
+            ),
+        },
+        OperationSpec {
+            name: "terminals_pasteFiles",
+            namespace: "terminals",
+            description: "Upload one or more files via rex.data.bytes.v1 so Rex stores them and types their shell-escaped paths into the terminal.",
+            scope: Scope::RexWrite,
+            is_mutation: true,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                block_target_props(json!({
+                    "files": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "File basename." },
+                                "text": { "type": "string", "description": "UTF-8 file content (mutually exclusive with base64)." },
+                                "base64": { "type": "string", "description": "Standard base64 file bytes (mutually exclusive with text)." }
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                })),
+                &["sessionId", "blockId", "files"],
+            ),
+        },
+        OperationSpec {
             name: "terminals_clear",
             namespace: "terminals",
             description: "Clear a terminal's screen and scrollback.",
@@ -563,7 +608,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             kind: OperationKind::BlockMethod("reset"),
             input_schema: obj_schema(block_target_props(json!({})), &["sessionId", "blockId"]),
         },
-        // --- Events, Targets, Hosts, Clients, Server, Creators ---
+        // --- Events, Webhooks, Targets, Hosts, Clients, Server, Creators ---
         OperationSpec {
             name: "events_waitFor",
             namespace: "events",
@@ -580,6 +625,54 @@ pub fn build_catalog() -> Vec<OperationSpec> {
                     "timeoutMs": { "type": "number", "minimum": 0 }
                 }),
                 &["timeoutMs"],
+            ),
+        },
+        OperationSpec {
+            name: "webhooks_subscribe",
+            namespace: "webhooks",
+            description: "Subscribe an HTTPS webhook lease (HMAC-SHA256 signed via X-Rex-Signature-256) to receive Rex events like child_exited or program_status without polling.",
+            scope: Scope::RexRead,
+            is_mutation: false,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                json!({
+                    "url": { "type": "string", "description": "HTTPS webhook URL (non-public hosts blocked unless allowlisted by server admin)." },
+                    "events": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Event names to forward (default [\"child_exited\", \"program_status\", \"block_closed\"], or [\"*\"])."
+                    },
+                    "sessionId": { "type": "string", "description": "Optional session filter; automatically attached." },
+                    "blockId": { "type": "string", "description": "Optional block filter." },
+                    "secret": { "type": "string", "minLength": 16, "description": "Optional HMAC-SHA256 signing secret (auto-generated if omitted)." },
+                    "ttlSec": { "type": "integer", "minimum": 30, "maximum": 3600, "description": "Lease duration in seconds (default 900, max 3600)." },
+                    "once": { "type": "boolean", "description": "Auto-unsubscribe after the first successful delivery (default false)." }
+                }),
+                &["url"],
+            ),
+        },
+        OperationSpec {
+            name: "webhooks_list",
+            namespace: "webhooks",
+            description: "List your active Rex event webhook leases (never returns signing secrets).",
+            scope: Scope::RexRead,
+            is_mutation: false,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(json!({}), &[]),
+        },
+        OperationSpec {
+            name: "webhooks_unsubscribe",
+            namespace: "webhooks",
+            description: "Cancel and remove one of your active Rex event webhook leases by id.",
+            scope: Scope::RexRead,
+            is_mutation: false,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                json!({ "id": { "type": "string", "description": "Webhook subscription ID (wh_...)." } }),
+                &["id"],
             ),
         },
         OperationSpec {

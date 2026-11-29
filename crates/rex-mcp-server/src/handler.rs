@@ -7,8 +7,8 @@ use rex_codemode::{CodeModeEngine, CodeModeLimits, DjsCodeModeEngine};
 use rex_policy::{PolicyEngine, Principal};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 
 use crate::catalog::{OperationSpec, REX_INSTRUCTIONS, build_catalog};
 use crate::dispatch::RexDispatcher;
+use crate::webhooks::WebhookBroker;
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExposureMode {
@@ -34,6 +37,7 @@ pub struct RexMcpHandler {
     default_principal: Principal,
     ambient: AmbientContext,
     codemode: Arc<dyn CodeModeEngine>,
+    webhooks: WebhookBroker,
 }
 
 impl RexMcpHandler {
@@ -52,7 +56,17 @@ impl RexMcpHandler {
             default_principal,
             ambient,
             codemode: Arc::new(DjsCodeModeEngine::new()),
+            webhooks: WebhookBroker::default(),
         }
+    }
+
+    pub fn with_webhooks(mut self, webhooks: WebhookBroker) -> Self {
+        self.webhooks = webhooks;
+        self
+    }
+
+    pub fn webhooks(&self) -> &WebhookBroker {
+        &self.webhooks
     }
 
     fn principal_from_context(&self, ctx: &RequestContext<RoleServer>) -> Principal {
@@ -70,6 +84,7 @@ impl RexMcpHandler {
             self.policy.clone(),
             principal,
             self.ambient.clone(),
+            self.webhooks.clone(),
         )
     }
 
@@ -135,6 +150,7 @@ impl ServerHandler for RexMcpHandler {
         let dispatcher = self.dispatcher_for(principal);
         let args = Value::Object(request.arguments.unwrap_or_default());
         let name = request.name.as_ref();
+        let _heartbeat = start_progress_heartbeat(&context, name);
 
         let result: Result<Value, String> = match name {
             "rex_search" => Ok(dispatcher.run_search(args).await),
@@ -202,6 +218,62 @@ impl ServerHandler for RexMcpHandler {
         };
         Ok(call_result.into())
     }
+}
+
+fn is_long_running_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "rex_execute"
+            | "rex_terminals_waitForOutput"
+            | "rex_terminals_waitForQuiet"
+            | "rex_terminals_waitForExit"
+            | "rex_events_waitFor"
+    )
+}
+
+struct HeartbeatGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn start_progress_heartbeat(
+    context: &RequestContext<RoleServer>,
+    tool_name: &str,
+) -> HeartbeatGuard {
+    if !is_long_running_tool(tool_name) {
+        return HeartbeatGuard(None);
+    }
+    let Some(token) = context.meta.get_progress_token() else {
+        return HeartbeatGuard(None);
+    };
+    let peer = context.peer.clone();
+    let ct = context.ct.child_token();
+    let op = tool_name.to_owned();
+    let handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+        // Skip immediate tick so quick calls do not emit spurious progress notifications.
+        interval.tick().await;
+        let mut step = 0.0_f64;
+        loop {
+            tokio::select! {
+                _ = ct.cancelled() => break,
+                _ = interval.tick() => {
+                    step += 1.0;
+                    let params = ProgressNotificationParam::new(token.clone(), step)
+                        .with_message(format!("still running {op}"));
+                    if peer.notify_progress(params).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    HeartbeatGuard(Some(handle))
 }
 
 fn json_object(value: Value) -> Arc<JsonObject> {

@@ -4,13 +4,15 @@ pub mod catalog;
 pub mod dispatch;
 pub mod handler;
 pub mod http;
+pub mod webhooks;
 
 pub use catalog::{
     OperationSpec, REX_INSTRUCTIONS, build_catalog, describe_operation, search_operations,
 };
 pub use dispatch::RexDispatcher;
 pub use handler::{ExposureMode, RexMcpHandler};
-pub use http::serve_http;
+pub use http::{build_http_app, serve_http};
+pub use webhooks::{WebhookBroker, WebhookConfig};
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
