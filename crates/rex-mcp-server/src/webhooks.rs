@@ -1,31 +1,34 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hmac::{Hmac, Mac};
-use rex_client::{RexEventMessage, RexHostClient};
+use rex_auth::VerifiedCredential;
+use rex_client::{RexControl, RexEventMessage, RexEventView, RexHostClient};
 use rex_policy::{PolicyEngine, Principal, SessionRule};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sha2::Sha256;
-use tokio::sync::Mutex;
+use serde_json::value::RawValue;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-type HmacSha256 = Hmac<Sha256>;
+use crate::webhook_delivery::{build_webhook_client, deliver_webhook};
+pub use crate::webhook_delivery::{is_blocked_ip, sign_webhook_body, validate_webhook_url};
 
 pub const DEFAULT_WEBHOOK_TTL_SECS: u64 = 900;
 pub const MIN_WEBHOOK_TTL_SECS: u64 = 30;
 pub const MAX_WEBHOOK_TTL_SECS: u64 = 3600;
 pub const DEFAULT_MAX_WEBHOOKS_PER_PRINCIPAL: usize = 16;
 pub const DEFAULT_WEBHOOK_POST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LEASES: usize = 256;
+const QUEUE_DEPTH: usize = 8;
+const MAX_CONCURRENT_POSTS: usize = 16;
+const QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FILTERS: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct WebhookConfig {
-    /// Hostnames or IPs explicitly permitted for non-HTTPS or private/loopback webhook delivery.
     pub allowed_hosts: Vec<String>,
     pub max_per_principal: usize,
     pub max_ttl: Duration,
@@ -43,15 +46,25 @@ impl Default for WebhookConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubscribeRequest {
     pub url: String,
+    #[serde(default)]
     pub events: Vec<String>,
+    #[serde(alias = "session_id")]
     pub session_id: Option<String>,
+    #[serde(alias = "block_id")]
     pub block_id: Option<String>,
     pub secret: Option<String>,
+    #[serde(rename = "ttlSec", alias = "ttl_sec", default = "default_ttl")]
     pub ttl_secs: u64,
+    #[serde(default)]
     pub once: bool,
+}
+
+fn default_ttl() -> u64 {
+    DEFAULT_WEBHOOK_TTL_SECS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,52 +81,154 @@ pub struct WebhookSummary {
     pub once: bool,
     pub expires_at_epoch_sec: u64,
     pub deliveries: u64,
+    /// Matching events dropped because a delivery queue or its shared byte budget was full.
+    #[serde(default)]
+    pub dropped: u64,
+    /// Times the feed had to resynchronize after a disconnect or receiver overrun.
+    #[serde(default)]
+    pub interruptions: u64,
+    #[serde(default)]
+    pub failed_deliveries: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeResponse {
     pub subscription: WebhookSummary,
-    /// Returned once on creation so the receiver can verify `X-Rex-Signature-256`.
     pub signing_secret: String,
 }
 
-struct ActiveSubscription {
-    id: String,
-    principal_id: String,
-    url: String,
-    host: String,
-    session_id: Option<String>,
-    block_id: Option<String>,
-    events: Vec<String>,
-    once: bool,
-    expires_at_epoch_sec: u64,
-    deliveries: Arc<AtomicU64>,
+struct Lease {
+    active: bool,
+    bytes: Arc<Semaphore>,
+    principal: Principal,
+    policy: PolicyEngine,
+    summary: WebhookSummary,
+    tx: Option<mpsc::Sender<QueuedEvent>>,
     cancel: CancellationToken,
+    finished: watch::Receiver<bool>,
 }
 
-impl ActiveSubscription {
-    fn summary(&self) -> WebhookSummary {
-        WebhookSummary {
-            id: self.id.clone(),
-            url: self.url.clone(),
-            host: self.host.clone(),
-            session_id: self.session_id.clone(),
-            block_id: self.block_id.clone(),
-            events: self.events.clone(),
-            once: self.once,
-            expires_at_epoch_sec: self.expires_at_epoch_sec,
-            deliveries: self.deliveries.load(Ordering::Relaxed),
+impl Lease {
+    fn accepts(&self, ev: &RexEventView<'_>, labels: &HashMap<String, String>) -> Option<&str> {
+        let s = &self.summary;
+        if !self.active
+            || s.session_id
+                .as_deref()
+                .is_some_and(|sid| ev.session_id != Some(sid))
+            || s.block_id
+                .as_deref()
+                .is_some_and(|bid| ev.block_id != Some(bid))
+            || !self.can_observe(&self.principal, ev.session_id, labels)
+        {
+            return None;
         }
+        s.events
+            .iter()
+            .find(|want| {
+                want.as_str() == "*"
+                    || [ev.name, ev.event_type, ev.envelope_type].contains(&want.as_str())
+                    || (want.as_str() == "program_status"
+                        && matches!(ev.name, "program_status_changed" | "program_status_removed"))
+            })
+            .map(String::as_str)
+    }
+
+    fn manageable(
+        &self,
+        id: &str,
+        caller: Option<&Principal>,
+        host: Option<&str>,
+        labels: &HashMap<String, String>,
+    ) -> bool {
+        let caller = caller.unwrap_or(&self.principal);
+        if self.principal.id != id
+            || !caller.policy.hosts.allows(&self.summary.host)
+            || host.is_some_and(|h| h != self.summary.host)
+        {
+            return false;
+        }
+        match self.summary.session_id.as_deref() {
+            Some(sid) if labels.contains_key(sid) => self.can_observe(caller, Some(sid), labels),
+            Some(_) if caller.policy == self.principal.policy => true,
+            Some(_) => false,
+            None => {
+                caller.policy.sessions == SessionRule::All
+                    || (caller.policy.sessions == self.principal.policy.sessions
+                        && (caller.policy.allow_read_unowned
+                            || !self.principal.policy.allow_read_unowned))
+            }
+        }
+    }
+
+    fn can_observe(
+        &self,
+        principal: &Principal,
+        session: Option<&str>,
+        labels: &HashMap<String, String>,
+    ) -> bool {
+        let rule = &principal.policy.sessions;
+        let matches_label = rule.prefixes().is_none_or(|prefixes| {
+            session
+                .and_then(|sid| labels.get(sid))
+                .is_some_and(|label| prefixes.iter().any(|prefix| label.starts_with(prefix)))
+        });
+        matches_label
+            && (!rule.requires_ownership()
+                || principal.policy.allow_read_unowned
+                || session.is_some_and(|sid| {
+                    self.policy
+                        .ownership()
+                        .owns_session(&principal.id, &self.summary.host, sid)
+                }))
     }
 }
 
-/// Manages time-bounded, HMAC-signed, SSRF-hardened Rex event webhook leases for always-on agents.
+struct EventBody {
+    raw: Box<RawValue>,
+    session_id: Option<String>,
+    session_destroyed: bool,
+    _budget: OwnedSemaphorePermit,
+}
+
+struct QueuedEvent {
+    seq: u64,
+    _principal_bytes: OwnedSemaphorePermit,
+    event_type: String,
+    body: Arc<EventBody>,
+}
+
+#[derive(Clone)]
+enum FeedStatus {
+    Connecting,
+    Ready,
+    Failed(String),
+}
+
+struct Feed {
+    cancel: CancellationToken,
+    ready: watch::Sender<FeedStatus>,
+    labels: HashMap<String, String>,
+    leases: HashMap<String, Lease>,
+}
+
+#[derive(Default)]
+struct Registry {
+    feeds: HashMap<String, Feed>,
+    total: usize,
+}
+
 #[derive(Clone)]
 pub struct WebhookBroker {
     config: Arc<WebhookConfig>,
     http: reqwest::Client,
-    subs: Arc<Mutex<HashMap<String, ActiveSubscription>>>,
+    registry: Arc<Mutex<Registry>>,
+    queue_budget: Arc<Semaphore>,
+    send_budget: Arc<Semaphore>,
+    posts: Arc<Semaphore>,
+    principal_posts: crate::PrincipalLimits,
+    principal_bytes: crate::PrincipalLimits,
+    shutdown: CancellationToken,
 }
 
 impl Default for WebhookBroker {
@@ -124,20 +239,19 @@ impl Default for WebhookBroker {
 
 impl WebhookBroker {
     pub fn new(config: WebhookConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(config.post_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("rex-mcp/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("reqwest client builds with static TLS config");
         Self {
+            http: build_webhook_client(&config),
             config: Arc::new(config),
-            http,
-            subs: Arc::new(Mutex::new(HashMap::new())),
+            registry: Arc::new(Mutex::new(Registry::default())),
+            queue_budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
+            send_budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
+            principal_posts: Default::default(),
+            principal_bytes: Default::default(),
+            posts: Arc::new(Semaphore::new(MAX_CONCURRENT_POSTS)),
+            shutdown: CancellationToken::new(),
         }
     }
 
-    /// Registers a new webhook lease and spawns its background Rex event watcher.
     pub async fn subscribe(
         &self,
         principal: Principal,
@@ -146,642 +260,633 @@ impl WebhookBroker {
         host: String,
         req: SubscribeRequest,
     ) -> Result<SubscribeResponse, String> {
-        let parsed_url = validate_webhook_url(&req.url, &self.config.allowed_hosts)?;
-        let host_str = parsed_url
-            .host_str()
-            .ok_or_else(|| "RexInvalidInput: webhook URL missing host".to_owned())?
-            .to_owned();
-        let host_explicitly_allowed = is_host_allowlisted(&host_str, &self.config.allowed_hosts);
+        self.subscribe_with_credential(principal, policy, client, host, req, None)
+            .await
+    }
 
-        let ttl_secs = req.ttl_secs.clamp(
-            MIN_WEBHOOK_TTL_SECS,
-            self.config.max_ttl.as_secs().max(MIN_WEBHOOK_TTL_SECS),
-        );
-        let now_sec = epoch_secs();
-        let expires_at_epoch_sec = now_sec.saturating_add(ttl_secs);
-
+    pub(crate) async fn subscribe_with_credential(
+        &self,
+        principal: Principal,
+        policy: PolicyEngine,
+        client: Arc<RexHostClient>,
+        host: String,
+        req: SubscribeRequest,
+        credential: Option<VerifiedCredential>,
+    ) -> Result<SubscribeResponse, String> {
+        if req.url.len() > 8192
+            || req
+                .session_id
+                .iter()
+                .chain(&req.block_id)
+                .any(|id| id.is_empty() || id.len() > 256)
+        {
+            return Err("RexInvalidInput: invalid webhook URL or target length".into());
+        }
+        let principal = credential
+            .as_ref()
+            .map(|c| c.principal.clone())
+            .unwrap_or(principal);
+        let url = validate_webhook_url(&req.url, &self.config.allowed_hosts)?;
+        if !principal.policy.hosts.allows(&host) {
+            return Err("PolicyDenied: host denied".into());
+        }
         let events = if req.events.is_empty() {
-            vec![
-                "child_exited".to_owned(),
-                "program_status".to_owned(),
-                "block_closed".to_owned(),
+            [
+                "child_exited",
+                "program_status_changed",
+                "program_status_removed",
+                "block_closed",
             ]
+            .map(String::from)
+            .to_vec()
         } else {
             req.events
         };
-
-        let signing_secret = match req.secret {
-            Some(s) if s.len() >= 16 => s,
+        if events.len() > MAX_FILTERS || events.iter().any(|e| e.is_empty() || e.len() > 256) {
+            return Err("RexInvalidInput: invalid webhook event filters".into());
+        }
+        let secret = match req.secret {
+            Some(s) if (16..=4096).contains(&s.len()) => s,
             Some(_) => {
-                return Err(
-                    "RexInvalidInput: webhook `secret` must be at least 16 characters".to_owned(),
-                );
+                return Err("RexInvalidInput: webhook secret must contain 16 to 4096 bytes".into());
             }
             None => format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
         };
-
-        // Ensure control connection & session attachment before registering the lease.
-        if let Some(ref sid) = req.session_id {
-            client
-                .control()
-                .ensure_attached(sid)
-                .await
-                .map_err(|e| e.to_string())?;
-        } else {
-            let _ = client.connect().await.map_err(|e| e.to_string())?;
+        let ttl = req
+            .ttl_secs
+            .clamp(MIN_WEBHOOK_TTL_SECS, MAX_WEBHOOK_TTL_SECS)
+            .min(self.config.max_ttl.as_secs());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let mut expiry = now + Duration::from_secs(ttl);
+        if let Some(exp) = credential.as_ref().and_then(|c| c.expires_at_unix) {
+            expiry = expiry.min(Duration::from_secs(exp.max(0) as u64));
         }
-
-        let sub_id = format!("wh_{}", Uuid::new_v4().simple());
-        let cancel = CancellationToken::new();
-        let deliveries = Arc::new(AtomicU64::new(0));
-
-        let active = ActiveSubscription {
-            id: sub_id.clone(),
-            principal_id: principal.id.clone(),
-            url: parsed_url.to_string(),
+        if expiry <= now {
+            return Err("PolicyDenied: credential expired".into());
+        }
+        let deadline = Instant::now() + (expiry - now);
+        let id = format!("wh_{}", Uuid::new_v4().simple());
+        let summary = WebhookSummary {
+            id: id.clone(),
+            url: url.to_string(),
             host: host.clone(),
-            session_id: req.session_id.clone(),
-            block_id: req.block_id.clone(),
-            events: events.clone(),
+            session_id: req.session_id,
+            block_id: req.block_id,
+            events,
             once: req.once,
-            expires_at_epoch_sec,
-            deliveries: deliveries.clone(),
-            cancel: cancel.clone(),
+            expires_at_epoch_sec: expiry.as_secs(),
+            deliveries: 0,
+            dropped: 0,
+            interruptions: 0,
+            failed_deliveries: 0,
         };
-        let summary = active.summary();
-
-        {
-            let mut map = self.subs.lock().await;
-            prune_expired(&mut map, now_sec);
-            let count = map
-                .values()
-                .filter(|s| s.principal_id == principal.id)
-                .count();
-            if count >= self.config.max_per_principal {
-                return Err(format!(
-                    "RexRefused: principal already holds {} active webhooks (limit {})",
-                    count, self.config.max_per_principal
-                ));
+        let post_slots = self.principal_posts.slots(&principal.id, 4);
+        let cancel = self.shutdown.child_token();
+        let registering = cancel.clone().drop_guard();
+        let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+        let (finished_tx, finished) = watch::channel(false);
+        let mut ready = {
+            let mut reg = self.registry.lock().unwrap();
+            if self.shutdown.is_cancelled() {
+                return Err("RexRefused: server is stopping".into());
             }
-            map.insert(sub_id.clone(), active);
-        }
-
-        let broker = self.clone();
-        let mut rx = client.control().subscribe_events();
-        let lease_duration = Duration::from_secs(ttl_secs);
-        let filter_events = events;
-        let filter_session = req.session_id;
-        let filter_block = req.block_id;
-        let once = req.once;
-        let delivery_secret = signing_secret.clone();
-
-        tokio::spawn(async move {
-            let sleep = tokio::time::sleep(lease_duration);
-            tokio::pin!(sleep);
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = &mut sleep => break,
-                    recv = rx.recv() => {
-                        let ev = match recv {
-                            Ok(ev) => ev,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        };
-                        let Some(matched_type) = match_event(
-                            &ev,
-                            &filter_events,
-                            filter_session.as_deref(),
-                            filter_block.as_deref(),
-                        ) else {
-                            continue;
-                        };
-                        if !principal_can_observe_event(&principal, &policy, &host, &ev) {
-                            continue;
-                        }
-
-                        let delivery_id = Uuid::new_v4().to_string();
-                        let body = json!({
-                            "subscriptionId": sub_id,
-                            "deliveryId": delivery_id,
-                            "host": host,
-                            "eventType": matched_type,
-                            "seq": ev.seq,
-                            "timestampEpochSec": epoch_secs(),
-                            "event": ev.payload,
-                        });
-                        let raw_body = match serde_json::to_vec(&body) {
-                            Ok(b) => b,
-                            Err(_) => continue,
-                        };
-
-                        if deliver_webhook(
-                            &broker.http,
-                            &parsed_url,
-                            host_explicitly_allowed,
-                            &sub_id,
-                            &delivery_id,
-                            &matched_type,
-                            &delivery_secret,
-                            raw_body,
-                        )
-                        .await
-                        {
-                            deliveries.fetch_add(1, Ordering::Relaxed);
-                            if once {
-                                break;
-                            }
-                        }
-                    }
+            if reg.total >= MAX_LEASES
+                || reg
+                    .feeds
+                    .values()
+                    .flat_map(|f| f.leases.values())
+                    .filter(|s| s.principal.id == principal.id)
+                    .count()
+                    >= self.config.max_per_principal
+            {
+                return Err("RexRefused: active webhook limit reached".into());
+            }
+            reg.total += 1;
+            let feed = reg.feeds.entry(host.clone()).or_insert_with(|| {
+                let feed_cancel = self.shutdown.child_token();
+                let (ready, _) = watch::channel(FeedStatus::Connecting);
+                let broker = self.clone();
+                let host = host.clone();
+                let stopped = feed_cancel.clone();
+                tokio::spawn(async move {
+                    broker.watch_host(host, client, stopped).await;
+                });
+                Feed {
+                    cancel: feed_cancel,
+                    ready,
+                    labels: HashMap::new(),
+                    leases: HashMap::new(),
                 }
+            });
+            feed.leases.insert(
+                id.clone(),
+                Lease {
+                    bytes: self.principal_bytes.slots(&principal.id, QUEUE_BYTES / 2),
+                    active: false,
+                    principal,
+                    policy,
+                    summary: summary.clone(),
+                    tx: Some(tx),
+                    cancel: cancel.clone(),
+                    finished,
+                },
+            );
+            feed.ready.subscribe()
+        };
+        let broker = self.clone();
+        let worker_id = id.clone();
+        let worker_host = host.clone();
+        let worker_cancel = cancel.clone();
+        let worker_secret = secret.clone();
+        let active_credential = credential.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = worker_cancel.cancelled() => (),
+                _ = tokio::time::sleep_until(deadline) => (),
+                _ = async {
+                    let Some(c) = credential.as_ref() else { return std::future::pending().await; };
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        if !c.is_active().await { return; }
+                    }
+                } => (),
+                _ = broker.deliver_events(&worker_host, &worker_id, &url, worker_secret, credential.as_ref(), req.once, post_slots, rx) => (),
             }
-            broker.subs.lock().await.remove(&sub_id);
+            broker.remove(&worker_host, &worker_id);
+            finished_tx.send_replace(true);
+            worker_cancel.cancel();
         });
-
+        loop {
+            let status = ready.borrow_and_update().clone();
+            match status {
+                FeedStatus::Ready => break,
+                FeedStatus::Failed(e) => return Err(e),
+                FeedStatus::Connecting => {}
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("RexRefused: webhook registration expired or cancelled".into()),
+                res = ready.changed() => if res.is_err() { return Err("RexConnectionLost: event feed closed".into()) },
+            }
+        }
+        if let Some(credential) = &active_credential
+            && !credential.is_active().await
+        {
+            return Err("PolicyDenied: credential is no longer active".into());
+        }
+        {
+            let mut reg = self.registry.lock().unwrap();
+            let feed = reg
+                .feeds
+                .get_mut(&host)
+                .ok_or("RexConnectionLost: event feed closed")?;
+            let lease = feed.leases.get_mut(&id).ok_or("RexRefused: lease ended")?;
+            if let Some(sid) = summary.session_id.as_deref()
+                && (!feed.labels.contains_key(sid)
+                    || !lease.can_observe(&lease.principal, Some(sid), &feed.labels))
+            {
+                return Err("PolicyDenied: session unavailable".into());
+            }
+            if !matches!(*feed.ready.borrow(), FeedStatus::Ready) {
+                return Err(
+                    "RexConnectionLost: event feed disconnected during registration".into(),
+                );
+            }
+            lease.active = true;
+        }
+        registering.disarm();
         Ok(SubscribeResponse {
             subscription: summary,
-            signing_secret,
+            signing_secret: secret,
         })
     }
 
-    /// Lists active webhook leases belonging only to `principal_id` (secrets are never returned).
+    async fn watch_host(
+        &self,
+        host: String,
+        client: Arc<RexHostClient>,
+        cancel: CancellationToken,
+    ) {
+        let mut established = false;
+        let mut backoff = Duration::from_millis(100);
+        loop {
+            // Each connection has its own sequence, receiver and authoritative session snapshot.
+            let control = RexControl::for_event_feed(client.control().config().clone());
+            let mut events = control.subscribe_events();
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = control.attach_event_feed() => res,
+            };
+            match result {
+                Ok((snapshot_seq, labels)) => {
+                    {
+                        let mut reg = self.registry.lock().unwrap();
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let Some(feed) = reg.feeds.get_mut(&host) else {
+                            return;
+                        };
+                        for lease in feed.leases.values() {
+                            if lease.active
+                                && lease
+                                    .summary
+                                    .session_id
+                                    .as_ref()
+                                    .is_some_and(|id| !labels.contains_key(id))
+                            {
+                                lease.cancel.cancel();
+                            }
+                        }
+                        feed.labels = labels;
+                        feed.ready.send_replace(FeedStatus::Ready);
+                    }
+                    established = true;
+                    backoff = Duration::from_millis(100);
+                    let disconnected = control.disconnected();
+                    tokio::pin!(disconnected);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            result = events.recv() => match result {
+                                Ok(ev) if ev.seq > snapshot_seq => self.route(&host, &cancel, ev),
+                                Ok(_) => (),
+                                Err(broadcast::error::RecvError::Closed | broadcast::error::RecvError::Lagged(_)) => break,
+                            },
+                            _ = &mut disconnected => break,
+                        }
+                    }
+                    let mut reg = self.registry.lock().unwrap();
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    if let Some(feed) = reg.feeds.get_mut(&host) {
+                        feed.labels.clear();
+                        feed.ready.send_replace(FeedStatus::Connecting);
+                        for lease in feed.leases.values_mut() {
+                            lease.summary.interruptions += 1;
+                        }
+                    }
+                }
+                Err(err) if !established => {
+                    let mut reg = self.registry.lock().unwrap();
+                    if !cancel.is_cancelled()
+                        && let Some(feed) = reg.feeds.remove(&host)
+                    {
+                        reg.total -= feed.leases.len();
+                        feed.ready.send_replace(FeedStatus::Failed(err.to_string()));
+                    }
+                    return;
+                }
+                Err(_) => {}
+            }
+            tokio::select! { _ = cancel.cancelled() => return, _ = tokio::time::sleep(backoff) => () }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+        }
+    }
+
+    fn route(&self, host: &str, feed_cancel: &CancellationToken, event: RexEventMessage) {
+        let Some(ev) = event.view() else {
+            return;
+        };
+        let targets = {
+            let mut reg = self.registry.lock().unwrap();
+            if feed_cancel.is_cancelled() {
+                return;
+            }
+            let Some(feed) = reg.feeds.get_mut(host) else {
+                return;
+            };
+            if let Some(sid) = ev.session_id {
+                let label = match ev.event_type {
+                    "session_created" => ev.fields.pointer("/session/label"),
+                    "session_label_changed" => ev.fields.get("label"),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    feed.labels.insert(
+                        sid.to_owned(),
+                        label.as_str().unwrap_or_default().to_owned(),
+                    );
+                }
+            }
+            let targets: Vec<_> = feed
+                .leases
+                .values_mut()
+                .filter_map(|lease| {
+                    let matched = lease.accepts(&ev, &feed.labels)?;
+                    if lease.tx.as_ref()?.capacity() == 0 {
+                        lease.summary.dropped += 1;
+                        return None;
+                    }
+                    let name = if matches!(matched, "*" | "program_status") {
+                        ev.name
+                    } else {
+                        matched
+                    };
+                    Some((lease.summary.id.clone(), name.to_owned()))
+                })
+                .collect();
+            if ev.event_type == "session_destroyed"
+                && let Some(sid) = ev.session_id
+            {
+                feed.labels.remove(sid);
+            }
+            targets
+        };
+        let destroyed = (ev.event_type == "session_destroyed")
+            .then_some(ev.session_id)
+            .flatten();
+        if targets.is_empty() && destroyed.is_none() {
+            return;
+        }
+        // Serialize once for all matching leases, outside the registry lock.
+        let shared = serde_json::value::to_raw_value(&event.payload)
+            .ok()
+            .and_then(|raw| {
+                let len = u32::try_from(raw.get().len()).ok()?;
+                let budget = self.queue_budget.clone().try_acquire_many_owned(len).ok()?;
+                Some(Arc::new(EventBody {
+                    raw,
+                    session_id: ev.session_id.map(str::to_owned),
+                    session_destroyed: ev.event_type == "session_destroyed",
+                    _budget: budget,
+                }))
+            });
+        let mut reg = self.registry.lock().unwrap();
+        let Some(feed) = reg.feeds.get_mut(host) else {
+            return;
+        };
+        for (id, event_type) in targets {
+            let Some(lease) = feed.leases.get_mut(&id) else {
+                continue;
+            };
+            if let Some(body) = &shared
+                && let Ok(principal_bytes) = lease
+                    .bytes
+                    .clone()
+                    .try_acquire_many_owned(body.raw.get().len() as u32)
+                && let Some(tx) = &lease.tx
+                && tx
+                    .try_send(QueuedEvent {
+                        seq: event.seq,
+                        event_type,
+                        body: body.clone(),
+                        _principal_bytes: principal_bytes,
+                    })
+                    .is_ok()
+            {
+                continue;
+            }
+            lease.summary.dropped += 1;
+        }
+        if let Some(sid) = destroyed {
+            for lease in feed
+                .leases
+                .values_mut()
+                .filter(|l| l.summary.session_id.as_deref() == Some(sid))
+            {
+                // Close the queue after the final matching event. The worker drains it and releases the lease.
+                lease.tx.take();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_events(
+        &self,
+        host: &str,
+        id: &str,
+        url: &Url,
+        secret: String,
+        credential: Option<&VerifiedCredential>,
+        once: bool,
+        principal_posts: Arc<Semaphore>,
+        mut events: mpsc::Receiver<QueuedEvent>,
+    ) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Delivery<'a> {
+            subscription_id: &'a str,
+            delivery_id: &'a str,
+            host: &'a str,
+            event_type: &'a str,
+            seq: u64,
+            timestamp_epoch_sec: u64,
+            event: &'a RawValue,
+        }
+        while let Some(ev) = events.recv().await {
+            // A fanout shares its queued body. Account separately for each in-flight HTTP copy.
+            let _principal_slot = principal_posts
+                .acquire()
+                .await
+                .expect("principal slots open");
+            if let Some(c) = &credential
+                && !c.is_active().await
+            {
+                return;
+            }
+            // A queued event can outlive a rename or connection loss. Recheck current
+            // permissions before sending. A destruction event was authorized using
+            // the final label immediately before the session left the snapshot.
+            let observable = || {
+                let reg = self.registry.lock().unwrap();
+                reg.feeds.get(host).is_some_and(|feed| {
+                    feed.leases.get(id).is_some_and(|lease| {
+                        ev.body.session_destroyed
+                            || (lease.can_observe(
+                                &lease.principal,
+                                ev.body.session_id.as_deref(),
+                                &feed.labels,
+                            ) && (lease.principal.policy.sessions.prefixes().is_none()
+                                || matches!(*feed.ready.borrow(), FeedStatus::Ready)))
+                    })
+                })
+            };
+            if !observable() {
+                continue;
+            }
+            let size = ev.body.raw.get().len() as u32;
+            let (bytes_slot, post_slot) = (
+                self.send_budget.try_acquire_many(size),
+                self.posts.try_acquire(),
+            );
+            let (_sent_bytes, _slot) = match (bytes_slot, post_slot) {
+                (Ok(bytes), Ok(post)) => (bytes, post),
+                (bytes, post) => {
+                    drop((bytes, post));
+                    let bytes = self
+                        .send_budget
+                        .acquire_many(size)
+                        .await
+                        .expect("send budget open");
+                    let post = self.posts.acquire().await.expect("post slots open");
+                    if let Some(c) = credential
+                        && !c.is_active().await
+                    {
+                        return;
+                    }
+                    if !observable() {
+                        continue;
+                    }
+                    (bytes, post)
+                }
+            };
+            let delivery_id = Uuid::new_v4().to_string();
+            let body = Delivery {
+                subscription_id: id,
+                delivery_id: &delivery_id,
+                host,
+                event_type: &ev.event_type,
+                seq: ev.seq,
+                timestamp_epoch_sec: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                event: &ev.body.raw,
+            };
+            let Ok(bytes) = serde_json::to_vec(&body) else {
+                continue;
+            };
+            let event_type = ev.event_type;
+            drop(ev.body);
+            let ok = deliver_webhook(
+                &self.http,
+                url,
+                id,
+                &delivery_id,
+                &event_type,
+                &secret,
+                bytes,
+            )
+            .await;
+            let mut reg = self.registry.lock().unwrap();
+            let Some(lease) = reg.feeds.get_mut(host).and_then(|f| f.leases.get_mut(id)) else {
+                return;
+            };
+            if ok {
+                lease.summary.deliveries += 1;
+            } else {
+                lease.summary.failed_deliveries += 1;
+            }
+            if ok && once {
+                return;
+            }
+        }
+    }
+
+    fn remove(&self, host: &str, id: &str) {
+        let mut reg = self.registry.lock().unwrap();
+        if let Some(feed) = reg.feeds.get_mut(host)
+            && feed.leases.remove(id).is_some()
+        {
+            if feed.leases.is_empty() {
+                feed.cancel.cancel();
+                reg.feeds.remove(host);
+            }
+            reg.total -= 1;
+        }
+    }
+
     pub async fn list(&self, principal_id: &str) -> Vec<WebhookSummary> {
-        let now = epoch_secs();
-        let mut map = self.subs.lock().await;
-        prune_expired(&mut map, now);
-        let mut out: Vec<WebhookSummary> = map
+        self.list_matching(principal_id, None, None)
+    }
+
+    pub(crate) async fn list_for(
+        &self,
+        caller: &Principal,
+        host: Option<&str>,
+    ) -> Vec<WebhookSummary> {
+        self.list_matching(&caller.id, Some(caller), host)
+    }
+
+    fn list_matching(
+        &self,
+        id: &str,
+        caller: Option<&Principal>,
+        host: Option<&str>,
+    ) -> Vec<WebhookSummary> {
+        let reg = self.registry.lock().unwrap();
+        let mut out: Vec<_> = reg
+            .feeds
             .values()
-            .filter(|s| s.principal_id == principal_id)
-            .map(ActiveSubscription::summary)
+            .flat_map(|feed| {
+                feed.leases
+                    .values()
+                    .filter(|lease| {
+                        lease.active
+                            && !lease.cancel.is_cancelled()
+                            && lease.manageable(id, caller, host, &feed.labels)
+                    })
+                    .map(|lease| lease.summary.clone())
+            })
             .collect();
-        out.sort_by(|a, b| a.id.cmp(&b.id));
+        drop(reg);
+        out.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
-    /// Cancels and removes a subscription if owned by `principal_id`.
     pub async fn unsubscribe(&self, principal_id: &str, id: &str) -> Result<bool, String> {
-        let mut map = self.subs.lock().await;
-        let Some(entry) = map.get(id) else {
-            return Err(format!("RexNotFound: webhook `{id}` not found"));
+        self.unsubscribe_matching(principal_id, None, None, id)
+            .await
+    }
+
+    pub(crate) async fn unsubscribe_for(
+        &self,
+        caller: &Principal,
+        host: Option<&str>,
+        id: &str,
+    ) -> Result<bool, String> {
+        self.unsubscribe_matching(&caller.id, Some(caller), host, id)
+            .await
+    }
+
+    async fn unsubscribe_matching(
+        &self,
+        principal_id: &str,
+        caller: Option<&Principal>,
+        host: Option<&str>,
+        id: &str,
+    ) -> Result<bool, String> {
+        let mut finished = {
+            let reg = self.registry.lock().unwrap();
+            let lease = reg
+                .feeds
+                .values()
+                .find_map(|feed| {
+                    feed.leases
+                        .get(id)
+                        .filter(|lease| lease.manageable(principal_id, caller, host, &feed.labels))
+                })
+                .ok_or_else(|| format!("RexNotFound: webhook `{id}` not found"))?;
+            lease.cancel.cancel();
+            lease.finished.clone()
         };
-        if entry.principal_id != principal_id {
-            return Err(format!("RexNotFound: webhook `{id}` not found"));
-        }
-        if let Some(removed) = map.remove(id) {
-            removed.cancel.cancel();
-            return Ok(true);
-        }
-        Ok(false)
+        let _ = finished.wait_for(|complete| *complete).await;
+        Ok(true)
     }
 
-    /// Cancels every active webhook watcher cleanly on server shutdown.
     pub async fn shutdown_all(&self) {
-        let mut map = self.subs.lock().await;
-        for (_, sub) in map.drain() {
-            sub.cancel.cancel();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn deliver_webhook(
-    http: &reqwest::Client,
-    url: &Url,
-    host_explicitly_allowed: bool,
-    sub_id: &str,
-    delivery_id: &str,
-    event_type: &str,
-    secret: &str,
-    raw_body: Vec<u8>,
-) -> bool {
-    if !host_explicitly_allowed && !resolved_host_is_public(url).await {
-        tracing::warn!(
-            subscription = sub_id,
-            url = %url,
-            "blocked webhook delivery: resolved IP is non-public"
-        );
-        return false;
-    }
-
-    let signature = sign_webhook_body(secret, &raw_body);
-    let res = http
-        .post(url.clone())
-        .header("Content-Type", "application/json")
-        .header("X-Rex-Event", event_type)
-        .header("X-Rex-Subscription-Id", sub_id)
-        .header("X-Rex-Delivery-Id", delivery_id)
-        .header("X-Rex-Signature-256", signature)
-        .body(raw_body)
-        .send()
-        .await;
-
-    match res {
-        Ok(resp) if resp.status().is_success() => true,
-        Ok(resp) => {
-            tracing::warn!(
-                subscription = sub_id,
-                status = %resp.status(),
-                "webhook receiver returned non-2xx status"
-            );
-            false
-        }
-        Err(err) => {
-            tracing::warn!(subscription = sub_id, error = %err, "webhook POST failed");
-            false
-        }
-    }
-}
-
-async fn resolved_host_is_public(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let port = url.port_or_known_default().unwrap_or(443);
-    let Ok(addrs) = tokio::net::lookup_host((host, port)).await else {
-        return false;
-    };
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        if is_blocked_ip(addr.ip()) {
-            return false;
-        }
-    }
-    saw_any
-}
-
-fn prune_expired(map: &mut HashMap<String, ActiveSubscription>, now_sec: u64) {
-    map.retain(|_, sub| {
-        if sub.expires_at_epoch_sec <= now_sec {
-            sub.cancel.cancel();
-            false
-        } else {
-            true
-        }
-    });
-}
-
-fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Computes `sha256=<lowercase-hex>` HMAC-SHA256 over the raw JSON webhook payload.
-pub fn sign_webhook_body(secret: &str, body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC-SHA256 accepts keys of any length");
-    mac.update(body);
-    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
-}
-
-/// Validates a webhook target URL against SSRF and scheme rules.
-///
-/// Requires `https://` and globally routable hosts by default; operators may explicitly opt in
-/// specific hosts (such as local dev receivers or Tailscale hosts) via `allowed_hosts`.
-pub fn validate_webhook_url(raw: &str, allowed_hosts: &[String]) -> Result<Url, String> {
-    let url = Url::parse(raw)
-        .map_err(|e| format!("RexInvalidInput: invalid webhook URL `{raw}`: {e}"))?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("RexInvalidInput: webhook URL must not contain credentials".to_owned());
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| "RexInvalidInput: webhook URL missing host".to_owned())?;
-    let allowlisted = is_host_allowlisted(host, allowed_hosts);
-
-    match url.scheme() {
-        "https" => {}
-        "http" if allowlisted => {}
-        "http" => {
-            return Err(
-                "RexRefused: webhook URL must use https:// (or be listed in --webhook-allow-hosts)"
-                    .to_owned(),
-            );
-        }
-        other => {
-            return Err(format!(
-                "RexInvalidInput: unsupported webhook scheme `{other}`"
-            ));
-        }
-    }
-
-    if !allowlisted {
-        let lower = host.trim_end_matches('.').to_ascii_lowercase();
-        if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-            return Err(format!(
-                "RexRefused: webhook host `{host}` is local/private (allow explicitly with --webhook-allow-hosts)"
-            ));
-        }
-        let unbracketed = lower.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = unbracketed.parse::<IpAddr>()
-            && is_blocked_ip(ip)
-        {
-            return Err(format!(
-                "RexRefused: webhook IP `{ip}` is non-public (allow explicitly with --webhook-allow-hosts)"
-            ));
-        }
-    }
-
-    Ok(url)
-}
-
-fn is_host_allowlisted(host: &str, allowed_hosts: &[String]) -> bool {
-    let clean = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    allowed_hosts.iter().any(|entry| {
-        let e = entry
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.');
-        !e.is_empty() && e.eq_ignore_ascii_case(clean)
-    })
-}
-
-/// Returns `true` if `ip` is loopback, private, link-local, CGNAT, multicast, unspecified, or reserved.
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_v4(mapped);
-            }
-            is_blocked_v6(v6)
-        }
-    }
-}
-
-fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
-    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_documentation()
-        || is_cgnat
-        || is_benchmark
-        || o[0] == 0
-        || o[0] >= 240
-}
-
-fn is_blocked_v6(v6: Ipv6Addr) -> bool {
-    let seg0 = v6.segments()[0];
-    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
-}
-
-fn match_event(
-    ev: &RexEventMessage,
-    allowed_events: &[String],
-    filter_session: Option<&str>,
-    filter_block: Option<&str>,
-) -> Option<String> {
-    let p = &ev.payload;
-    let candidates = [
-        p.pointer("/payload/name").and_then(Value::as_str),
-        p.pointer("/payload/type").and_then(Value::as_str),
-        p.get("type").and_then(Value::as_str),
-    ];
-
-    let matched_type = if allowed_events.iter().any(|e| e == "*") {
-        candidates
-            .into_iter()
-            .flatten()
-            .next()
-            .unwrap_or("event")
-            .to_owned()
-    } else {
-        let mut found = None;
-        for cand in candidates.into_iter().flatten() {
-            if allowed_events.iter().any(|e| e == cand) {
-                found = Some(cand.to_owned());
-                break;
-            }
-        }
-        found?
-    };
-
-    if let Some(want_sid) = filter_session
-        && extract_event_session_id(p) != Some(want_sid)
-    {
-        return None;
-    }
-    if let Some(want_bid) = filter_block {
-        let bid = p
-            .get("block_id")
-            .or_else(|| p.pointer("/payload/block_id"))
-            .and_then(Value::as_str);
-        if bid != Some(want_bid) {
-            return None;
-        }
-    }
-
-    Some(matched_type)
-}
-
-fn extract_event_session_id(p: &Value) -> Option<&str> {
-    p.get("session_id")
-        .or_else(|| p.pointer("/payload/session_id"))
-        .or_else(|| p.pointer("/payload/session/session_id"))
-        .and_then(Value::as_str)
-}
-
-fn principal_can_observe_event(
-    principal: &Principal,
-    policy: &PolicyEngine,
-    host: &str,
-    ev: &RexEventMessage,
-) -> bool {
-    if !principal.policy.hosts.allows(host) {
-        return false;
-    }
-    match &principal.policy.sessions {
-        SessionRule::All => true,
-        SessionRule::AllowPrefixes { prefixes } => {
-            let label = ev
-                .payload
-                .pointer("/payload/session/label")
-                .or_else(|| ev.payload.pointer("/payload/label"))
-                .and_then(Value::as_str);
-            label.is_some_and(|l| prefixes.iter().any(|p| l.starts_with(p)))
-        }
-        SessionRule::OwnedOnly | SessionRule::OwnedWithPrefixes { .. } => {
-            if principal.policy.allow_read_unowned {
-                return true;
-            }
-            let Some(sid) = extract_event_session_id(&ev.payload) else {
-                return false;
-            };
-            policy.ownership().owns_session(&principal.id, host, sid)
+        self.shutdown.cancel();
+        let workers: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap()
+            .feeds
+            .values()
+            .flat_map(|f| f.leases.values())
+            .map(|l| l.finished.clone())
+            .collect();
+        for mut finished in workers {
+            let _ = finished.wait_for(|complete| *complete).await;
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use rex_policy::{AuditLogger, GrantPolicy, OwnershipRegistry, Preset};
-
-    use super::*;
-
-    #[test]
-    fn ssrf_rejects_http_loopback_private_and_metadata_urls() {
-        let none: Vec<String> = Vec::new();
-        for bad in [
-            "http://hooks.example.com/rex",
-            "https://localhost/hook",
-            "https://foo.localhost/hook",
-            "https://127.0.0.1/hook",
-            "https://169.254.169.254/latest/meta-data",
-            "https://10.0.0.5/hook",
-            "https://192.168.1.2/hook",
-            "https://100.64.0.1/hook",
-            "https://[::1]/hook",
-            "https://[::ffff:127.0.0.1]/hook",
-            "https://user:pass@hooks.example.com/rex",
-        ] {
-            assert!(
-                validate_webhook_url(bad, &none).is_err(),
-                "expected {bad} to be rejected"
-            );
-        }
-
-        assert!(validate_webhook_url("https://hooks.example.com/rex", &none).is_ok());
-
-        let allowed = vec!["127.0.0.1".to_owned(), "bot.tailnet.ts.net".to_owned()];
-        assert!(validate_webhook_url("http://127.0.0.1:8787/hook", &allowed).is_ok());
-        assert!(validate_webhook_url("https://bot.tailnet.ts.net/hook", &allowed).is_ok());
-    }
-
-    #[test]
-    fn hmac_signature_is_deterministic_sha256_hex() {
-        let sig = sign_webhook_body(
-            "super-secret-signing-key",
-            br#"{"eventType":"child_exited"}"#,
-        );
-        assert!(sig.starts_with("sha256="));
-        assert_eq!(sig.len(), "sha256=".len() + 64);
-        assert_eq!(
-            sig,
-            sign_webhook_body(
-                "super-secret-signing-key",
-                br#"{"eventType":"child_exited"}"#
-            )
-        );
-        assert_ne!(
-            sig,
-            sign_webhook_body(
-                "different-secret-signing-key",
-                br#"{"eventType":"child_exited"}"#
-            )
-        );
-    }
-
-    #[test]
-    fn owned_only_event_filter_blocks_unowned_sessions() {
-        let ownership = OwnershipRegistry::new();
-        ownership.record_session("oauth:grok", "local", "session:owned-1");
-        let policy = PolicyEngine::new(ownership, AuditLogger::noop());
-
-        let mut grant = GrantPolicy::from_preset(Preset::Sandboxed);
-        grant.allow_read_unowned = false;
-        let grok = Principal {
-            id: "oauth:grok".into(),
-            label: "grok".into(),
-            policy: grant,
-        };
-
-        let owned_ev = RexEventMessage {
-            seq: 1,
-            payload: json!({
-                "type": "block_event",
-                "payload": {
-                    "session_id": "session:owned-1",
-                    "block_id": "block:1",
-                    "name": "child_exited",
-                    "payload": { "exit_code": 0 }
-                }
-            }),
-        };
-        let foreign_ev = RexEventMessage {
-            seq: 2,
-            payload: json!({
-                "type": "block_event",
-                "payload": {
-                    "session_id": "session:other-9",
-                    "block_id": "block:9",
-                    "name": "child_exited",
-                    "payload": { "exit_code": 0 }
-                }
-            }),
-        };
-
-        assert!(principal_can_observe_event(
-            &grok, &policy, "local", &owned_ev
-        ));
-        assert!(!principal_can_observe_event(
-            &grok,
-            &policy,
-            "local",
-            &foreign_ev
-        ));
-    }
-
-    #[tokio::test]
-    async fn webhook_list_and_unsubscribe_isolate_principals() {
-        let broker = WebhookBroker::default();
-        let now = epoch_secs();
-        {
-            let mut map = broker.subs.lock().await;
-            map.insert(
-                "wh_a".to_owned(),
-                ActiveSubscription {
-                    id: "wh_a".to_owned(),
-                    principal_id: "oauth:grok".to_owned(),
-                    url: "https://grok.example/hook".to_owned(),
-                    host: "local".to_owned(),
-                    session_id: None,
-                    block_id: None,
-                    events: vec!["child_exited".to_owned()],
-                    once: false,
-                    expires_at_epoch_sec: now + 300,
-                    deliveries: Arc::new(AtomicU64::new(0)),
-                    cancel: CancellationToken::new(),
-                },
-            );
-            map.insert(
-                "wh_b".to_owned(),
-                ActiveSubscription {
-                    id: "wh_b".to_owned(),
-                    principal_id: "oauth:dots".to_owned(),
-                    url: "https://dots.example/hook".to_owned(),
-                    host: "local".to_owned(),
-                    session_id: None,
-                    block_id: None,
-                    events: vec!["child_exited".to_owned()],
-                    once: false,
-                    expires_at_epoch_sec: now + 300,
-                    deliveries: Arc::new(AtomicU64::new(0)),
-                    cancel: CancellationToken::new(),
-                },
-            );
-        }
-
-        let grok_list = broker.list("oauth:grok").await;
-        assert_eq!(grok_list.len(), 1);
-        assert_eq!(grok_list[0].id, "wh_a");
-
-        // Dots cannot unsubscribe Grok's webhook.
-        assert!(broker.unsubscribe("oauth:dots", "wh_a").await.is_err());
-        assert!(broker.unsubscribe("oauth:grok", "wh_a").await.unwrap());
-        assert!(broker.list("oauth:grok").await.is_empty());
-    }
-}
+mod tests;

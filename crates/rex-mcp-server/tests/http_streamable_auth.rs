@@ -165,18 +165,27 @@ async fn streamable_http_enforces_bearer_auth_and_per_principal_tool_scoping() {
     assert_eq!(list_ro.status(), StatusCode::OK);
     let ro_bytes = list_ro.into_body().collect().await.unwrap().to_bytes();
     let ro_json = parse_mcp_response_body(&ro_bytes);
-    let ro_names: Vec<&str> = ro_json["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
+    let ro_tools = ro_json["result"]["tools"].as_array().unwrap();
+    let ro_names: Vec<&str> = ro_tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(ro_names.contains(&"rex_search"));
     assert!(ro_names.contains(&"rex_terminals_readTail"));
     assert!(ro_names.contains(&"rex_webhooks_subscribe"));
     assert!(!ro_names.contains(&"rex_terminals_writeLine"));
     assert!(!ro_names.contains(&"rex_terminals_pasteFiles"));
     assert!(!ro_names.contains(&"rex_sessions_destroy"));
+    for (name, read_only, open_world, destructive) in [
+        ("rex_webhooks_list", true, false, false),
+        ("rex_webhooks_subscribe", false, true, false),
+        ("rex_webhooks_unsubscribe", false, false, true),
+    ] {
+        let tool = ro_tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
+        assert_eq!(tool["annotations"]["openWorldHint"], open_world, "{name}");
+        assert_eq!(
+            tool["annotations"]["destructiveHint"], destructive,
+            "{name}"
+        );
+    }
 
     // 4. Full token sees write, file-transfer, and admin tools on the exact same server instance
     let init_full = mcp_post(app.clone(), Some(&full_token.token), None, init_req).await;
@@ -217,5 +226,9 @@ async fn streamable_http_enforces_bearer_auth_and_per_principal_tool_scoping() {
     assert!(full_names.contains(&"rex_webhooks_subscribe"));
     assert!(full_names.contains(&"rex_sessions_destroy"));
 
+    let response = mcp_post(app.clone(), Some(&full_token.token), Some(&full_sid),
+        json!({"jsonrpc":"2.0", "id":4, "method":"tools/call","params":{"name":"rex_execute","arguments":{"code":"return 42"}}})).await;
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(parse_mcp_response_body(&bytes)["result"]["isError"], true);
     ct.cancel();
 }

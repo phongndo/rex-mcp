@@ -32,6 +32,7 @@ pub struct OperationSpec {
     pub namespace: &'static str,
     pub description: &'static str,
     pub scope: Scope,
+    /// Mutates the Rex target. MCP side effects also include creating and deleting webhook leases.
     pub is_mutation: bool,
     pub destructive: bool,
     pub kind: OperationKind,
@@ -39,6 +40,26 @@ pub struct OperationSpec {
 }
 
 impl OperationSpec {
+    pub fn read_only(&self) -> bool {
+        !self.is_mutation && !matches!(self.name, "webhooks_subscribe" | "webhooks_unsubscribe")
+    }
+
+    pub fn open_world(&self) -> bool {
+        matches!(
+            self.name,
+            "webhooks_subscribe"
+                | "api_call"
+                | "terminals_write"
+                | "terminals_writeLine"
+                | "terminals_pasteFiles"
+                | "blocks_splitBeside"
+                | "windows_create"
+                | "sessions_create"
+                | "clients_perform"
+                | "blocks_sendEvent"
+        )
+    }
+
     pub fn tool_name(&self) -> String {
         format!("rex_{}", self.name)
     }
@@ -106,7 +127,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Open a new terminal or block beside an anchor block at placement right, left, above, or below. Returns new blockIds.",
             scope: Scope::RexLayout,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::Composed,
             input_schema: obj_schema(
                 json!({
@@ -130,7 +151,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Record a mark before typing text + Return into a terminal. Returns { markId } for rex_terminals_waitForOutput({ since }).",
             scope: Scope::RexWrite,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::Composed,
             input_schema: obj_schema(
                 block_target_props(json!({ "text": { "type": "string" } })),
@@ -251,7 +272,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Create a new Rex session (workspace), optionally with initial windows and layouts.",
             scope: Scope::RexSessionAdmin,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::Composed,
             input_schema: obj_schema(
                 json!({
@@ -302,7 +323,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Create a new window (tab) inside a session.",
             scope: Scope::RexLayout,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::ControlMethod("session.new_window"),
             input_schema: obj_schema(
                 json!({
@@ -436,7 +457,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Send a low-level input event (key press, paste) to a block.",
             scope: Scope::RexWrite,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::ControlMethod("block.event"),
             input_schema: obj_schema(
                 block_target_props(json!({ "event": { "type": "object" } })),
@@ -450,7 +471,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Type raw text or escape sequences (e.g. \\r, \\u0003 for Ctrl-C) into a terminal.",
             scope: Scope::RexWrite,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::BlockMethod("write"),
             input_schema: obj_schema(
                 block_target_props(json!({ "data": { "type": "string" } })),
@@ -554,9 +575,13 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             input_schema: obj_schema(
                 block_target_props(json!({
                     "path": { "type": "string", "description": "File path (relative to terminal cwd, ~, or absolute)." },
-                    "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Response encoding (default \"utf8\")." },
-                    "maxBytes": { "type": "integer", "minimum": 1, "description": "Maximum download size in bytes (default 1048576)." },
-                    "ifNoneMatch": { "type": "string", "description": "Cached file version from a prior readFile response." }
+                    "encoding": { "type": ["string","null"], "enum": ["utf8", "base64", null], "description": "Response encoding (default \"utf8\")." },
+                    "maxBytes": { "type": ["integer","null"], "minimum": 1, "description": "Maximum total bytes. Whole-file reads default to 1 MiB and must fit the MCP response. Chunked reads have no default total limit." },
+                    "chunkBytes": { "type": ["integer","null"], "minimum": 1, "maximum": 1048576, "description": "Read in base64 pages of this many bytes. Decode each page separately. Until done, pass cursor and offset + bytesRead with the same host, session, block and path. Idle cursors expire after 60 seconds." },
+                    "closeCursor": { "type": ["boolean","null"], "description": "Release this download cursor without reading another page." },
+                    "cursor": { "type": ["string","null"], "description": "Continue an existing chunked download." },
+                    "offset": { "type": ["integer","null"], "minimum": 0, "description": "Expected byte offset when continuing a download." },
+                    "ifNoneMatch": { "type": ["string","null"], "description": "Cached file version from a prior readFile response." }
                 })),
                 &["sessionId", "blockId", "path"],
             ),
@@ -567,19 +592,21 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Upload one or more files via rex.data.bytes.v1 so Rex stores them and types their shell-escaped paths into the terminal.",
             scope: Scope::RexWrite,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::Composed,
             input_schema: obj_schema(
                 block_target_props(json!({
                     "files": {
                         "type": "array",
                         "minItems": 1,
+                        "maxItems": 64,
+                        "description": "At most 16 MiB of decoded input across the batch.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "description": "File basename." },
-                                "text": { "type": "string", "description": "UTF-8 file content (mutually exclusive with base64)." },
-                                "base64": { "type": "string", "description": "Standard base64 file bytes (mutually exclusive with text)." }
+                                "text": { "type": ["string","null"], "description": "UTF-8 file content (mutually exclusive with base64)." },
+                                "base64": { "type": ["string","null"], "description": "Standard base64 file bytes (mutually exclusive with text)." }
                             },
                             "required": ["name"]
                         }
@@ -630,7 +657,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
         OperationSpec {
             name: "webhooks_subscribe",
             namespace: "webhooks",
-            description: "Subscribe an HTTPS webhook lease (HMAC-SHA256 signed via X-Rex-Signature-256) to receive Rex events like child_exited or program_status without polling.",
+            description: "Subscribe an HTTPS webhook lease (HMAC-SHA256 signed via X-Rex-Signature-256) to receive Rex events like child_exited or program_status_changed without polling.",
             scope: Scope::RexRead,
             is_mutation: false,
             destructive: false,
@@ -641,9 +668,9 @@ pub fn build_catalog() -> Vec<OperationSpec> {
                     "events": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Event names to forward (default [\"child_exited\", \"program_status\", \"block_closed\"], or [\"*\"])."
+                        "description": "Event names to forward (default [\"child_exited\", \"program_status_changed\", \"program_status_removed\", \"block_closed\"], or [\"*\"])."
                     },
-                    "sessionId": { "type": "string", "description": "Optional session filter; automatically attached." },
+                    "sessionId": { "type": "string", "description": "Optional session filter." },
                     "blockId": { "type": "string", "description": "Optional block filter." },
                     "secret": { "type": "string", "minLength": 16, "description": "Optional HMAC-SHA256 signing secret (auto-generated if omitted)." },
                     "ttlSec": { "type": "integer", "minimum": 30, "maximum": 3600, "description": "Lease duration in seconds (default 900, max 3600)." },
@@ -668,7 +695,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Cancel and remove one of your active Rex event webhook leases by id.",
             scope: Scope::RexRead,
             is_mutation: false,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::Composed,
             input_schema: obj_schema(
                 json!({ "id": { "type": "string", "description": "Webhook subscription ID (wh_...)." } }),
@@ -727,7 +754,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Ask another connected Rex client (e.g. Rex.app) to perform an action.",
             scope: Scope::RexClient,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::ControlMethod("client.perform"),
             input_schema: obj_schema(
                 json!({
@@ -814,7 +841,7 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             description: "Forward-compatible escape hatch: call any Rex server API method from server_help by exact method name.",
             scope: Scope::RexServerAdmin,
             is_mutation: true,
-            destructive: false,
+            destructive: true,
             kind: OperationKind::Composed,
             input_schema: obj_schema(
                 json!({
@@ -939,7 +966,8 @@ pub fn describe_operation(ops: &[OperationSpec], principal: &Principal, name: &s
         "namespace": op.namespace,
         "description": op.description,
         "scope": op.scope.as_str(),
-        "readOnly": !op.is_mutation,
+        "readOnly": op.read_only(),
+        "openWorld": op.open_world(),
         "destructive": op.destructive,
         "inputSchema": op.input_schema,
     })

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rex_auth::VerifiedCredential;
 use rex_client::{AmbientContext, RexRuntimePool};
 use rex_codemode::{CodeModeEngine, CodeModeLimits, DjsCodeModeEngine};
 use rex_policy::{PolicyEngine, Principal};
@@ -38,6 +39,7 @@ pub struct RexMcpHandler {
     ambient: AmbientContext,
     codemode: Arc<dyn CodeModeEngine>,
     webhooks: WebhookBroker,
+    files: crate::files::FileTransfers,
 }
 
 impl RexMcpHandler {
@@ -57,6 +59,7 @@ impl RexMcpHandler {
             ambient,
             codemode: Arc::new(DjsCodeModeEngine::new()),
             webhooks: WebhookBroker::default(),
+            files: crate::files::FileTransfers::default(),
         }
     }
 
@@ -78,13 +81,14 @@ impl RexMcpHandler {
     }
 
     fn dispatcher_for(&self, principal: Principal) -> RexDispatcher {
-        RexDispatcher::new(
+        RexDispatcher::with_file_transfers(
             self.pool.clone(),
             self.catalog.clone(),
             self.policy.clone(),
             principal,
             self.ambient.clone(),
             self.webhooks.clone(),
+            self.files.clone(),
         )
     }
 
@@ -93,7 +97,7 @@ impl RexMcpHandler {
         match self.mode {
             ExposureMode::CodeMode => {
                 tools.push(rex_describe_tool());
-                tools.push(rex_execute_tool());
+                tools.push(rex_execute_tool(&self.catalog, principal));
             }
             ExposureMode::Tools => {
                 for op in self.catalog.iter() {
@@ -111,9 +115,9 @@ impl RexMcpHandler {
                         Arc::new(schema),
                     );
                     let ann = ToolAnnotations::new()
-                        .read_only(!op.is_mutation)
+                        .read_only(op.read_only())
                         .destructive(op.destructive)
-                        .open_world(false);
+                        .open_world(op.open_world());
                     tool.annotations = Some(ann);
                     tools.push(tool);
                 }
@@ -147,14 +151,19 @@ impl ServerHandler for RexMcpHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let principal = self.principal_from_context(&context);
-        let dispatcher = self.dispatcher_for(principal);
+        let credential = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<VerifiedCredential>())
+            .cloned();
+        let dispatcher = self.dispatcher_for(principal).with_credential(credential);
         let args = Value::Object(request.arguments.unwrap_or_default());
         let name = request.name.as_ref();
         let _heartbeat = start_progress_heartbeat(&context, name);
 
         let result: Result<Value, String> = match name {
             "rex_search" => Ok(dispatcher.run_search(args).await),
-            "rex_describe" => {
+            "rex_describe" if self.mode == ExposureMode::CodeMode => {
                 let names: Vec<String> = args
                     .get("names")
                     .and_then(Value::as_array)
@@ -174,7 +183,7 @@ impl ServerHandler for RexMcpHandler {
                     names.iter().map(|n| dispatcher.run_describe(n)).collect();
                 Ok(json!({ "tools": descriptions }))
             }
-            "rex_execute" => {
+            "rex_execute" if self.mode == ExposureMode::CodeMode => {
                 let code = args
                     .get("code")
                     .and_then(Value::as_str)
@@ -191,43 +200,95 @@ impl ServerHandler for RexMcpHandler {
                             .execute(code, here, limits, Arc::new(dispatcher))
                             .await
                             .map(|out| {
-                                json!({
-                                    "value": out.value,
+                                let mut result = json!({
                                     "console": out.console,
                                     "wallTimeMs": out.wall_time_ms,
                                     "toolCalls": out.tool_calls,
-                                })
+                                });
+                                result["value"] = out.value;
+                                result
                             })
                             .map_err(|e| e.to_string())
                     }
                 }
             }
-            other => dispatcher.dispatch(other, args).await,
+            other if self.mode == ExposureMode::Tools => dispatcher.dispatch(other, args).await,
+            _ => Err("RexInvalidInput: tool is unavailable in this exposure mode".into()),
         };
 
         let call_result = match result {
-            Ok(val) => {
-                let text = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
-                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
-                if val.is_object() {
-                    res.structured_content = Some(val);
+            Ok(val) => bounded_result(val),
+            Err(mut message) => {
+                if message.len() > MAX_DUPLICATED_RESULT_BYTES {
+                    let mut end = MAX_DUPLICATED_RESULT_BYTES;
+                    while !message.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    message.truncate(end);
+                    message.push_str("… [truncated]");
                 }
-                res
+                CallToolResult::error(vec![ContentBlock::text(message)])
             }
-            Err(err_msg) => CallToolResult::error(vec![ContentBlock::text(err_msg)]),
         };
         Ok(call_result.into())
     }
 }
 
+// rmcp's standard stdio and SSE clients accept 16 MiB per response.
+// Reserve space for the MCP envelopes, SSE fields, and JSON-RPC IDs.
+const MAX_RESULT_BYTES: usize = 15 * 1024 * 1024;
+// Keep both MCP representations for small results. Larger payloads travel once as text.
+const MAX_DUPLICATED_RESULT_BYTES: usize = 64 * 1024;
+
+fn bounded_result(val: Value) -> CallToolResult {
+    struct Buffer(Vec<u8>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_RESULT_BYTES - self.0.len() {
+                return Err(std::io::Error::other("MCP result too large"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let too_large = || {
+        CallToolResult::error(vec![ContentBlock::text(
+            "RexTransferTooLarge: result exceeds the MCP message budget. For files, use readFile with chunkBytes and base64; in Code Mode return smaller results.",
+        )])
+    };
+    let mut output = Buffer(Vec::new());
+    if serde_json::to_writer(&mut output, &val).is_err() {
+        return too_large();
+    }
+    let text = String::from_utf8(output.0).expect("serde_json emits UTF-8");
+    // The text content is an embedded JSON string; quotes and backslashes are escaped again.
+    if text.len() > MAX_RESULT_BYTES / 2
+        && text.len() + text.bytes().filter(|b| matches!(b, b'"' | b'\\')).count()
+            > MAX_RESULT_BYTES
+    {
+        return too_large();
+    }
+    let include_structured = val.is_object() && text.len() <= MAX_DUPLICATED_RESULT_BYTES;
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    if include_structured {
+        result.structured_content = Some(val);
+    }
+    result
+}
+
 fn is_long_running_tool(name: &str) -> bool {
     matches!(
-        name,
-        "rex_execute"
-            | "rex_terminals_waitForOutput"
-            | "rex_terminals_waitForQuiet"
-            | "rex_terminals_waitForExit"
-            | "rex_events_waitFor"
+        name.strip_prefix("rex_").unwrap_or(name),
+        "execute"
+            | "terminals_readFile"
+            | "terminals_pasteFiles"
+            | "terminals_waitForOutput"
+            | "terminals_waitForQuiet"
+            | "terminals_waitForExit"
+            | "events_waitFor"
     )
 }
 
@@ -323,7 +384,7 @@ fn rex_describe_tool() -> Tool {
     tool
 }
 
-fn rex_execute_tool() -> Tool {
+fn rex_execute_tool(catalog: &[OperationSpec], principal: &Principal) -> Tool {
     let mut tool = Tool::new(
         "rex_execute",
         "Run a sandboxed JavaScript/TypeScript script (djs engine) with async `tools.rex_*`, `rex_search`, `describeTool`, `here`, and `console.log`. Combine split, writeLine, waitForOutput, and readTail in one turn.",
@@ -336,11 +397,44 @@ fn rex_execute_tool() -> Tool {
             "required": ["code"]
         })),
     );
+    let mut permitted = catalog
+        .iter()
+        .filter(|op| principal.policy.has_scope(op.scope));
     tool.annotations = Some(
         ToolAnnotations::new()
-            .read_only(false)
-            .destructive(false)
-            .open_world(false),
+            .read_only(permitted.clone().all(OperationSpec::read_only))
+            .destructive(permitted.clone().any(|op| op.destructive))
+            .open_world(permitted.any(OperationSpec::open_world)),
     );
     tool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_advertises_the_effects_of_a_read_scoped_webhook() {
+        let principal = Principal::local_stdio(rex_policy::Preset::ReadOnly);
+        let tool = rex_execute_tool(&build_catalog(), &principal);
+        let annotations = tool.annotations.unwrap();
+        assert_eq!(annotations.read_only_hint, Some(false));
+        assert_eq!(annotations.open_world_hint, Some(true));
+        assert_eq!(annotations.destructive_hint, Some(true));
+    }
+
+    #[test]
+    fn budgets_the_json_representation_seen_by_an_mcp_client() {
+        let small = bounded_result(json!({"content":"normal"}));
+        assert_eq!(small.structured_content.unwrap()["content"], "normal");
+        let page = bounded_result(json!({"content": "a".repeat(128 * 1024)}));
+        assert!(page.structured_content.is_none());
+        assert!(!page.is_error.unwrap_or(false));
+        let large = bounded_result(json!({"content": "a".repeat(8 * 1024 * 1024)}));
+        assert!(large.structured_content.is_none());
+        assert!(!large.is_error.unwrap_or(false));
+        assert!(serde_json::to_vec(&large).unwrap().len() < 16 << 20);
+        let expensive_escaping = bounded_result(json!({"content": "\0".repeat(3 * 1024 * 1024)}));
+        assert_eq!(expensive_escaping.is_error, Some(true));
+    }
 }

@@ -2,8 +2,10 @@
 
 pub mod catalog;
 pub mod dispatch;
+mod files;
 pub mod handler;
 pub mod http;
+mod webhook_delivery;
 pub mod webhooks;
 
 pub use catalog::{
@@ -16,12 +18,32 @@ pub use webhooks::{WebhookBroker, WebhookConfig};
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::Semaphore;
 
 /// Serves MCP over stdin/stdout for local CLI and IDE harnesses.
 pub async fn serve_stdio(handler: RexMcpHandler) -> anyhow::Result<()> {
     let service = handler.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+// Weak entries let unrelated, completed grants release their quotas without retaining identities.
+#[derive(Clone, Default)]
+struct PrincipalLimits(Arc<Mutex<HashMap<String, Weak<Semaphore>>>>);
+
+impl PrincipalLimits {
+    fn slots(&self, principal: &str, limit: usize) -> Arc<Semaphore> {
+        let mut entries = self.0.lock().unwrap();
+        if let Some(slots) = entries.get(principal).and_then(Weak::upgrade) {
+            return slots;
+        }
+        entries.retain(|_, slots| slots.strong_count() > 0);
+        let slots = Arc::new(Semaphore::new(limit));
+        entries.insert(principal.to_owned(), Arc::downgrade(&slots));
+        slots
+    }
 }
 
 #[cfg(test)]

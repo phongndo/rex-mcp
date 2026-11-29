@@ -20,7 +20,7 @@ rex-codemode.workspace = true
 rex-policy.workspace = true
 rmcp.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -29,6 +29,8 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true

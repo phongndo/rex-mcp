@@ -3,15 +3,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rex_client::{AmbientContext, OutputPattern, RexError, RexPasteFile, RexRuntimePool};
+use rex_auth::VerifiedCredential;
+use rex_client::{AmbientContext, OutputPattern, RexError, RexRuntimePool};
 use rex_codemode::ToolDispatcher;
-use rex_policy::{ActionRequest, PolicyEngine, Principal};
+use rex_policy::{ActionRequest, AuditEntry, PolicyEngine, Principal, SessionRule};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{OperationKind, OperationSpec, describe_operation, search_operations};
-use crate::webhooks::{DEFAULT_WEBHOOK_TTL_SECS, SubscribeRequest, WebhookBroker};
+use crate::webhooks::{SubscribeRequest, WebhookBroker};
 
 /// Policy-enforced Rex dispatcher shared by `--mode=tools` and `rex-codemode` (`djs-embed`).
 #[derive(Clone)]
@@ -22,6 +21,8 @@ pub struct RexDispatcher {
     principal: Principal,
     ambient: AmbientContext,
     webhooks: WebhookBroker,
+    credential: Option<VerifiedCredential>,
+    files: crate::files::FileTransfers,
 }
 
 impl RexDispatcher {
@@ -33,6 +34,26 @@ impl RexDispatcher {
         ambient: AmbientContext,
         webhooks: WebhookBroker,
     ) -> Self {
+        Self::with_file_transfers(
+            pool,
+            catalog,
+            policy,
+            principal,
+            ambient,
+            webhooks,
+            crate::files::FileTransfers::default(),
+        )
+    }
+
+    pub(crate) fn with_file_transfers(
+        pool: Arc<RexRuntimePool>,
+        catalog: Arc<Vec<OperationSpec>>,
+        policy: PolicyEngine,
+        principal: Principal,
+        ambient: AmbientContext,
+        webhooks: WebhookBroker,
+        files: crate::files::FileTransfers,
+    ) -> Self {
         Self {
             pool,
             catalog,
@@ -40,7 +61,14 @@ impl RexDispatcher {
             principal,
             ambient,
             webhooks,
+            credential: None,
+            files,
         }
+    }
+
+    pub fn with_credential(mut self, credential: Option<VerifiedCredential>) -> Self {
+        self.credential = credential;
+        self
     }
 
     pub fn principal(&self) -> &Principal {
@@ -54,6 +82,12 @@ impl RexDispatcher {
     /// Resolves ambient `here: { sessionId, blockId }`, falling back to `target.resolve` when only
     /// `REX_BLOCK` is set (Rex `0.1.0-preview.23`+).
     pub async fn resolve_here(&self) -> Value {
+        let hidden = json!({"sessionId":null,"blockId":null});
+        if !self.principal.policy.hosts.allows("local")
+            || !self.principal.policy.has_scope(rex_policy::Scope::RexRead)
+        {
+            return hidden;
+        }
         let block_id = self.ambient.block_id.clone();
         let mut session_id = self.ambient.session_id.clone();
         if session_id.is_none()
@@ -61,6 +95,34 @@ impl RexDispatcher {
             && let Ok(Some(resolved)) = self.pool.local().session_for_block(bid).await
         {
             session_id = Some(resolved);
+        }
+        if self.principal.policy.sessions != SessionRule::All {
+            let Some(sid) = session_id.as_deref() else {
+                return hidden;
+            };
+            let label = if self.principal.policy.sessions.prefixes().is_some() {
+                self.current_session_label("local", sid, None).await
+            } else {
+                None
+            };
+            if self
+                .policy
+                .check(
+                    &self.principal,
+                    &ActionRequest {
+                        operation: "here",
+                        required_scope: rex_policy::Scope::RexRead,
+                        is_mutation: false,
+                        host: "local",
+                        session_id: Some(sid),
+                        session_label: label.as_deref(),
+                        block_id: block_id.as_deref(),
+                    },
+                )
+                .is_err()
+            {
+                return hidden;
+            }
         }
         json!({
             "sessionId": session_id,
@@ -75,7 +137,10 @@ impl RexDispatcher {
             .get("limit")
             .and_then(Value::as_u64)
             .map(|n| n as usize);
-        let here = if query.is_none() && namespace.is_none() {
+        let here = if (query.is_none() && namespace.is_none())
+            || self.principal.policy.sessions != SessionRule::All
+            || !self.principal.policy.hosts.allows("local")
+        {
             self.resolve_here().await
         } else {
             json!({
@@ -106,49 +171,183 @@ impl RexDispatcher {
             .find(|o| o.name == bare)
             .ok_or_else(|| format!("RexInvalidInput: unknown operation `{raw_name}`"))?;
 
-        let obj = args.as_object().cloned().unwrap_or_default();
-        let host = obj
+        let obj = match args {
+            Value::Object(fields) if matches!(op.kind, OperationKind::ControlMethod(_)) => fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let key = if key == "requestTimeoutMs" {
+                        key
+                    } else {
+                        camel_to_snake(&key)
+                    };
+                    (key, value)
+                })
+                .collect(),
+            Value::Object(fields) => fields,
+            _ => Map::new(),
+        };
+        let requested_host = obj
             .get("host")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("local");
+            .map(str::to_owned);
+        let host = requested_host.as_deref().unwrap_or("local");
         let timeout = obj
             .get("requestTimeoutMs")
             .and_then(Value::as_u64)
-            .map(Duration::from_millis);
-        let session_id = obj
-            .get("sessionId")
-            .or_else(|| obj.get("session_id"))
-            .and_then(Value::as_str);
-        let block_id = obj
-            .get("blockId")
-            .or_else(|| obj.get("block_id"))
-            .and_then(Value::as_str);
-        let session_label = obj.get("label").and_then(Value::as_str);
+            .map(|ms| Duration::from_millis(ms.min(600_000)));
+        // For raw calls the actual target is nested. Direct control calls above
+        // already use the same normalized map that will be sent to Rex.
+        let target_id = |camel: &str, snake: &str| {
+            let value = if op.name == "api_call" {
+                obj.get("payload").and_then(|p| p.get(snake))
+            } else {
+                obj.get(camel).or_else(|| obj.get(snake))
+            };
+            value.and_then(Value::as_str).map(str::to_owned)
+        };
+        let session_id = target_id("sessionId", "session_id");
+        let block_id = target_id("blockId", "block_id");
+        let management = matches!(op.name, "webhooks_list" | "webhooks_unsubscribe");
+        // The broker performs authorization against its session snapshot for webhook operations.
+        let target_session = if management || op.name == "webhooks_subscribe" {
+            None
+        } else {
+            session_id
+        };
+        let action = ActionRequest {
+            operation: op.name,
+            required_scope: op.scope,
+            is_mutation: op.is_mutation,
+            host,
+            session_id: target_session.as_deref(),
+            session_label: None,
+            block_id: block_id.as_deref(),
+        };
+        let mut audit = AuditEntry::from_decision(&self.principal, &action, None);
+        if management && requested_host.is_none() {
+            audit.host = "*".into();
+        }
+        let result = self
+            .dispatch_request(op, obj, &action, requested_host.as_deref(), timeout)
+            .await;
+        if let Err(reason) = &result
+            && (reason.starts_with("PolicyDenied:")
+                || reason == "RexInvalidInput: unknown or expired download cursor"
+                || (op.name == "webhooks_subscribe" && reason.starts_with("RexRefused:")))
+        {
+            audit.decision = "deny";
+            audit.reason = Some(reason.clone());
+        }
+        self.policy.audit().record(audit);
+        result
+    }
 
-        self.policy
-            .authorize(
-                &self.principal,
-                &ActionRequest {
-                    operation: op.name,
-                    required_scope: op.scope,
-                    is_mutation: op.is_mutation,
-                    host,
-                    session_id,
-                    session_label,
-                    block_id,
-                },
+    async fn dispatch_request(
+        &self,
+        op: &OperationSpec,
+        mut obj: Map<String, Value>,
+        action: &ActionRequest<'_>,
+        requested_host: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let host = action.host;
+        if let Some(grant) = &self.credential
+            && !grant.is_active().await
+        {
+            return Err("PolicyDenied: credential is no longer active".into());
+        }
+        let session_label = if let Some(sid) = action.session_id
+            && self.principal.policy.sessions.prefixes().is_some()
+            && self.principal.policy.hosts.allows(host)
+            && self.principal.policy.has_scope(op.scope)
+        {
+            self.current_session_label(host, sid, timeout).await
+        } else {
+            None
+        };
+        if requested_host.is_none() && matches!(op.name, "webhooks_list" | "webhooks_unsubscribe") {
+            if !self.principal.policy.has_scope(op.scope) {
+                return Err(format!(
+                    "PolicyDenied: missing required scope {}",
+                    op.scope.as_str()
+                ));
+            }
+        } else {
+            self.policy
+                .check(
+                    &self.principal,
+                    &ActionRequest {
+                        session_label: session_label.as_deref(),
+                        ..*action
+                    },
+                )
+                .map_err(|e| format!("PolicyDenied: {e}"))?;
+        }
+        let rule = &self.principal.policy.sessions;
+        let restricted = rule != &SessionRule::All;
+        let confined_read = rule.prefixes().is_some()
+            || (rule.requires_ownership() && !self.principal.policy.allow_read_unowned);
+        if restricted
+            && matches!(
+                op.name,
+                "api_call" | "clients_perform" | "server_stop" | "server_reloadConfig"
             )
-            .map_err(|denied| format!("PolicyDenied: {denied}"))?;
-
+        {
+            return Err("PolicyDenied: host-wide control requires unrestricted sessions".into());
+        }
+        if confined_read && op.name == "clients_list" {
+            return Err(
+                "PolicyDenied: listing global client attachments requires unrestricted reads"
+                    .into(),
+            );
+        }
+        let requires_session = op.input_schema["required"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|k| k == "sessionId"));
+        if action.session_id.is_none_or(str::is_empty) {
+            if confined_read && op.name == "events_waitFor" {
+                return Err("PolicyDenied: a confined event wait requires sessionId".into());
+            }
+            if requires_session {
+                return Err("RexInvalidInput: sessionId is required for this operation".into());
+            }
+        }
+        if matches!(op.name, "sessions_create" | "sessions_setLabel")
+            && let Some(prefixes) = rule.prefixes()
+            && !obj
+                .get("label")
+                .and_then(Value::as_str)
+                .is_some_and(|label| prefixes.iter().any(|p| label.starts_with(p)))
+        {
+            return Err("PolicyDenied: new session label is outside the allowed prefixes".into());
+        }
+        if matches!(
+            op.name,
+            "blocks_splitBeside" | "sessions_create" | "windows_create"
+        ) && (obj.get("command").is_some_and(|v| !v.is_null())
+            || ["layout", "initialWindows", "initial_windows"]
+                .iter()
+                .filter_map(|k| obj.get(*k))
+                .any(contains_command))
+            && !self.principal.policy.has_scope(rex_policy::Scope::RexWrite)
+        {
+            return Err("PolicyDenied: launching a command requires rex:write".into());
+        }
         if op.name == "webhooks_list" {
-            let subs = self.webhooks.list(&self.principal.id).await;
+            let subs = self
+                .webhooks
+                .list_for(&self.principal, requested_host)
+                .await;
             return Ok(json!({ "webhooks": subs }));
         }
         if op.name == "webhooks_unsubscribe" {
             let id = req_str(&obj, "id", "id")?;
-            let removed = self.webhooks.unsubscribe(&self.principal.id, id).await?;
+            let removed = self
+                .webhooks
+                .unsubscribe_for(&self.principal, requested_host, id)
+                .await?;
             return Ok(json!({ "unsubscribed": removed, "id": id }));
         }
 
@@ -159,51 +358,31 @@ impl RexDispatcher {
             .map_err(|e| e.to_string())?;
 
         if op.name == "webhooks_subscribe" {
-            let url = req_str(&obj, "url", "url")?.to_owned();
-            let events: Vec<String> = obj
-                .get("events")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let sid = session_id.map(str::to_owned);
-            let bid = block_id.map(str::to_owned);
-            let secret = obj.get("secret").and_then(Value::as_str).map(str::to_owned);
-            let ttl_secs = obj
-                .get("ttlSec")
-                .or_else(|| obj.get("ttl_sec"))
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_WEBHOOK_TTL_SECS);
-            let once = obj.get("once").and_then(Value::as_bool).unwrap_or(false);
-            let resp = self
-                .webhooks
-                .subscribe(
+            let host = host.to_owned();
+            let request: SubscribeRequest = serde_json::from_value(Value::Object(obj))
+                .map_err(|e| format!("RexInvalidInput: invalid webhook request: {e}"))?;
+            let registration_timeout = timeout.unwrap_or(client.control().config().request_timeout);
+            let resp = tokio::time::timeout(
+                registration_timeout,
+                self.webhooks.subscribe_with_credential(
                     self.principal.clone(),
                     self.policy.clone(),
                     client,
-                    host.to_owned(),
-                    SubscribeRequest {
-                        url,
-                        events,
-                        session_id: sid,
-                        block_id: bid,
-                        secret,
-                        ttl_secs,
-                        once,
-                    },
-                )
-                .await?;
+                    host,
+                    request,
+                    self.credential.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| "RexRequestTimeout: webhook registration timed out")??;
             return serde_json::to_value(resp).map_err(|e| e.to_string());
         }
 
-        match op.kind {
+        let response = match op.kind {
             OperationKind::ControlMethod(method) => {
-                let payload = to_snake_payload(&obj, &["host", "requestTimeoutMs"]);
-                let payload_opt = (!payload.is_empty()).then_some(Value::Object(payload));
+                obj.remove("host");
+                obj.remove("requestTimeoutMs");
+                let payload_opt = (!obj.is_empty()).then_some(Value::Object(obj));
                 client
                     .call(method, payload_opt, timeout)
                     .await
@@ -233,7 +412,127 @@ impl RexDispatcher {
                 self.dispatch_composed(op.name, host, &client, &obj, timeout)
                     .await
             }
+        }?;
+        if confined_read
+            && matches!(
+                op.name,
+                "sessions_list" | "targets_resolve" | "targets_sessionForBlock"
+            )
+        {
+            return self
+                .filter_discovery(action, &client, response, timeout)
+                .await;
         }
+        if op.name == "events_waitFor"
+            && let Some(sid) = action.session_id
+            && rule.prefixes().is_some()
+            && response.get("event").is_some()
+        {
+            let label = self.current_session_label(host, sid, timeout).await;
+            self.policy
+                .check(
+                    &self.principal,
+                    &ActionRequest {
+                        session_label: label.as_deref(),
+                        ..*action
+                    },
+                )
+                .map_err(|e| format!("PolicyDenied: {e}"))?;
+        }
+        Ok(response)
+    }
+
+    async fn filter_discovery(
+        &self,
+        action: &ActionRequest<'_>,
+        client: &rex_client::RexHostClient,
+        response: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        let permitted = |session: &Value| {
+            session["session_id"].as_str().is_some_and(|sid| {
+                self.policy
+                    .check(
+                        &self.principal,
+                        &ActionRequest {
+                            session_id: Some(sid),
+                            session_label: session["label"].as_str(),
+                            ..*action
+                        },
+                    )
+                    .is_ok()
+            })
+        };
+        if action.operation == "sessions_list" {
+            let rows: Vec<_> = response["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| permitted(s))
+                .collect();
+            return Ok(json!({"sessions": rows}));
+        }
+        let list = client
+            .call("session.list", None, timeout)
+            .await
+            .map_err(|e| e.to_string())?;
+        let allowed: std::collections::HashSet<_> = list["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| permitted(s))
+            .filter_map(|s| s["session_id"].as_str())
+            .collect();
+        if action.operation == "targets_sessionForBlock" {
+            return Ok(
+                json!({"sessionId":response["sessionId"].as_str().filter(|id| allowed.contains(id))}),
+            );
+        }
+        let mut results = Vec::new();
+        for result in response["results"].as_array().into_iter().flatten() {
+            let target_key = if result.get("match").is_some() {
+                "match"
+            } else {
+                "target"
+            };
+            let matches: Vec<_> = result
+                .get(target_key)
+                .into_iter()
+                .chain(result["candidates"].as_array().into_iter().flatten())
+                .filter(|candidate| {
+                    candidate["session_id"]
+                        .as_str()
+                        .is_some_and(|id| allowed.contains(id))
+                })
+                .collect();
+            results.push(match matches.as_slice() {
+                [] => json!({"query":result["query"], "status":"not_found"}),
+                [target] => {
+                    json!({"query":result["query"], "status":"resolved", (target_key):target})
+                }
+                _ => json!({"query":result["query"], "status":"ambiguous", "candidates":matches}),
+            });
+        }
+        Ok(json!({"results":results}))
+    }
+
+    /// Prefix checks use the current server label. A lookup failure leaves the target unauthorized.
+    async fn current_session_label(
+        &self,
+        host: &str,
+        sid: &str,
+        timeout: Option<Duration>,
+    ) -> Option<String> {
+        let client = self.pool.client_for(Some(host)).await.ok()?;
+        let sessions = client.call("session.list", None, timeout).await.ok()?;
+        sessions
+            .get("sessions")?
+            .as_array()?
+            .iter()
+            .find(|s| s.get("session_id").and_then(Value::as_str) == Some(sid))?
+            .get("label")?
+            .as_str()
+            .map(str::to_owned)
     }
 
     async fn dispatch_composed(
@@ -457,103 +756,18 @@ impl RexDispatcher {
                     .map_err(|e| e.to_string())?;
                 Ok(Value::String(content))
             }
-            "terminals_readFile" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let path = req_str(obj, "path", "path")?;
-                let encoding = obj
-                    .get("encoding")
-                    .and_then(Value::as_str)
-                    .unwrap_or("utf8");
-                if encoding != "utf8" && encoding != "base64" {
-                    return Err(format!(
-                        "RexInvalidInput: encoding `{encoding}` must be \"utf8\" or \"base64\""
-                    ));
-                }
-                let max_bytes = obj
-                    .get("maxBytes")
-                    .or_else(|| obj.get("max_bytes"))
-                    .and_then(Value::as_u64)
-                    .map(|n| n.min(64 * 1024 * 1024) as usize);
-                let if_none_match = obj
-                    .get("ifNoneMatch")
-                    .or_else(|| obj.get("if_none_match"))
-                    .and_then(Value::as_str);
-
-                let downloaded = client
-                    .read_file(sid, bid, path, if_none_match, max_bytes, None, timeout)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                if downloaded.not_modified {
-                    return Ok(json!({
-                        "info": downloaded.info,
-                        "notModified": true,
-                    }));
-                }
-
-                let bytes_read = downloaded.bytes.len();
-                let content = if encoding == "base64" {
-                    BASE64_STANDARD.encode(&downloaded.bytes)
-                } else {
-                    String::from_utf8(downloaded.bytes).map_err(|_| {
-                        "RexInvalidInput: file is binary or invalid UTF-8; retry with encoding \"base64\"".to_owned()
-                    })?
+            "terminals_readFile" | "terminals_pasteFiles" => {
+                let target = crate::files::Target {
+                    owner: &self.principal.id,
+                    host,
+                    session: req_str(obj, "sessionId", "session_id")?,
+                    block: req_str(obj, "blockId", "block_id")?,
                 };
-                Ok(json!({
-                    "info": downloaded.info,
-                    "notModified": false,
-                    "encoding": encoding,
-                    "bytesRead": bytes_read,
-                    "content": content,
-                }))
-            }
-            "terminals_pasteFiles" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let raw_files = obj
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty())
-                    .ok_or_else(|| "RexInvalidInput: missing non-empty `files` array".to_owned())?;
-
-                let mut files = Vec::with_capacity(raw_files.len());
-                for (idx, item) in raw_files.iter().enumerate() {
-                    let entry = item.as_object().ok_or_else(|| {
-                        format!("RexInvalidInput: files[{idx}] must be an object")
-                    })?;
-                    let name = entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| {
-                            format!("RexInvalidInput: files[{idx}] missing non-empty `name`")
-                        })?
-                        .to_owned();
-                    let text = entry.get("text").and_then(Value::as_str);
-                    let b64 = entry.get("base64").and_then(Value::as_str);
-                    let bytes = match (text, b64) {
-                        (Some(t), None) => t.as_bytes().to_vec(),
-                        (None, Some(b)) => BASE64_STANDARD.decode(b).map_err(|e| {
-                            format!("RexInvalidInput: files[{idx}] invalid base64: {e}")
-                        })?,
-                        _ => {
-                            return Err(format!(
-                                "RexInvalidInput: files[{idx}] must specify exactly one of `text` or `base64`"
-                            ));
-                        }
-                    };
-                    files.push(RexPasteFile { name, bytes });
+                if name == "terminals_readFile" {
+                    self.files.read(client, target, obj, timeout).await
+                } else {
+                    self.files.paste(client, target, obj, timeout).await
                 }
-
-                let total_bytes = client
-                    .paste_files(sid, bid, &files, None, timeout)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(json!({
-                    "pasted": files.len(),
-                    "totalBytes": total_bytes,
-                }))
             }
             "events_waitFor" => {
                 let ev_type = obj.get("type").and_then(Value::as_str);
@@ -611,7 +825,14 @@ impl ToolDispatcher for RexDispatcher {
         &self,
         args: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-        Box::pin(async move { Ok(self.run_search(args).await) })
+        Box::pin(async move {
+            if let Some(grant) = &self.credential
+                && !grant.is_active().await
+            {
+                return Err("PolicyDenied: credential is no longer active".into());
+            }
+            Ok(self.run_search(args).await)
+        })
     }
 
     fn describe(&self, name: &str) -> Value {
@@ -636,7 +857,16 @@ fn req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, String> {
                     .map(|f| f as u64)
             })
         })
+        .map(|n| n.min(600_000))
         .ok_or_else(|| format!("RexInvalidInput: missing required non-negative integer `{key}`"))
+}
+
+fn contains_command(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj.contains_key("command") || obj.values().any(contains_command),
+        Value::Array(items) => items.iter().any(contains_command),
+        _ => false,
+    }
 }
 
 fn to_snake_payload(obj: &Map<String, Value>, skip: &[&str]) -> Map<String, Value> {
