@@ -13,11 +13,16 @@ pub use config::{
 };
 pub use control::{CONTROL_SUBPROTOCOL, RexControl, RexEventMessage, RexWelcomeInfo};
 pub use data::{
-    DATA_SUBPROTOCOL_TERMINAL, DataWelcome, TerminalActivity, TerminalStreamParser,
-    decode_server_handshake, encode_hello_from_ticket, encode_resume,
+    DATA_SUBPROTOCOL_BYTES, DATA_SUBPROTOCOL_TERMINAL, DEFAULT_TRANSFER_STALL_TIMEOUT, DataWelcome,
+    TerminalActivity, TerminalStreamParser, classify_download_close, classify_upload_close,
+    decode_server_handshake, download_bytes_stream, encode_hello_from_ticket, encode_resume,
+    upload_bytes_stream, upload_chunks,
 };
 pub use error::RexError;
-pub use pool::{RexHostClient, RexRuntimePool};
+pub use pool::{
+    DEFAULT_MAX_FILE_BYTES, RexDownloadedFile, RexFileInfo, RexHostClient, RexPasteFile,
+    RexRuntimePool,
+};
 pub use text::{
     MarkAlignment, OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText,
     TerminalLine, find_output_match, lines_since_mark,
@@ -131,5 +136,47 @@ mod tests {
         assert!(store.get(&id, "session:a", "block:1").is_ok());
         let err = store.get(&id, "session:a", "block:2").unwrap_err();
         assert_eq!(err.tag(), "RexUnknownMark");
+    }
+
+    #[test]
+    fn bytes_stream_close_and_chunking_rules() {
+        assert!(classify_download_close("block:1", true, Some(1000), "").is_ok());
+        assert_eq!(
+            classify_download_close("block:1", false, Some(1000), "")
+                .unwrap_err()
+                .tag(),
+            "RexTransferIncomplete"
+        );
+        assert_eq!(
+            classify_download_close("block:1", false, Some(4000), "block closed")
+                .unwrap_err()
+                .tag(),
+            "RexBlockClosed"
+        );
+        assert_eq!(
+            classify_download_close("block:1", true, Some(1011), "read error")
+                .unwrap_err()
+                .tag(),
+            "RexDataStreamFailed"
+        );
+
+        assert!(classify_upload_close("block:1", Some(1000), "").is_ok());
+        assert_eq!(
+            classify_upload_close("block:1", Some(4006), "short")
+                .unwrap_err()
+                .tag(),
+            "RexTransferIncomplete"
+        );
+        assert_eq!(
+            classify_upload_close("block:1", Some(4000), "")
+                .unwrap_err()
+                .tag(),
+            "RexBlockClosed"
+        );
+
+        assert_eq!(upload_chunks(&[]).count(), 0);
+        let big = vec![7u8; 140_000];
+        let sizes: Vec<usize> = upload_chunks(&big).map(<[u8]>::len).collect();
+        assert_eq!(sizes, vec![65_536, 65_536, 8_928]);
     }
 }

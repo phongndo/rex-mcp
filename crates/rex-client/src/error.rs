@@ -51,6 +51,14 @@ pub enum RexError {
     },
     #[error("RexDataRejected (0x{reason:02x}): {message}")]
     DataRejected { reason: u8, message: String },
+    #[error("RexDataStreamFailed: {0}")]
+    DataStreamFailed(String),
+    #[error("RexTransferIncomplete: {0}")]
+    TransferIncomplete(String),
+    #[error("RexTransferTooLarge: transfer exceeded {max_bytes} bytes")]
+    TransferTooLarge { max_bytes: usize },
+    #[error("RexTransferStalled: no data received for {stall_ms}ms")]
+    TransferStalled { stall_ms: u64 },
     #[error("RexBlockClosed: block `{0}` closed")]
     BlockClosed(String),
     #[error("RexTerminalExited: block `{block_id}` exited with code {exit_code:?}")]
@@ -110,6 +118,10 @@ impl RexError {
             Self::ServerTimeout(_) => "RexServerTimeout",
             Self::Server { .. } => "RexServerError",
             Self::DataRejected { .. } => "RexDataRejected",
+            Self::DataStreamFailed(_) => "RexDataStreamFailed",
+            Self::TransferIncomplete(_) => "RexTransferIncomplete",
+            Self::TransferTooLarge { .. } => "RexTransferTooLarge",
+            Self::TransferStalled { .. } => "RexTransferStalled",
             Self::BlockClosed(_) => "RexBlockClosed",
             Self::TerminalExited { .. } => "RexTerminalExited",
             Self::UnknownMark { .. } => "RexUnknownMark",

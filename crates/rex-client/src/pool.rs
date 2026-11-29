@@ -2,10 +2,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
-use crate::data::{DATA_SUBPROTOCOL_TERMINAL, TerminalActivity, open_terminal_activity};
+use crate::data::{
+    DATA_SUBPROTOCOL_TERMINAL, DEFAULT_TRANSFER_STALL_TIMEOUT, TerminalActivity,
+    download_bytes_stream, open_terminal_activity, upload_bytes_stream,
+};
 use crate::text::{
     OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText, find_output_match,
 };
@@ -13,6 +18,34 @@ use crate::{RexConfig, RexControl, RexError, RexEventMessage, RexWelcomeInfo};
 
 const DEFAULT_TAIL_BYTES: usize = 65_536;
 const DEFAULT_SETTLE: Duration = Duration::from_millis(100);
+pub const DEFAULT_MAX_FILE_BYTES: usize = 1_048_576;
+
+/// Metadata returned by `com.superlogical.terminal.download_begin`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RexFileInfo {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub modified_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Result of downloading a file from a terminal's machine via `rex.data.bytes.v1`.
+#[derive(Clone, Debug)]
+pub struct RexDownloadedFile {
+    pub info: RexFileInfo,
+    pub not_modified: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// One file to upload and paste into a terminal via `upload_begin` + `rex.data.bytes.v1`.
+#[derive(Clone, Debug)]
+pub struct RexPasteFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
 
 /// High-level Rex client bound to one Rex server (local or remote host).
 #[derive(Clone)]
@@ -443,6 +476,161 @@ impl RexHostClient {
                 }
             }
         }
+    }
+
+    /// Downloads a regular file on a terminal's machine via `download_begin` + `rex.data.bytes.v1`.
+    ///
+    /// Relative paths resolve against the terminal foreground process's working directory; a leading
+    /// `~` expands to the home directory on the target host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_file(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        path: &str,
+        if_none_match: Option<&str>,
+        max_bytes: Option<usize>,
+        stall_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
+    ) -> Result<RexDownloadedFile, RexError> {
+        let limit = max_bytes.unwrap_or(DEFAULT_MAX_FILE_BYTES);
+        let stall = stall_timeout.unwrap_or(DEFAULT_TRANSFER_STALL_TIMEOUT);
+        let data_ref = format!("download:{}", Uuid::new_v4().hyphenated());
+        let mut args = json!({
+            "ref": data_ref,
+            "path": path,
+        });
+        if let Some(etag) = if_none_match {
+            args["if_none_match"] = Value::String(etag.to_owned());
+        }
+
+        let resp = self
+            .call_block_method(
+                session_id,
+                block_id,
+                "download_begin",
+                Some(args),
+                request_timeout,
+            )
+            .await?;
+
+        let info = RexFileInfo {
+            path: resp
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(path)
+                .to_owned(),
+            name: resp
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            size: resp.get("size").and_then(Value::as_u64).unwrap_or(0),
+            modified_at: resp
+                .get("modified_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            version: resp
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        };
+
+        if resp
+            .get("not_modified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(RexDownloadedFile {
+                info,
+                not_modified: true,
+                bytes: Vec::new(),
+            });
+        }
+
+        let ticket = resp
+            .get("ticket")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RexError::InvalidResponse("download_begin missing ticket".to_owned()))?;
+
+        let bytes = download_bytes_stream(
+            &self.control.config().endpoint,
+            block_id,
+            ticket,
+            limit,
+            stall,
+        )
+        .await?;
+
+        Ok(RexDownloadedFile {
+            info,
+            not_modified: false,
+            bytes,
+        })
+    }
+
+    /// Uploads one or more files via `upload_begin` + `rex.data.bytes.v1`; once all files in the
+    /// batch arrive, Rex types their shell-escaped stored paths into the terminal.
+    pub async fn paste_files(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        files: &[RexPasteFile],
+        stall_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
+    ) -> Result<usize, RexError> {
+        if files.is_empty() {
+            return Err(RexError::InvalidInput(
+                "paste_files requires at least one file".to_owned(),
+            ));
+        }
+        let stall = stall_timeout.unwrap_or(DEFAULT_TRANSFER_STALL_TIMEOUT);
+        let batch_id = (files.len() > 1).then(|| Uuid::new_v4().hyphenated().to_string());
+        let mut total_bytes = 0usize;
+
+        for (index, file) in files.iter().enumerate() {
+            if file.name.trim().is_empty() {
+                return Err(RexError::InvalidInput(format!(
+                    "paste_files entry {index} has empty file name"
+                )));
+            }
+            let data_ref = format!("upload:{}", Uuid::new_v4().hyphenated());
+            let mut args = json!({
+                "ref": data_ref,
+                "name": file.name,
+                "size": file.bytes.len(),
+            });
+            if let Some(ref batch) = batch_id {
+                args["batch"] = Value::String(batch.clone());
+                args["index"] = json!(index);
+                args["count"] = json!(files.len());
+            }
+            let resp = self
+                .call_block_method(
+                    session_id,
+                    block_id,
+                    "upload_begin",
+                    Some(args),
+                    request_timeout,
+                )
+                .await?;
+            let ticket = resp.get("ticket").and_then(Value::as_str).ok_or_else(|| {
+                RexError::InvalidResponse("upload_begin missing ticket".to_owned())
+            })?;
+
+            upload_bytes_stream(
+                &self.control.config().endpoint,
+                block_id,
+                ticket,
+                &file.bytes,
+                stall,
+            )
+            .await?;
+            total_bytes += file.bytes.len();
+        }
+
+        Ok(total_bytes)
     }
 }
 
