@@ -1,0 +1,15 @@
+[package]
+name = "rex-codemode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Embedded JavaScript/TypeScript Code Mode sandbox powered by Earendil Works' djs engine."
+
+[dependencies]
+djs-embed.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

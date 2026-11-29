@@ -1,0 +1,58 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/phongndo/rex-mcp"
+keywords = ["rex", "mcp", "terminal", "agent", "codemode"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+djs-embed = { git = "https://github.com/earendil-works/djs.git", rev = "f868622dbf406a461409213b6d84c971a087c4e9" }
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+rand = "0.9"
+regex = "1"
+rmcp = { version = "3.12", features = [
+  "server",
+  "transport-io",
+  "transport-streamable-http-server",
+  "transport-streamable-http-server-session",
+  "tower",
+  "schemars",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+rex-auth = { path = "crates/rex-auth" }
+rex-client = { path = "crates/rex-client" }
+rex-codemode = { path = "crates/rex-codemode" }
+rex-mcp-server = { path = "crates/rex-mcp-server" }
+rex-policy = { path = "crates/rex-policy" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"

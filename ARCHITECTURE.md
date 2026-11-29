@@ -1,0 +1,91 @@
+# rex-mcp Architecture
+
+`rex-mcp` is an open-source, single-binary Rust MCP server for the [Rex](https://www.superlogical.com/rex/docs) terminal multiplexer. It bridges both **local CLI/IDE harnesses** (`stdio`) and **remote always-on cloud agents** (Grok Bot, OpenAI Dots, Meta Muse, Claude Web, ChatGPT over Streamable HTTP) to one or more Rex servers with embedded Code Mode and scoped permissions.
+
+---
+
+## Design Principles
+
+1. **Host-agnostic & self-contained:** Zero external runtime dependencies (no Node, no Python, no C compiler, no external IdP). Runs on macOS and Linux for any Rex user.
+2. **Protocol-first compatibility:** Built on [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) v3.12 implementing **MCP `2026-07-28`** (`server/discover`, stateless Streamable HTTP, progress, cancellation, Tasks) with full **`2025-11-25`** fallback (`initialize`).
+3. **Never double-nest Code Mode:** Harnesses without client-side JS Code Mode use `--mode=codemode` (`rex_search`, `rex_describe`, `rex_execute`); harnesses with native Code Mode (Codex, OpenCode, Pi) use `--mode=tools`.
+4. **Secure by default for remote access:** Remote Streamable HTTP binds `127.0.0.1` by default, requires OAuth 2.1 (PKCE + RFC 9728/8707) or scoped Bearer tokens, defaults to least-privilege scopes (`readonly` / `sandboxed`), and enforces policy inside Rust at every host call — never trusting sandboxed JS.
+5. **Forward-compatible with Rex upgrades:** Negotiates Rex control API revisions dynamically and inspects `help.all` schemas rather than hard-breaking on newer Rex previews.
+
+---
+
+## Crate Architecture
+
+```text
+                       ┌──────────────────────┐
+                       │       rex-mcp        │  CLI: stdio | serve | pair | auth | doctor
+                       └──────────┬───────────┘
+                                  │
+                       ┌──────────▼───────────┐
+                       │    rex-mcp-server    │  rmcp v3.12 (stdio + Streamable HTTP/SSE)
+                       │  codemode  │  tools  │  MCP 2026-07-28 + 2025-11-25
+                       └─┬────────┬─┴──────┬──┘
+                         │        │        │
+            ┌────────────▼──┐  ┌──▼──────┐ ┌▼────────────┐
+            │ rex-codemode  │  │rex-auth │ │ rex-policy  │
+            │  (djs-embed)  │  │OAuth2.1 │ │scopes/audit │
+            └───────┬───────┘  │pairing  │ └──────┬──────┘
+                    │          └─────────┘        │
+                    └─────────────┬───────────────┘
+                                  │ (policy-checked dispatch)
+                       ┌──────────▼───────────┐
+                       │      rex-client      │  /api/control + /api/data + waits + marks
+                       │   RexRuntimePool     │  local socket + hosts.list() remote hosts
+                       └──────────────────────┘
+```
+
+### 1. `rex-client` — Native Async Rex Protocol Client
+- **Transport:** `tokio-tungstenite` over Unix domain sockets (handling paths with spaces such as macOS `~/Library/Application Support/rex/server.sock`) and `ws://` / `wss://` (Rustls).
+- **Control channel (`rex.control.v1`):** Handshakes with `api_revision` negotiation (`min..=max`), correlates concurrent requests by `id`, maps server error codes to typed `RexError` variants, tracks session attachments lazily (auto-attaching once per session per connection), and distributes server/session/block events to bounded subscribers.
+- **Data channel (`rex.data.terminal.v1`):** Implements the binary `HELLO`/`WELCOME`/`REJECT`/`RESUME` framing and strips `ESC _ rex1;<nonce>;<json> ESC \` inline control frames across chunk boundaries. Shares one activity watcher per block across concurrent waits.
+- **High-level primitives (inspired by `dmmulroy/rex-sdk`):**
+  - `terminals.mark` + `RexMarkStore` (256-entry per-session LRU keyed by `markId`): captures trailing anchor lines + byte offsets before `writeLine` so `waitForOutput({ since })` never false-matches prior scrollback or the typed command.
+  - `terminals.waitForOutput`: zero-polling burst-settled tail reader using Rust's linear-time, ReDoS-safe `regex` crate.
+  - `terminals.waitForQuiet` & `terminals.waitForExit`: event/activity-driven waits with explicit `{ timedOut: true } | { timedOut: false, ... }` outcomes.
+  - `targets.sessionForBlock`: resolves `REX_BLOCK` → `sessionId` via `target.resolve` for Rex `0.1.0-preview.23`+ where `REX_SESSION` is no longer injected.
+  - `RexRuntimePool`: caches one runtime per host (`"local"` default, resolving named hosts via local `hosts.list()`).
+
+### 2. `rex-codemode` — Embedded `djs-embed` JS/TS Sandbox
+- Uses [`earendil-works/djs`](https://github.com/earendil-works/djs) (`djs-embed`) — the same `no_std` Rust JS/TS engine built for Pi's codemode — wrapped behind an internal `CodeModeEngine` trait.
+- Compiles the host shim (exposing `tools.rex_*`, `rex_search`, `describeTool`, `here`, and `console`) once into a `Send + Sync` `Image` with frozen builtins.
+- Each `rex_execute` script compiles via `Source::typescript_module` (erasing TS types automatically) and executes inside bounded `Limits` (memory cap, instruction fuel, slice quantum, wall-clock deadline).
+- Async tool calls suspend the stackless VM (`Step::Wait(Vec<CallId>)`), run concurrently on `tokio` through the policy-checked dispatcher, and feed typed `Data` values back via `vm.resolve`.
+
+### 3. `rex-policy` — Scoped Permissions & Audit Trail
+Every operation carries a required `Scope` and target metadata. Policy enforcement runs in Rust before any Rex RPC is dispatched (covering both `--mode=tools` and every host call from `djs` inside `rex_execute`):
+
+- **Scopes:** `rex:read`, `rex:layout`, `rex:write`, `rex:files`, `rex:session:admin`, `rex:client`, `rex:server:admin`.
+- **Presets:**
+  - `readonly` — `rex:read`, local host only (safest default for inspection).
+  - `sandboxed` — `rex:read`, `rex:layout`, `rex:write`, `rex:session:admin`, **confined to `owned-only` sessions/blocks** created by that principal (recommended default for autonomous cloud agents like Grok Bot, OpenAI Dots, Meta Muse).
+  - `operator` — full workspace & terminal control across allowed hosts, excluding `rex:server:admin`.
+  - `full` — unrestricted (default for local `stdio` where the OS user already owns the Rex socket; explicit opt-in for remote).
+- **Resource confinement:**
+  - Host allowlist (`local`, named hosts, or `*`).
+  - Session selector (`All`, `AllowPrefixes(Vec<String>)`, or `OwnedOnly` tracked per principal).
+- **Audit log:** Append-only JSONL recording timestamp, principal/client label, host, operation, target IDs, decision (`allow`/`deny`), and error tag (with optional argument redaction).
+
+### 4. `rex-auth` — Single-User OAuth 2.1 + T3-Style Pairing
+Inspired by T3 Code's `outside-agents` and `remote-access` design so any user can connect cloud agents safely without deploying an external identity provider:
+
+- **Discovery:** `GET /.well-known/oauth-protected-resource` (RFC 9728) and `GET /.well-known/oauth-authorization-server` (RFC 8414), plus `WWW-Authenticate: Bearer resource_metadata="..."` on `401` and `error="insufficient_scope"` on `403`.
+- **Client registration:** Supports both **CIMD** (Client ID Metadata Documents — HTTPS URL `client_id`) and **Dynamic Client Registration** (`POST /oauth/register`) for ChatGPT/Dots, Meta Muse, Claude, and Codex.
+- **Authorization flow:** OAuth 2.1 Authorization Code + mandatory PKCE (`S256`) + RFC 8707 `resource` audience binding. Ownership is proven on `/oauth/authorize` via a short-lived one-time pairing code generated locally with `rex-mcp pair`, where the user confirms or narrows the granted preset/scopes.
+- **Scoped Bearer tokens:** `rex-mcp auth token create --label <name> --preset <preset> --ttl <duration>` mints opaque high-entropy tokens stored as SHA-256 hashes (plaintext shown once), revocable anytime via `rex-mcp auth revoke <id>`.
+
+### 5. `rex-mcp-server` & `rex-mcp` CLI
+- **Local harnesses:** `rex-mcp stdio [--mode codemode|tools] [--preset full|...]`
+- **Remote & cloud agents:** `rex-mcp serve [--bind 127.0.0.1:7298] [--public-url https://...] [--tailscale-serve | --tailscale-funnel]`
+- **Diagnostics:** `rex-mcp doctor` verifies local Rex socket reachability, API revision negotiation, configured Rex hosts, and active auth state.
+
+---
+
+## Implementation Phases
+
+- **Phase 1 (Foundation — this scaffold):** Full Cargo workspace, `rex-policy` (scopes, presets, `owned-only` confinement, audit log), `rex-client` (Unix/WS control protocol, `mark`/`since`, `waitForOutput`/`waitForQuiet`/`waitForExit`, `readTail`, `sessionForBlock`, multi-host pool), `rex-codemode` (`djs-embed` async engine), `rex-auth` (OAuth 2.1 + PKCE + pairing + scoped tokens), `rex-mcp-server` (`rmcp` v3.12 dual-mode stdio + HTTP server), and `rex-mcp` CLI.
+- **Phase 2 (Hardening & Cloud Ecosystem):** Full `rex.data.bytes.v1` file transfer (`readFile`/`pasteFiles`), MCP `2026-07-28` Tasks for multi-minute waits, `io.modelcontextprotocol/events` webhooks for always-on bots, `rex-mcp install` auto-configurator for harnesses, and `--tailscale-serve` / `--tailscale-funnel` supervisor lifecycle.

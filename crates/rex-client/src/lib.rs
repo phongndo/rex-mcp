@@ -1,0 +1,135 @@
+//! Native async Rust client for the Rex server control and data APIs.
+
+mod config;
+mod control;
+pub mod data;
+mod error;
+mod pool;
+pub mod text;
+
+pub use config::{
+    AmbientContext, REX_API_MAX_REVISION, REX_API_MIN_REVISION, RexClientInfo, RexConfig,
+    RexEndpoint, default_socket_path, default_socket_path_for, parse_server_address,
+};
+pub use control::{CONTROL_SUBPROTOCOL, RexControl, RexEventMessage, RexWelcomeInfo};
+pub use data::{
+    DATA_SUBPROTOCOL_TERMINAL, DataWelcome, TerminalActivity, TerminalStreamParser,
+    decode_server_handshake, encode_hello_from_ticket, encode_resume,
+};
+pub use error::RexError;
+pub use pool::{RexHostClient, RexRuntimePool};
+pub use text::{
+    MarkAlignment, OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText,
+    TerminalLine, find_output_match, lines_since_mark,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    use super::*;
+
+    #[test]
+    fn parses_unix_urls_with_spaces_and_http_addresses() {
+        let ep =
+            parse_server_address("unix:///Users/dp/Library/Application%20Support/rex/server.sock")
+                .unwrap();
+        assert_eq!(
+            ep,
+            RexEndpoint::Socket(PathBuf::from(
+                "/Users/dp/Library/Application Support/rex/server.sock"
+            ))
+        );
+        assert_eq!(
+            parse_server_address("http://100.122.138.125:7297").unwrap(),
+            RexEndpoint::Url("ws://100.122.138.125:7297".to_owned())
+        );
+        assert_eq!(
+            parse_server_address("https://rex.example.ts.net").unwrap(),
+            RexEndpoint::Url("wss://rex.example.ts.net".to_owned())
+        );
+        assert_eq!(
+            parse_server_address("127.0.0.1:7297").unwrap(),
+            RexEndpoint::Url("ws://127.0.0.1:7297".to_owned())
+        );
+    }
+
+    #[test]
+    fn encodes_and_decodes_binary_data_handshakes() {
+        let raw_ticket = [0x42u8; 16];
+        let encoded = URL_SAFE_NO_PAD.encode(raw_ticket);
+        let hello = encode_hello_from_ticket(&encoded).unwrap();
+        assert_eq!(hello[0], 0x01);
+        assert_eq!(&hello[1..], &raw_ticket);
+
+        let mut welcome = [0u8; 32];
+        welcome[0] = 0x81;
+        welcome[1..17].copy_from_slice(&[0x11u8; 16]);
+        welcome[20..24].copy_from_slice(&60_000u32.to_le_bytes());
+        welcome[24..32].copy_from_slice(&999u64.to_le_bytes());
+        let decoded = decode_server_handshake(&welcome).unwrap();
+        assert_eq!(decoded.resume_ttl_ms, 60_000);
+        assert_eq!(decoded.channel_nonce, 999);
+
+        let rej = decode_server_handshake(&[0x82, 0x02]).unwrap_err();
+        assert_eq!(rej.tag(), "RexDataRejected");
+    }
+
+    #[test]
+    fn apc_parser_handles_arbitrary_splits_and_spoofed_nonces() {
+        let nonce = 12345u64;
+        let payload = format!(
+            "hello\x1b_rex1;99999;{{\"type\":\"child_exited\",\"exit_code\":99}}\x1b\\\
+             world\x1b_rex1;{nonce};{{\"type\":\"child_exited\",\"exit_code\":0}}\x1b\\!"
+        );
+        let bytes = payload.as_bytes();
+        // Feed 1 byte at a time to test every split point.
+        let mut parser = TerminalStreamParser::new(nonce);
+        let mut total_out = 0;
+        let mut exits = Vec::new();
+        for b in bytes {
+            let (out, ex) = parser.push(&[*b]);
+            total_out += out;
+            exits.extend(ex);
+        }
+        assert_eq!(exits, vec![0]);
+        assert!(total_out > "helloworld!".len());
+    }
+
+    #[test]
+    fn mark_alignment_and_output_matching() {
+        let before = RexTerminalText::from_tail("old pass\n$ ", 11, false);
+        let mark = RexTerminalMark::from_text(&before);
+        let after = RexTerminalText::from_tail("old pass\n$ cargo test\n3 passed\n", 31, false);
+        let found = find_output_match(
+            &after,
+            &OutputPattern::Regex {
+                value: r"(\d+) (passed|failed)".to_owned(),
+                flags: None,
+            },
+            Some(&mark),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.alignment, Some(MarkAlignment::Offset));
+        assert_eq!(found.line, "3 passed");
+        assert_eq!(
+            found.groups,
+            vec![Some("3".to_owned()), Some("passed".to_owned())]
+        );
+    }
+
+    #[test]
+    fn mark_store_rejects_wrong_block() {
+        let store = RexMarkStore::new();
+        let text = RexTerminalText::from_tail("hi\n", 3, false);
+        let id = store.put("session:a", "block:1", RexTerminalMark::from_text(&text));
+        assert!(store.get(&id, "session:a", "block:1").is_ok());
+        let err = store.get(&id, "session:a", "block:2").unwrap_err();
+        assert_eq!(err.tag(), "RexUnknownMark");
+    }
+}

@@ -1,0 +1,452 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::net::UnixStream;
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use crate::{REX_API_MAX_REVISION, REX_API_MIN_REVISION, RexConfig, RexEndpoint, RexError};
+
+pub const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
+
+/// Connects a WebSocket over either a Unix domain socket or TCP/TLS without double-dialing.
+pub(crate) async fn dial_ws_tcp_or_unix(
+    endpoint: &RexEndpoint,
+    request: http::Request<()>,
+) -> Result<RexWs, RexError> {
+    match endpoint {
+        RexEndpoint::Socket(path) => {
+            let unix = UnixStream::connect(path).await.map_err(|e| {
+                RexError::Connection(format!("failed to connect to {}: {e}", path.display()))
+            })?;
+            let (ws, _) = tokio_tungstenite::client_async(request, unix)
+                .await
+                .map_err(|e| {
+                    RexError::Handshake(format!(
+                        "WebSocket upgrade failed on {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            Ok(RexWs::Unix(Box::new(ws)))
+        }
+        RexEndpoint::Url(_) => {
+            let (ws, _) = tokio_tungstenite::connect_async(request)
+                .await
+                .map_err(|e| {
+                    RexError::Connection(format!(
+                        "WebSocket connect failed on {}: {e}",
+                        endpoint.display()
+                    ))
+                })?;
+            Ok(RexWs::Tcp(Box::new(ws)))
+        }
+    }
+}
+
+pub(crate) enum RexWs {
+    Unix(Box<WebSocketStream<UnixStream>>),
+    Tcp(Box<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>),
+}
+
+impl RexWs {
+    pub(crate) async fn send(&mut self, msg: Message) -> Result<(), RexError> {
+        match self {
+            Self::Unix(ws) => ws.send(msg).await,
+            Self::Tcp(ws) => ws.send(msg).await,
+        }
+        .map_err(|e| RexError::ConnectionLost(format!("WebSocket send failed: {e}")))
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+    ) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+        match self {
+            Self::Unix(ws) => ws.next().await,
+            Self::Tcp(ws) => ws.next().await,
+        }
+    }
+}
+
+/// A Rex control event received over `/api/control`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RexEventMessage {
+    pub seq: u64,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct RexWelcomeInfo {
+    pub api_revision: u32,
+    pub api_server_revision: u32,
+    pub max_message_bytes: usize,
+    pub client_id: Option<String>,
+    pub resumed: bool,
+    pub features: Vec<String>,
+}
+
+type PendingRequests = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RexError>>>>>;
+
+struct ActiveConnection {
+    tx: mpsc::Sender<String>,
+    pending: PendingRequests,
+    attached: Arc<Mutex<HashSet<String>>>,
+    welcome: RexWelcomeInfo,
+}
+
+/// Persistent, lazily dialed `/api/control` connection with auto-attachment and event broadcast.
+#[derive(Clone)]
+pub struct RexControl {
+    config: RexConfig,
+    conn: Arc<Mutex<Option<ActiveConnection>>>,
+    reconnect_token: Arc<RwLock<Option<String>>>,
+    next_id: Arc<AtomicU64>,
+    events: broadcast::Sender<RexEventMessage>,
+}
+
+impl RexControl {
+    pub fn new(config: RexConfig) -> Self {
+        let (events, _) = broadcast::channel(4096);
+        Self {
+            config,
+            conn: Arc::new(Mutex::new(None)),
+            reconnect_token: Arc::new(RwLock::new(None)),
+            next_id: Arc::new(AtomicU64::new(1)),
+            events,
+        }
+    }
+
+    pub fn config(&self) -> &RexConfig {
+        &self.config
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<RexEventMessage> {
+        self.events.subscribe()
+    }
+
+    /// Ensures the control WebSocket is connected and handshaked, returning its welcome metadata.
+    pub async fn connect(&self) -> Result<RexWelcomeInfo, RexError> {
+        let mut guard = self.conn.lock().await;
+        if let Some(active) = guard.as_ref()
+            && !active.tx.is_closed()
+        {
+            return Ok(active.welcome.clone());
+        }
+        let active = self.dial_and_handshake().await?;
+        let info = active.welcome.clone();
+        *guard = Some(active);
+        Ok(info)
+    }
+
+    /// Calls a Rex control API method, automatically attaching to `session_id` when required.
+    pub async fn call(
+        &self,
+        method: &str,
+        payload: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RexError> {
+        let session_to_attach = payload
+            .as_ref()
+            .and_then(|v| v.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|_| needs_auto_attach(method))
+            .map(str::to_owned);
+
+        if let Some(session_id) = session_to_attach {
+            self.ensure_attached(&session_id).await?;
+        }
+
+        self.raw_request(method, payload, timeout).await
+    }
+
+    pub async fn ensure_attached(&self, session_id: &str) -> Result<(), RexError> {
+        let _ = self.connect().await?;
+        let already = {
+            let guard = self.conn.lock().await;
+            guard
+                .as_ref()
+                .is_some_and(|c| c.attached.try_lock().is_ok_and(|s| s.contains(session_id)))
+        };
+        if already {
+            return Ok(());
+        }
+        let _ = self
+            .raw_request(
+                "session.attach",
+                Some(json!({ "session_id": session_id })),
+                None,
+            )
+            .await?;
+        let guard = self.conn.lock().await;
+        if let Some(active) = guard.as_ref() {
+            active.attached.lock().await.insert(session_id.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn raw_request(
+        &self,
+        method: &str,
+        payload: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RexError> {
+        let _ = self.connect().await?;
+        let (tx, pending, max_bytes) = {
+            let guard = self.conn.lock().await;
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| RexError::ConnectionLost("control connection closed".to_owned()))?;
+            (
+                active.tx.clone(),
+                active.pending.clone(),
+                active.welcome.max_message_bytes,
+            )
+        };
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+        let mut msg = json!({
+            "type": "request",
+            "id": id,
+            "method": method,
+        });
+        if let Some(p) = payload {
+            msg["payload"] = p;
+        }
+        let text = serde_json::to_string(&msg)
+            .map_err(|e| RexError::InvalidInput(format!("failed serializing request: {e}")))?;
+        if text.len() > max_bytes {
+            return Err(RexError::TooLarge(format!(
+                "request `{method}` ({} bytes) exceeds max_message_bytes ({max_bytes})",
+                text.len()
+            )));
+        }
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        pending.lock().await.insert(id.clone(), resp_tx);
+        if tx.send(text).await.is_err() {
+            pending.lock().await.remove(&id);
+            return Err(RexError::ConnectionLost(
+                "control connection closed before request was sent".to_owned(),
+            ));
+        }
+
+        let deadline = timeout.unwrap_or(self.config.request_timeout);
+        match tokio::time::timeout(deadline, resp_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(RexError::ConnectionLost(format!(
+                "connection dropped while waiting for `{method}` (it may have executed)"
+            ))),
+            Err(_) => {
+                pending.lock().await.remove(&id);
+                Err(RexError::RequestTimeout {
+                    method: method.to_owned(),
+                    timeout_ms: deadline.as_millis() as u64,
+                })
+            }
+        }
+    }
+
+    async fn dial_and_handshake(&self) -> Result<ActiveConnection, RexError> {
+        let url = self.config.endpoint.ws_url("/api/control");
+        let mut req = url
+            .into_client_request()
+            .map_err(|e| RexError::Connection(format!("invalid control URL: {e}")))?;
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            http::HeaderValue::from_static(CONTROL_SUBPROTOCOL),
+        );
+
+        let mut ws = tokio::time::timeout(
+            self.config.connect_timeout,
+            dial_ws_tcp_or_unix(&self.config.endpoint, req),
+        )
+        .await
+        .map_err(|_| RexError::Connection("connect timeout".to_owned()))??;
+
+        let mut hello = json!({
+            "type": "hello",
+            "api_revision": REX_API_MAX_REVISION,
+            "api_min_revision": REX_API_MIN_REVISION,
+            "client": self.config.client,
+        });
+        if let Some(tok) = self.reconnect_token.read().await.clone() {
+            hello["reconnect_token"] = Value::String(tok);
+        }
+        ws.send(Message::Text(hello.to_string().into())).await?;
+
+        let welcome_msg = tokio::time::timeout(self.config.connect_timeout, ws.next())
+            .await
+            .map_err(|_| RexError::Handshake("timed out waiting for welcome".to_owned()))?
+            .ok_or_else(|| RexError::Handshake("server closed before welcome".to_owned()))?
+            .map_err(|e| RexError::Handshake(format!("error reading welcome: {e}")))?;
+
+        let raw_text = match welcome_msg {
+            Message::Text(t) => t.to_string(),
+            Message::Close(frame) => {
+                let reason = frame
+                    .as_ref()
+                    .map(|f| f.reason.to_string())
+                    .unwrap_or_default();
+                return Err(RexError::Handshake(format!(
+                    "server rejected handshake: {reason}"
+                )));
+            }
+            other => {
+                return Err(RexError::Handshake(format!(
+                    "expected text welcome, got {other:?}"
+                )));
+            }
+        };
+
+        let parsed: Value = serde_json::from_str(&raw_text)
+            .map_err(|e| RexError::Handshake(format!("invalid welcome JSON: {e}")))?;
+        if parsed.get("type").and_then(Value::as_str) != Some("welcome")
+            || parsed.get("protocol").and_then(Value::as_str) != Some(CONTROL_SUBPROTOCOL)
+        {
+            return Err(RexError::Handshake(format!(
+                "unexpected welcome envelope: {raw_text}"
+            )));
+        }
+
+        let api_revision = parsed
+            .get("api_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        if !(REX_API_MIN_REVISION..=REX_API_MAX_REVISION).contains(&api_revision) {
+            return Err(RexError::UnsupportedApiRevision {
+                server: api_revision,
+                min: REX_API_MIN_REVISION,
+                max: REX_API_MAX_REVISION,
+            });
+        }
+        let api_server_revision = parsed
+            .get("api_server_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(api_revision as u64) as u32;
+        let max_message_bytes = parsed
+            .pointer("/limits/max_message_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(1_048_576) as usize;
+        let client_id = parsed
+            .pointer("/client/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let resumed = parsed
+            .pointer("/client/resumed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(tok) = parsed
+            .pointer("/client/reconnect_token")
+            .and_then(Value::as_str)
+        {
+            *self.reconnect_token.write().await = Some(tok.to_owned());
+        }
+        let features = parsed
+            .get("features")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let welcome = RexWelcomeInfo {
+            api_revision,
+            api_server_revision,
+            max_message_bytes,
+            client_id,
+            resumed,
+            features,
+        };
+
+        let (tx, mut rx) = mpsc::channel::<String>(256);
+        let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
+        let attached = Arc::new(Mutex::new(HashSet::new()));
+        let pending_reader = pending.clone();
+        let events_tx = self.events.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    outbound = rx.recv() => {
+                        match outbound {
+                            Some(text) => {
+                                if ws.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    inbound = ws.next() => {
+                        let Some(frame) = inbound else { break };
+                        let Ok(msg) = frame else { break };
+                        match msg {
+                            Message::Text(text) => {
+                                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                                    break;
+                                };
+                                match val.get("type").and_then(Value::as_str) {
+                                    Some("response") => {
+                                        if let Some(id) = val.get("id").and_then(Value::as_str)
+                                            && let Some(waiter) = pending_reader.lock().await.remove(id)
+                                        {
+                                            if let Some(err) = val.get("error") {
+                                                let code = err.get("code").and_then(Value::as_str).unwrap_or("internal");
+                                                let status = err.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
+                                                let message = err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned();
+                                                let _ = waiter.send(Err(RexError::from_server_error(code, status, message)));
+                                            } else {
+                                                let payload = val.get("payload").cloned().unwrap_or(Value::Null);
+                                                let _ = waiter.send(Ok(payload));
+                                            }
+                                        }
+                                    }
+                                    Some("event") => {
+                                        let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                                        let payload = val.get("payload").cloned().unwrap_or(Value::Null);
+                                        let _ = events_tx.send(RexEventMessage { seq, payload });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Drop all pending waiters so callers receive RexConnectionLost cleanly.
+            pending_reader.lock().await.clear();
+        });
+
+        Ok(ActiveConnection {
+            tx,
+            pending,
+            attached,
+            welcome,
+        })
+    }
+}
+
+fn needs_auto_attach(method: &str) -> bool {
+    !matches!(
+        method,
+        "session.attach"
+            | "session.attach_all"
+            | "session.bootstrap"
+            | "session.detach"
+            | "session.list"
+            | "session.create"
+            | "client.list"
+            | "client.perform"
+    )
+}

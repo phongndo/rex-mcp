@@ -1,0 +1,22 @@
+[package]
+name = "rex-mcp-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dual-mode (Code Mode + Tools) and dual-transport (stdio + Streamable HTTP) rmcp v3.12 server for Rex."
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+http.workspace = true
+rex-auth.workspace = true
+rex-client.workspace = true
+rex-codemode.workspace = true
+rex-policy.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
