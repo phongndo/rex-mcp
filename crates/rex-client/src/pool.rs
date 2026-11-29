@@ -778,6 +778,87 @@ impl RexHostClient {
         Ok((reply.info, stream))
     }
 
+    /// Creates a detached dial tunnel block in `session_id` that connects to `host:port` on the
+    /// Rex server's machine for every stream this client opens. Returns the block ID.
+    pub async fn create_dial_tunnel(
+        &self,
+        session_id: &str,
+        host: &str,
+        port: u16,
+        label: Option<&str>,
+        client_address: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<String, RexError> {
+        // Tunnels belong to the calling client only while it is attached to the session.
+        self.control.ensure_attached(session_id).await?;
+        let created = self
+            .control
+            .call(
+                "session.new_block",
+                Some(crate::tunnel::dial_block_args(
+                    session_id,
+                    host,
+                    port,
+                    label,
+                    client_address,
+                )),
+                timeout,
+            )
+            .await?;
+        created
+            .get("block_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                RexError::InvalidResponse("session.new_block returned no block_id".into())
+            })
+    }
+
+    /// Opens one TCP connection through a dial tunnel this client owns.
+    pub async fn open_tunnel_stream(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<crate::RexTunnelStream, RexError> {
+        self.control.ensure_attached(session_id).await?;
+        let ticket = self
+            .control
+            .call(
+                "data.connect",
+                Some(crate::tunnel::conn_ticket_args(session_id, block_id)),
+                timeout,
+            )
+            .await?;
+        let ticket = ticket
+            .get("ticket")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RexError::InvalidResponse("data.connect missing ticket".into()))?;
+        crate::tunnel::open_tunnel_stream(
+            &self.control.config().endpoint,
+            ticket,
+            timeout.unwrap_or(DEFAULT_TRANSFER_STALL_TIMEOUT),
+        )
+        .await
+    }
+
+    /// Closes a block, ending the program or tunnel in it.
+    pub async fn close_block(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(), RexError> {
+        self.control
+            .call(
+                "block.close",
+                Some(json!({ "session_id": session_id, "block_id": block_id })),
+                timeout,
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// Uploads one or more files via `upload_begin` + `rex.data.bytes.v1`; once all files in the
     /// batch arrive, Rex types their shell-escaped stored paths into the terminal.
     pub async fn paste_files(

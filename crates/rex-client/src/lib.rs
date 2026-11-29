@@ -8,6 +8,7 @@ mod error;
 mod follow;
 mod pool;
 pub mod text;
+mod tunnel;
 
 pub use config::{
     AmbientContext, REX_API_MAX_REVISION, REX_API_MIN_REVISION, RexClientInfo, RexConfig,
@@ -30,6 +31,7 @@ pub use text::{
     MarkAlignment, OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText,
     TerminalLine, find_output_match, lines_since_mark,
 };
+pub use tunnel::{RexTunnelStream, TUNNEL_DIAL_FLAVOR, classify_tunnel_close};
 
 #[cfg(test)]
 mod tests {

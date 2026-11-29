@@ -21,6 +21,8 @@ const UPLOAD_CHUNK_SIZE: usize = 65_536;
 const MSG_HELLO: u8 = 0x01;
 const MSG_RESUME: u8 = 0x02;
 const MSG_WELCOME: u8 = 0x81;
+#[cfg(test)]
+pub(crate) const MSG_WELCOME_FOR_TESTS: u8 = MSG_WELCOME;
 const MSG_REJECT: u8 = 0x82;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,6 +370,16 @@ async fn open_bytes_stream(
     ticket: &str,
     stall_timeout: Duration,
 ) -> Result<crate::control::RexWs, RexError> {
+    open_bytes_stream_with_cap(endpoint, ticket, stall_timeout, UPLOAD_CHUNK_SIZE).await
+}
+
+/// Opens a `rex.data.bytes.v1` stream whose incoming messages may be up to `max_message` bytes.
+pub(crate) async fn open_bytes_stream_with_cap(
+    endpoint: &RexEndpoint,
+    ticket: &str,
+    stall_timeout: Duration,
+    max_message: usize,
+) -> Result<crate::control::RexWs, RexError> {
     let hello = encode_hello_from_ticket(ticket)?;
     let url = endpoint.ws_url("/api/data");
     let mut req = url
@@ -378,8 +390,8 @@ async fn open_bytes_stream(
         http::HeaderValue::from_static(DATA_SUBPROTOCOL_BYTES),
     );
     let config = WebSocketConfig::default()
-        .max_frame_size(Some(UPLOAD_CHUNK_SIZE))
-        .max_message_size(Some(UPLOAD_CHUNK_SIZE));
+        .max_frame_size(Some(max_message))
+        .max_message_size(Some(max_message));
     with_stall_timeout(stall_timeout, async {
         let mut ws = dial_ws_with_config(endpoint, req, Some(config)).await?;
         ws.send(Message::Binary(hello.to_vec().into())).await?;
