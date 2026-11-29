@@ -20,6 +20,7 @@ djs-embed = { git = "https://github.com/earendil-works/djs.git", rev = "f868622d
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
+qrcode = { version = "0.14", default-features = false }
 jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
 rustix = { version = "1", features = ["fs"] }
 http = "1"

@@ -17,6 +17,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 jsonc-parser.workspace = true
+qrcode.workspace = true
 rex-auth.workspace = true
 rex-client.workspace = true
 rex-mcp-server.workspace = true
