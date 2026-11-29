@@ -42,7 +42,9 @@
 ### 1. `rex-client` — Native Async Rex Protocol Client
 - **Transport:** `tokio-tungstenite` over Unix domain sockets (handling paths with spaces such as macOS `~/Library/Application Support/rex/server.sock`) and `ws://` / `wss://` (Rustls).
 - **Control channel (`rex.control.v1`):** Handshakes with `api_revision` negotiation (`min..=max`), correlates concurrent requests by `id`, maps server error codes to typed `RexError` variants, tracks session attachments lazily (auto-attaching once per session per connection), and distributes server/session/block events to bounded subscribers.
-- **Data channel (`rex.data.terminal.v1`):** Implements the binary `HELLO`/`WELCOME`/`REJECT`/`RESUME` framing and strips `ESC _ rex1;<nonce>;<json> ESC \` inline control frames across chunk boundaries. Shares one activity watcher per block across concurrent waits.
+- **Data channels (`rex.data.terminal.v1` + `rex.data.bytes.v1`):**
+  - Terminal stream: binary `HELLO`/`WELCOME`/`REJECT`/`RESUME` framing and chunk-safe `ESC _ rex1;<nonce>;<json> ESC \` inline control parser.
+  - Byte stream: strict half-close + Close `1000` transfer validation, 64 KiB upload chunking, byte cap (`4001` abort), and 30s stall detection powering `terminals_readFile` (`download_begin`) and `terminals_pasteFiles` (`upload_begin` single & batch).
 - **High-level primitives (inspired by `dmmulroy/rex-sdk`):**
   - `terminals.mark` + `RexMarkStore` (256-entry per-session LRU keyed by `markId`): captures trailing anchor lines + byte offsets before `writeLine` so `waitForOutput({ since })` never false-matches prior scrollback or the typed command.
   - `terminals.waitForOutput`: zero-polling burst-settled tail reader using Rust's linear-time, ReDoS-safe `regex` crate.
@@ -79,13 +81,13 @@ Inspired by T3 Code's `outside-agents` and `remote-access` design so any user ca
 - **Scoped Bearer tokens:** `rex-mcp auth token create --label <name> --preset <preset> --ttl <duration>` mints opaque high-entropy tokens stored as SHA-256 hashes (plaintext shown once), revocable anytime via `rex-mcp auth revoke <id>`.
 
 ### 5. `rex-mcp-server` & `rex-mcp` CLI
-- **Local harnesses:** `rex-mcp stdio [--mode codemode|tools] [--preset full|...]`
-- **Remote & cloud agents:** `rex-mcp serve [--bind 127.0.0.1:7298] [--public-url https://...] [--tailscale-serve | --tailscale-funnel]`
+- **Local harnesses:** `rex-mcp stdio [--mode codemode|tools] [--preset full|...]` and `rex-mcp install --target <claude|codex|opencode|pi|agy|fx|copilot|zed|muse|all> [--write]` (dry-run by default; lossless JSON/JSONC/TOML merging with per-harness quirks like Codex `env_vars` and `fx` `shared: false`).
+- **Remote & cloud agents:** `rex-mcp serve [--bind 127.0.0.1:7298] [--public-url https://...] [--tailscale-serve | --tailscale-funnel] [--webhook-allow-hosts ...]` with 15s MCP `notifications/progress` heartbeats on long waits/scripts and SSRF-hardened HMAC-SHA256 event webhook leases (`webhooks_subscribe` / `list` / `unsubscribe`).
 - **Diagnostics:** `rex-mcp doctor` verifies local Rex socket reachability, API revision negotiation, configured Rex hosts, and active auth state.
 
 ---
 
-## Implementation Phases
+## Implementation Status
 
-- **Phase 1 (Foundation — this scaffold):** Full Cargo workspace, `rex-policy` (scopes, presets, `owned-only` confinement, audit log), `rex-client` (Unix/WS control protocol, `mark`/`since`, `waitForOutput`/`waitForQuiet`/`waitForExit`, `readTail`, `sessionForBlock`, multi-host pool), `rex-codemode` (`djs-embed` async engine), `rex-auth` (OAuth 2.1 + PKCE + pairing + scoped tokens), `rex-mcp-server` (`rmcp` v3.12 dual-mode stdio + HTTP server), and `rex-mcp` CLI.
-- **Phase 2 (Hardening & Cloud Ecosystem):** Full `rex.data.bytes.v1` file transfer (`readFile`/`pasteFiles`), MCP `2026-07-28` Tasks for multi-minute waits, `io.modelcontextprotocol/events` webhooks for always-on bots, `rex-mcp install` auto-configurator for harnesses, and `--tailscale-serve` / `--tailscale-funnel` supervisor lifecycle.
+- **Phase 1 (Foundation — complete):** Full Cargo workspace, `rex-policy` (scopes, presets, `owned-only` confinement, audit log), `rex-client` (Unix/WS control protocol, `mark`/`since`, `waitForOutput`/`waitForQuiet`/`waitForExit`, `readTail`, `sessionForBlock`, multi-host pool), `rex-codemode` (`djs-embed` async engine), `rex-auth` (OAuth 2.1 + PKCE + pairing + scoped tokens), `rex-mcp-server` (`rmcp` v3.12 dual-mode stdio + HTTP server), and `rex-mcp` CLI.
+- **Phase 2 (Hardening & Cloud Ecosystem — complete):** Full `rex.data.bytes.v1` file transfers (`terminals_readFile` / `terminals_pasteFiles`), MCP progress heartbeats on long waits/scripts, SSRF-hardened HMAC-SHA256 webhooks (`webhooks_subscribe` / `list` / `unsubscribe`) with `owned-only` isolation, `rex-mcp install` auto-configurator for 9 harnesses, `--tailscale-serve` / `--tailscale-funnel` supervisor lifecycle, end-to-end HTTP OAuth 2.1 + Streamable HTTP integration tests, and multi-target GitHub Release CI.
