@@ -133,6 +133,8 @@ struct PersistedState {
     #[serde(default)]
     registration_key: Option<String>,
     auth_codes: BTreeMap<String, StoredAuthCode>,
+    #[serde(default)]
+    approvals: BTreeMap<String, ApprovalRecord>,
 }
 
 impl PersistedState {
@@ -248,6 +250,8 @@ fn consent_policy(cap: &GrantPolicy, preset: Preset) -> GrantPolicy {
         hosts,
         sessions,
         allow_read_unowned: chosen.allow_read_unowned && cap.allow_read_unowned,
+        // Consent can only pick a narrower preset; whether denials escalate is the pairing's choice.
+        approvals: cap.approvals,
     }
 }
 
@@ -272,6 +276,70 @@ impl StoredToken {
         !self.revoked && self.expires_at_unix.is_none_or(|expires| expires > now)
     }
 }
+
+/// Lifecycle of an approval request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    /// Approved and already executed; it can never run again.
+    Consumed,
+}
+
+/// A call a grant's policy denied, waiting for the owner's decision.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub id: String,
+    pub principal_id: String,
+    pub label: String,
+    pub operation: String,
+    pub host: String,
+    pub session_id: Option<String>,
+    pub block_id: Option<String>,
+    /// The exact arguments that run if approved.
+    pub arguments: serde_json::Value,
+    /// Why the policy denied the call.
+    pub reason: String,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub status: ApprovalStatus,
+    /// Also grant ownership of the call's session to this grant (until the server restarts).
+    #[serde(default)]
+    pub remember: bool,
+    #[serde(default)]
+    pub decided_at_unix: Option<i64>,
+}
+
+/// Input to [`AuthStore::request_approval`].
+#[derive(Clone, Debug)]
+pub struct NewApproval {
+    pub principal_id: String,
+    pub label: String,
+    pub operation: String,
+    pub host: String,
+    pub session_id: Option<String>,
+    pub block_id: Option<String>,
+    pub arguments: serde_json::Value,
+    pub reason: String,
+}
+
+/// What a waiting agent learns when it checks its request.
+#[derive(Clone, Debug)]
+pub enum ApprovalClaim {
+    Pending,
+    Denied,
+    Expired,
+    /// Approved: the caller now holds the only right to run it.
+    Approved(Box<ApprovalRecord>),
+}
+
+pub const APPROVAL_TTL: Duration = Duration::from_secs(15 * 60);
+pub const MAX_PENDING_APPROVALS_PER_GRANT: usize = 8;
+pub const MAX_APPROVAL_ARGUMENT_BYTES: usize = 16 * 1024;
+/// Decided requests stay listed this long for auditing before they are pruned.
+const APPROVAL_RETENTION_SECS: i64 = 24 * 3600;
 
 /// Plaintext token returned exactly once at creation time.
 #[derive(Clone, Debug, Serialize)]
@@ -367,6 +435,144 @@ impl AuthStore {
         tokio::task::spawn_blocking(move || op(&store))
             .await
             .map_err(|err| std::io::Error::other(err.to_string()))?
+    }
+
+    /// Records a denied call as a pending approval request.
+    pub fn request_approval(&self, request: NewApproval) -> Result<ApprovalRecord, AuthError> {
+        let size = serde_json::to_vec(&request.arguments)?.len();
+        if size > MAX_APPROVAL_ARGUMENT_BYTES {
+            return Err(AuthError::InvalidRequest(format!(
+                "call arguments are {size} bytes; approvals hold at most {MAX_APPROVAL_ARGUMENT_BYTES}"
+            )));
+        }
+        self.db.update(|state| {
+            let now = now_unix();
+            prune_approvals(state, now);
+            let pending = state
+                .approvals
+                .values()
+                .filter(|a| {
+                    a.principal_id == request.principal_id
+                        && a.status == ApprovalStatus::Pending
+                        && a.expires_at_unix > now
+                })
+                .count();
+            if pending >= MAX_PENDING_APPROVALS_PER_GRANT {
+                return Err(AuthError::InvalidRequest(format!(
+                    "this grant already has {MAX_PENDING_APPROVALS_PER_GRANT} pending approvals"
+                )));
+            }
+            let mut raw = [0u8; 6];
+            rand::rng().fill_bytes(&mut raw);
+            let record = ApprovalRecord {
+                id: format!("apr_{}", hex::encode(raw)),
+                principal_id: request.principal_id,
+                label: request.label,
+                operation: request.operation,
+                host: request.host,
+                session_id: request.session_id,
+                block_id: request.block_id,
+                arguments: request.arguments,
+                reason: request.reason,
+                created_at_unix: now,
+                expires_at_unix: expiry(now, APPROVAL_TTL)?,
+                status: ApprovalStatus::Pending,
+                remember: false,
+                decided_at_unix: None,
+            };
+            state.approvals.insert(record.id.clone(), record.clone());
+            Ok(record)
+        })
+    }
+
+    /// Lists approval requests, newest first. Without `all`, only pending ones.
+    pub fn list_approvals(&self, all: bool) -> Result<Vec<ApprovalRecord>, AuthError> {
+        let now = now_unix();
+        self.db.read(|state| {
+            let mut list: Vec<_> = state
+                .approvals
+                .values()
+                .filter(|a| all || (a.status == ApprovalStatus::Pending && a.expires_at_unix > now))
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| {
+                b.created_at_unix
+                    .cmp(&a.created_at_unix)
+                    .then(b.id.cmp(&a.id))
+            });
+            Ok(list)
+        })
+    }
+
+    /// The owner's decision. Only a pending, unexpired request can be decided.
+    pub fn decide_approval(
+        &self,
+        id: &str,
+        approve: bool,
+        remember: bool,
+    ) -> Result<ApprovalRecord, AuthError> {
+        self.db.update(|state| {
+            let now = now_unix();
+            let record = state
+                .approvals
+                .get_mut(id)
+                .ok_or_else(|| AuthError::InvalidRequest(format!("unknown approval {id}")))?;
+            if record.status != ApprovalStatus::Pending {
+                return Err(AuthError::InvalidRequest(format!(
+                    "approval {id} was already decided"
+                )));
+            }
+            if record.expires_at_unix <= now {
+                return Err(AuthError::InvalidRequest(format!("approval {id} expired")));
+            }
+            record.status = if approve {
+                ApprovalStatus::Approved
+            } else {
+                ApprovalStatus::Denied
+            };
+            record.remember = approve && remember;
+            record.decided_at_unix = Some(now);
+            Ok(record.clone())
+        })
+    }
+
+    /// Checks a request on behalf of the grant that made it. An approved request is consumed in
+    /// an atomic update, so it can run at most once. Other states are answered from a cached read,
+    /// so polling a pending request never rewrites the store.
+    pub fn claim_approval(&self, id: &str, principal_id: &str) -> Result<ApprovalClaim, AuthError> {
+        let classify = |record: &ApprovalRecord, now: i64| match record.status {
+            ApprovalStatus::Pending if record.expires_at_unix <= now => Ok(ApprovalClaim::Expired),
+            ApprovalStatus::Pending => Ok(ApprovalClaim::Pending),
+            ApprovalStatus::Denied => Ok(ApprovalClaim::Denied),
+            ApprovalStatus::Consumed => Err(AuthError::InvalidRequest(format!(
+                "approval {id} was already used"
+            ))),
+            ApprovalStatus::Approved => Ok(ApprovalClaim::Approved(Box::new(record.clone()))),
+        };
+        let seen = self.db.read(|state| {
+            let record = state
+                .approvals
+                .get(id)
+                .filter(|a| a.principal_id == principal_id)
+                .ok_or_else(|| AuthError::NotFound(id.to_owned()))?;
+            classify(record, now_unix())
+        })?;
+        if !matches!(seen, ApprovalClaim::Approved(_)) {
+            return Ok(seen);
+        }
+        self.db.update(|state| {
+            let record = state
+                .approvals
+                .get_mut(id)
+                .filter(|a| a.principal_id == principal_id)
+                .ok_or_else(|| AuthError::NotFound(id.to_owned()))?;
+            // Re-check under the lock: another claimer may have consumed it first.
+            let claim = classify(record, now_unix())?;
+            if matches!(claim, ApprovalClaim::Approved(_)) {
+                record.status = ApprovalStatus::Consumed;
+            }
+            Ok(claim)
+        })
     }
 
     /// Mints a long-lived scoped Bearer token (e.g. for Grok Bot, scripts, or CI).
@@ -760,6 +966,14 @@ impl AuthStore {
     }
 }
 
+fn prune_approvals(state: &mut PersistedState, now: i64) {
+    state.approvals.retain(|_, a| {
+        let settled = a.decided_at_unix.unwrap_or(a.expires_at_unix);
+        a.status == ApprovalStatus::Pending && a.expires_at_unix > now
+            || settled + APPROVAL_RETENTION_SECS > now
+    });
+}
+
 fn revoke_family(state: &mut PersistedState, id: &str) -> Result<(), AuthError> {
     let token = state
         .tokens
@@ -1100,6 +1314,101 @@ mod tests {
             daemon
                 .exchange_refresh_token(&second.refresh_token, None)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn approvals_are_decided_once_and_consumed_atomically() {
+        let store = AuthStore::in_memory();
+        let request = || NewApproval {
+            principal_id: "grant:a".into(),
+            label: "bot".into(),
+            operation: "terminals_writeLine".into(),
+            host: "local".into(),
+            session_id: Some("session:1".into()),
+            block_id: Some("block:1".into()),
+            arguments: serde_json::json!({"text": "ls"}),
+            reason: "PolicyDenied: not owned".into(),
+        };
+        let record = store.request_approval(request()).unwrap();
+        assert!(matches!(
+            store.claim_approval(&record.id, "grant:a").unwrap(),
+            ApprovalClaim::Pending
+        ));
+        // Another grant cannot see or claim it.
+        assert!(store.claim_approval(&record.id, "grant:b").is_err());
+        store.decide_approval(&record.id, true, true).unwrap();
+        assert!(store.decide_approval(&record.id, false, false).is_err());
+        let ApprovalClaim::Approved(approved) =
+            store.claim_approval(&record.id, "grant:a").unwrap()
+        else {
+            panic!("expected approval");
+        };
+        assert!(approved.remember);
+        assert_eq!(approved.arguments["text"], "ls");
+        assert!(store.claim_approval(&record.id, "grant:a").is_err());
+
+        let denied = store.request_approval(request()).unwrap();
+        store.decide_approval(&denied.id, false, true).unwrap();
+        assert!(matches!(
+            store.claim_approval(&denied.id, "grant:a").unwrap(),
+            ApprovalClaim::Denied
+        ));
+        for _ in 0..MAX_PENDING_APPROVALS_PER_GRANT {
+            store.request_approval(request()).unwrap();
+        }
+        assert!(store.request_approval(request()).is_err());
+        let mut huge = request();
+        huge.principal_id = "grant:c".into();
+        huge.arguments = serde_json::json!({"text": "x".repeat(MAX_APPROVAL_ARGUMENT_BYTES)});
+        assert!(store.request_approval(huge).is_err());
+        assert_eq!(
+            store.list_approvals(false).unwrap().len(),
+            MAX_PENDING_APPROVALS_PER_GRANT
+        );
+    }
+
+    #[test]
+    fn approvals_cross_processes_and_polling_does_not_rewrite_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let daemon = AuthStore::open(&path).unwrap();
+        let cli = AuthStore::open(&path).unwrap();
+        let record = daemon
+            .request_approval(NewApproval {
+                principal_id: "grant:a".into(),
+                label: "bot".into(),
+                operation: "sessions_destroy".into(),
+                host: "local".into(),
+                session_id: Some("session:1".into()),
+                block_id: None,
+                arguments: serde_json::json!({"sessionId": "session:1"}),
+                reason: "PolicyDenied".into(),
+            })
+            .unwrap();
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        for _ in 0..3 {
+            assert!(matches!(
+                daemon.claim_approval(&record.id, "grant:a").unwrap(),
+                ApprovalClaim::Pending
+            ));
+        }
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            written
+        );
+        assert_eq!(cli.list_approvals(false).unwrap()[0].id, record.id);
+        cli.decide_approval(&record.id, true, false).unwrap();
+        assert!(matches!(
+            daemon.claim_approval(&record.id, "grant:a").unwrap(),
+            ApprovalClaim::Approved(_)
+        ));
+        // A second daemon handle sees it consumed.
+        let other = AuthStore::open(&path).unwrap();
+        assert!(other.claim_approval(&record.id, "grant:a").is_err());
+        assert_eq!(
+            cli.list_approvals(true).unwrap()[0].status,
+            ApprovalStatus::Consumed
         );
     }
 

@@ -71,6 +71,10 @@ pub struct GrantPolicy {
     pub sessions: SessionRule,
     /// Whether `OwnedOnly` still allows reading non-owned sessions when `rex:read` is granted.
     pub allow_read_unowned: bool,
+    /// When set, a call this policy denies becomes a pending approval request that the owner can
+    /// approve from the `rex-mcp approvals` CLI instead of failing outright.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approvals: bool,
 }
 
 impl GrantPolicy {
@@ -81,6 +85,7 @@ impl GrantPolicy {
                 hosts: HostRule::LocalOnly,
                 sessions: SessionRule::All,
                 allow_read_unowned: true,
+                approvals: false,
             },
             Preset::Sandboxed => Self {
                 scopes: [
@@ -94,6 +99,7 @@ impl GrantPolicy {
                 hosts: HostRule::LocalOnly,
                 sessions: SessionRule::OwnedOnly,
                 allow_read_unowned: false,
+                approvals: false,
             },
             Preset::Operator => Self {
                 scopes: [
@@ -109,12 +115,14 @@ impl GrantPolicy {
                 hosts: HostRule::All,
                 sessions: SessionRule::All,
                 allow_read_unowned: true,
+                approvals: false,
             },
             Preset::Full => Self {
                 scopes: Scope::all().into_iter().collect(),
                 hosts: HostRule::All,
                 sessions: SessionRule::All,
                 allow_read_unowned: true,
+                approvals: false,
             },
         }
     }

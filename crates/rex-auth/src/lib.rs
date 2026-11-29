@@ -10,8 +10,10 @@ pub use http_routes::{
     OAuthConfig, oauth_router, www_authenticate_insufficient_scope, www_authenticate_unauthorized,
 };
 pub use store::{
-    AuthError, AuthStore, IssuedPairingCode, IssuedToken, OAuthClient, OAuthTokenPair, TokenKind,
-    TokenSummary, VerifiedCredential, sha256_hex, verify_pkce_s256,
+    APPROVAL_TTL, ApprovalClaim, ApprovalRecord, ApprovalStatus, AuthError, AuthStore,
+    IssuedPairingCode, IssuedToken, MAX_APPROVAL_ARGUMENT_BYTES, MAX_PENDING_APPROVALS_PER_GRANT,
+    NewApproval, OAuthClient, OAuthTokenPair, TokenKind, TokenSummary, VerifiedCredential,
+    sha256_hex, verify_pkce_s256,
 };
 
 /// Default state path for auth store (`$XDG_STATE_HOME/rex-mcp/auth.json` or `~/.local/state/rex-mcp/auth.json`).
