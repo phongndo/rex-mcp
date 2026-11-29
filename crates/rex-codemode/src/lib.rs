@@ -336,9 +336,20 @@ pub fn data_to_json(data: &Data) -> JsonValue {
     match data {
         Data::Undefined | Data::Null | Data::Hole => JsonValue::Null,
         Data::Bool(b) => JsonValue::Bool(*b),
-        Data::Number(n) => serde_json::Number::from_f64(*n)
-            .map(JsonValue::Number)
-            .unwrap_or(JsonValue::Null),
+        Data::Number(n) => {
+            // Preserve JS safe integers as JSON integers so downstream schemas and `as_u64`/`as_i64` work cleanly.
+            if n.is_finite() && n.fract() == 0.0 {
+                if *n >= 0.0 && *n <= 9_007_199_254_740_991.0 {
+                    return JsonValue::Number(serde_json::Number::from(*n as u64));
+                }
+                if *n >= -9_007_199_254_740_991.0 && *n < 0.0 {
+                    return JsonValue::Number(serde_json::Number::from(*n as i64));
+                }
+            }
+            serde_json::Number::from_f64(*n)
+                .map(JsonValue::Number)
+                .unwrap_or(JsonValue::Null)
+        }
         Data::String(s) => JsonValue::String(s.clone()),
         Data::Bytes(bytes) => JsonValue::Array(
             bytes
@@ -488,5 +499,14 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CodeModeError::OutOfFuel));
+    }
+
+    #[test]
+    fn converts_js_safe_integers_to_json_integers() {
+        assert_eq!(data_to_json(&Data::Number(0.0)).as_u64(), Some(0));
+        assert_eq!(data_to_json(&Data::Number(300.0)).as_u64(), Some(300));
+        assert_eq!(data_to_json(&Data::Number(-42.0)).as_i64(), Some(-42));
+        assert_eq!(data_to_json(&Data::Number(0.5)).as_f64(), Some(0.5));
+        assert_eq!(data_to_json(&Data::Number(0.5)).as_u64(), None);
     }
 }
