@@ -125,6 +125,7 @@ impl DownloadReply {
 pub struct RexHostClient {
     control: RexControl,
     marks: RexMarkStore,
+    activity: crate::activity::ActivityHub,
 }
 
 impl RexHostClient {
@@ -132,6 +133,7 @@ impl RexHostClient {
         Self {
             control: RexControl::new(config),
             marks: RexMarkStore::new(),
+            activity: Default::default(),
         }
     }
 
@@ -352,31 +354,38 @@ impl RexHostClient {
         Ok(code)
     }
 
+    /// Subscribes to the block's shared terminal activity stream, opening it if needed.
     async fn open_activity(
         &self,
         session_id: &str,
         block_id: &str,
-    ) -> Result<tokio::sync::mpsc::Receiver<Result<TerminalActivity, RexError>>, RexError> {
+    ) -> Result<crate::activity::ActivityRx, RexError> {
         self.control.ensure_attached(session_id).await?;
-        let ticket_resp = self
-            .control
-            .call(
-                "data.connect",
-                Some(json!({
-                    "session_id": session_id,
-                    "block_id": block_id,
-                    "data_ref_id": "terminal",
-                    "subprotocol": DATA_SUBPROTOCOL_TERMINAL,
-                })),
-                None,
-            )
-            .await?;
-        let ticket = ticket_resp
-            .get("ticket")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RexError::InvalidResponse("data.connect missing ticket".to_owned()))?
-            .to_owned();
-        open_terminal_activity(self.control.config().endpoint.clone(), ticket).await
+        self.activity
+            .subscribe(session_id, block_id, || async {
+                let ticket_resp = self
+                    .control
+                    .call(
+                        "data.connect",
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "data_ref_id": "terminal",
+                            "subprotocol": DATA_SUBPROTOCOL_TERMINAL,
+                        })),
+                        None,
+                    )
+                    .await?;
+                let ticket = ticket_resp
+                    .get("ticket")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RexError::InvalidResponse("data.connect missing ticket".to_owned())
+                    })?
+                    .to_owned();
+                open_terminal_activity(self.control.config().endpoint.clone(), ticket).await
+            })
+            .await
     }
 
     /// Zero-polling push-driven wait until a line matches `pattern`, returning `Ok(None)` on timeout.

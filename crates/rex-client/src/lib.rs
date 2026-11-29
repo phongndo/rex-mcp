@@ -1,5 +1,6 @@
 //! Native async Rust client for the Rex server control and data APIs.
 
+mod activity;
 mod config;
 mod control;
 pub mod data;
