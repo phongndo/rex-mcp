@@ -5,6 +5,7 @@ mod config;
 mod control;
 pub mod data;
 mod error;
+mod follow;
 mod pool;
 pub mod text;
 
@@ -20,9 +21,10 @@ pub use data::{
     encode_hello_from_ticket, encode_resume, upload_bytes_stream, upload_chunks,
 };
 pub use error::RexError;
+pub use follow::{FollowAlignment, FollowCursor, FollowStep, fingerprint, follow_step};
 pub use pool::{
-    DEFAULT_MAX_FILE_BYTES, RexDownloadedFile, RexFileInfo, RexHostClient, RexPasteFile,
-    RexRuntimePool, RexUploadFile,
+    DEFAULT_MAX_FILE_BYTES, RexDownloadedFile, RexFileInfo, RexFollowResult, RexHostClient,
+    RexPasteFile, RexRuntimePool, RexUploadFile,
 };
 pub use text::{
     MarkAlignment, OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText,

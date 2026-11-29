@@ -12,6 +12,7 @@ use crate::data::{
     DATA_SUBPROTOCOL_TERMINAL, DEFAULT_TRANSFER_STALL_TIMEOUT, RexByteDownload, TerminalActivity,
     UploadContent, open_terminal_activity, send_upload,
 };
+use crate::follow::{FollowAlignment, FollowCursor, follow_step};
 use crate::text::{
     OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText, find_output_match,
 };
@@ -33,6 +34,22 @@ pub struct RexFileInfo {
     pub modified_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+}
+
+/// Result of [`RexHostClient::follow`].
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RexFollowResult {
+    /// Pass to the next call to continue after these lines.
+    pub cursor: String,
+    pub lines: Vec<String>,
+    /// The final, possibly unfinished line (a prompt or progress bar); omitted once the program exits.
+    pub partial: Option<String>,
+    pub alignment: FollowAlignment,
+    /// Lines dropped because more than `maxLines` arrived since the cursor.
+    pub skipped: usize,
+    pub exit_code: Option<i64>,
+    pub timed_out: bool,
 }
 
 /// Result of downloading a file from a terminal's machine via `rex.data.bytes.v1`.
@@ -465,6 +482,90 @@ impl RexHostClient {
                     return Err(RexError::BlockClosed(block_id.to_owned()));
                 }
                 TerminalActivity::Ready => {}
+            }
+        }
+    }
+
+    /// Returns the complete lines printed since `cursor` (an opaque string from an earlier call),
+    /// waiting up to `timeout` for at least one when none are new yet. Without a cursor, returns
+    /// the newest `max_lines` lines as a starting point.
+    pub async fn follow(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        cursor: Option<&str>,
+        max_lines: usize,
+        max_bytes: Option<usize>,
+        timeout: Duration,
+    ) -> Result<RexFollowResult, RexError> {
+        let cursor = cursor
+            .map(|raw| FollowCursor::decode(raw, session_id, block_id))
+            .transpose()?;
+        let max_lines = max_lines.clamp(1, 2_000);
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| RexError::InvalidInput("wait deadline out of range".into()))?;
+        // Subscribe before the first read so output printed in between still wakes the wait.
+        let mut rx = if cursor.is_some() && !timeout.is_zero() {
+            let mut rx = self.open_activity(session_id, block_id).await?;
+            match rx.recv().await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e),
+                None => return Err(RexError::BlockClosed(block_id.to_owned())),
+            }
+            Some(rx)
+        } else {
+            None
+        };
+        let mut exit_code = self.last_exit(session_id, block_id).await?;
+        loop {
+            let text = self
+                .read_tail(session_id, block_id, max_bytes, None)
+                .await?;
+            let step = follow_step(&text, cursor.as_ref(), exit_code.is_some(), max_lines);
+            let news = !step.lines.is_empty()
+                || matches!(
+                    step.alignment,
+                    FollowAlignment::Start | FollowAlignment::Unaligned
+                );
+            let waiting = rx.is_some() && exit_code.is_none() && Instant::now() < deadline;
+            if news || !waiting {
+                return Ok(RexFollowResult {
+                    cursor: step.next.encode(session_id, block_id),
+                    timed_out: !news && exit_code.is_none() && rx.is_some(),
+                    lines: step.lines,
+                    partial: step.partial,
+                    alignment: step.alignment,
+                    skipped: step.skipped,
+                    exit_code,
+                });
+            }
+            let Some(activity) = rx.as_mut() else {
+                unreachable!("waiting requires a subscription")
+            };
+            match tokio::time::timeout_at(deadline.into(), activity.recv()).await {
+                // Timed out: one last read reports the final state.
+                Err(_) => {}
+                Ok(None) | Ok(Some(Ok(TerminalActivity::Closed))) => {
+                    return Err(RexError::BlockClosed(block_id.to_owned()));
+                }
+                Ok(Some(Err(e))) => return Err(e),
+                Ok(Some(Ok(TerminalActivity::Exited { exit_code: code }))) => {
+                    exit_code = Some(code);
+                }
+                Ok(Some(Ok(_))) => {
+                    let settle_until = (Instant::now() + DEFAULT_SETTLE).min(deadline);
+                    tokio::time::sleep_until(settle_until.into()).await;
+                    while let Ok(more) = activity.try_recv() {
+                        match more? {
+                            TerminalActivity::Exited { exit_code: code } => exit_code = Some(code),
+                            TerminalActivity::Closed => {
+                                return Err(RexError::BlockClosed(block_id.to_owned()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     }
