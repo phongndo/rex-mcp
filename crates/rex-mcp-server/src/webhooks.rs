@@ -614,7 +614,7 @@ fn principal_can_observe_event(
                 .and_then(Value::as_str);
             label.is_some_and(|l| prefixes.iter().any(|p| l.starts_with(p)))
         }
-        SessionRule::OwnedOnly => {
+        SessionRule::OwnedOnly | SessionRule::OwnedWithPrefixes { .. } => {
             if principal.policy.allow_read_unowned {
                 return true;
             }

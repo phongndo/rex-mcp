@@ -25,7 +25,7 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
-    pub(crate) fn from_decision(
+    pub fn from_decision(
         principal: &Principal,
         action: &ActionRequest<'_>,
         denied: Option<&PolicyDenied>,

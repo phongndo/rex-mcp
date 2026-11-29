@@ -44,6 +44,23 @@ pub enum SessionRule {
     AllowPrefixes { prefixes: Vec<String> },
     /// Mutations are confined to sessions created by this principal.
     OwnedOnly,
+    /// Both the session label and ownership must satisfy the grant.
+    OwnedWithPrefixes { prefixes: Vec<String> },
+}
+
+impl SessionRule {
+    pub fn prefixes(&self) -> Option<&[String]> {
+        match self {
+            Self::AllowPrefixes { prefixes } | Self::OwnedWithPrefixes { prefixes } => {
+                Some(prefixes)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn requires_ownership(&self) -> bool {
+        matches!(self, Self::OwnedOnly | Self::OwnedWithPrefixes { .. })
+    }
 }
 
 /// Effective authorization policy attached to an authenticated principal or local stdio session.
@@ -250,44 +267,75 @@ impl PolicyEngine {
         decision
     }
 
-    fn check(&self, principal: &Principal, action: &ActionRequest<'_>) -> Result<(), PolicyDenied> {
-        if !principal.policy.has_scope(action.required_scope) {
-            return Err(PolicyDenied::MissingScope {
-                operation: action.operation.to_owned(),
-                required: action.required_scope,
-            });
+    /// Authorizes access to a caller's own registry. Individual objects must still be
+    /// checked against their stored host and session before they are exposed.
+    pub fn authorize_untargeted(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        required_scope: Scope,
+    ) -> Result<(), PolicyDenied> {
+        let action = ActionRequest {
+            operation,
+            required_scope,
+            is_mutation: false,
+            host: "*",
+            session_id: None,
+            session_label: None,
+            block_id: None,
+        };
+        let decision = Self::check_scope(principal, &action);
+        self.audit.record(AuditEntry::from_decision(
+            principal,
+            &action,
+            decision.as_ref().err(),
+        ));
+        decision
+    }
+
+    fn check_scope(principal: &Principal, action: &ActionRequest<'_>) -> Result<(), PolicyDenied> {
+        if principal.policy.has_scope(action.required_scope) {
+            return Ok(());
         }
+        Err(PolicyDenied::MissingScope {
+            operation: action.operation.to_owned(),
+            required: action.required_scope,
+        })
+    }
+
+    pub fn check(
+        &self,
+        principal: &Principal,
+        action: &ActionRequest<'_>,
+    ) -> Result<(), PolicyDenied> {
+        Self::check_scope(principal, action)?;
         if !principal.policy.hosts.allows(action.host) {
             return Err(PolicyDenied::HostDenied {
                 host: action.host.to_owned(),
             });
         }
         if let Some(session_id) = action.session_id {
-            match &principal.policy.sessions {
-                SessionRule::All => {}
-                SessionRule::AllowPrefixes { prefixes } => {
-                    let allowed = action
-                        .session_label
-                        .is_some_and(|label| prefixes.iter().any(|p| label.starts_with(p)));
-                    if !allowed {
-                        return Err(PolicyDenied::SessionDenied {
-                            session_id: session_id.to_owned(),
-                            reason: format!("label must match prefixes {prefixes:?}"),
-                        });
-                    }
-                }
-                SessionRule::OwnedOnly => {
-                    let owns = self
-                        .ownership
-                        .owns_session(&principal.id, action.host, session_id);
-                    if !owns && (action.is_mutation || !principal.policy.allow_read_unowned) {
-                        return Err(PolicyDenied::SessionDenied {
-                            session_id: session_id.to_owned(),
-                            reason: "grant is confined to sessions created by this client"
-                                .to_owned(),
-                        });
-                    }
-                }
+            let rule = &principal.policy.sessions;
+            if let Some(prefixes) = rule.prefixes()
+                && !action
+                    .session_label
+                    .is_some_and(|label| prefixes.iter().any(|p| label.starts_with(p)))
+            {
+                return Err(PolicyDenied::SessionDenied {
+                    session_id: session_id.to_owned(),
+                    reason: format!("label must match prefixes {prefixes:?}"),
+                });
+            }
+            if rule.requires_ownership()
+                && (action.is_mutation || !principal.policy.allow_read_unowned)
+                && !self
+                    .ownership
+                    .owns_session(&principal.id, action.host, session_id)
+            {
+                return Err(PolicyDenied::SessionDenied {
+                    session_id: session_id.to_owned(),
+                    reason: "grant is confined to sessions created by this client".to_owned(),
+                });
             }
         }
         Ok(())
