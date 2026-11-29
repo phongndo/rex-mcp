@@ -11,17 +11,17 @@ pub use config::{
     AmbientContext, REX_API_MAX_REVISION, REX_API_MIN_REVISION, RexClientInfo, RexConfig,
     RexEndpoint, default_socket_path, default_socket_path_for, parse_server_address,
 };
-pub use control::{CONTROL_SUBPROTOCOL, RexControl, RexEventMessage, RexWelcomeInfo};
+pub use control::{CONTROL_SUBPROTOCOL, RexControl, RexEventMessage, RexEventView, RexWelcomeInfo};
 pub use data::{
     DATA_SUBPROTOCOL_BYTES, DATA_SUBPROTOCOL_TERMINAL, DEFAULT_TRANSFER_STALL_TIMEOUT, DataWelcome,
-    TerminalActivity, TerminalStreamParser, classify_download_close, classify_upload_close,
-    decode_server_handshake, download_bytes_stream, encode_hello_from_ticket, encode_resume,
-    upload_bytes_stream, upload_chunks,
+    RexByteDownload, TerminalActivity, TerminalStreamParser, classify_download_close,
+    classify_upload_close, decode_server_handshake, download_bytes_stream,
+    encode_hello_from_ticket, encode_resume, upload_bytes_stream, upload_chunks,
 };
 pub use error::RexError;
 pub use pool::{
     DEFAULT_MAX_FILE_BYTES, RexDownloadedFile, RexFileInfo, RexHostClient, RexPasteFile,
-    RexRuntimePool,
+    RexRuntimePool, RexUploadFile,
 };
 pub use text::{
     MarkAlignment, OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText,

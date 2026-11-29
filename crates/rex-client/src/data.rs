@@ -11,7 +11,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::RexEndpoint;
 use crate::RexError;
-use crate::control::dial_ws_tcp_or_unix;
+use crate::control::{RexWs, dial_ws_tcp_or_unix, dial_ws_with_config};
+use tokio_tungstenite::tungstenite::{Bytes, protocol::WebSocketConfig};
 
 pub const DATA_SUBPROTOCOL_TERMINAL: &str = "rex.data.terminal.v1";
 pub const DATA_SUBPROTOCOL_BYTES: &str = "rex.data.bytes.v1";
@@ -376,33 +377,141 @@ async fn open_bytes_stream(
         "Sec-WebSocket-Protocol",
         http::HeaderValue::from_static(DATA_SUBPROTOCOL_BYTES),
     );
-    let mut ws = dial_ws_tcp_or_unix(endpoint, req).await?;
-    ws.send(Message::Binary(hello.to_vec().into()))
-        .await
-        .map_err(|e| RexError::Connection(format!("failed sending bytes HELLO: {e}")))?;
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(UPLOAD_CHUNK_SIZE))
+        .max_message_size(Some(UPLOAD_CHUNK_SIZE));
+    with_stall_timeout(stall_timeout, async {
+        let mut ws = dial_ws_with_config(endpoint, req, Some(config)).await?;
+        ws.send(Message::Binary(hello.to_vec().into())).await?;
+        match ws
+            .next()
+            .await
+            .transpose()
+            .map_err(|e| RexError::ConnectionLost(e.to_string()))?
+        {
+            Some(Message::Binary(bytes)) => {
+                decode_server_handshake(&bytes)?;
+                Ok(ws)
+            }
+            _ => Err(RexError::Handshake(
+                "expected binary WELCOME on bytes stream".into(),
+            )),
+        }
+    })
+    .await
+}
 
-    let first = tokio::time::timeout(stall_timeout, ws.next())
+async fn with_stall_timeout<T>(
+    timeout: Duration,
+    io: impl std::future::Future<Output = Result<T, RexError>>,
+) -> Result<T, RexError> {
+    tokio::time::timeout(timeout, io)
         .await
         .map_err(|_| RexError::TransferStalled {
-            stall_ms: stall_timeout.as_millis() as u64,
+            stall_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
         })?
-        .ok_or_else(|| RexError::Handshake("bytes data socket closed before WELCOME".to_owned()))?
-        .map_err(|e| RexError::Handshake(format!("bytes data handshake read failed: {e}")))?;
+}
 
-    match first {
-        Message::Binary(bytes) => {
-            let _welcome = decode_server_handshake(&bytes)?;
-            Ok(ws)
+/// An ordered download. The last page is complete only after the peer confirms EOF.
+pub struct RexByteDownload {
+    ws: RexWs,
+    block_id: String,
+    max_bytes: u64,
+    received: u64,
+    stall: Duration,
+    pending: Bytes,
+    done: bool,
+}
+
+impl RexByteDownload {
+    pub(crate) async fn open(
+        endpoint: &RexEndpoint,
+        block_id: &str,
+        ticket: &str,
+        max_bytes: u64,
+        stall: Duration,
+    ) -> Result<Self, RexError> {
+        Ok(Self {
+            ws: open_bytes_stream(endpoint, ticket, stall).await?,
+            block_id: block_id.to_owned(),
+            max_bytes,
+            received: 0,
+            stall,
+            pending: Bytes::new(),
+            done: false,
+        })
+    }
+
+    async fn fill(&mut self) -> Result<(), RexError> {
+        let mut saw_eof = false;
+        // Keepalive frames do not count as file progress or reset this deadline.
+        let next = async {
+            loop {
+                match self
+                    .ws
+                    .next()
+                    .await
+                    .transpose()
+                    .map_err(|e| RexError::ConnectionLost(e.to_string()))?
+                {
+                    Some(Message::Binary(chunk)) if !saw_eof && chunk.is_empty() => saw_eof = true,
+                    Some(Message::Binary(chunk)) if !saw_eof => {
+                        self.received = self.received.saturating_add(chunk.len() as u64);
+                        if self.received > self.max_bytes {
+                            let _ = self
+                                .ws
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Library(4001),
+                                    reason: "transfer exceeded max_bytes".into(),
+                                })))
+                                .await;
+                            return Err(RexError::TransferTooLarge {
+                                max_bytes: self.max_bytes.try_into().unwrap_or(usize::MAX),
+                            });
+                        }
+                        self.pending = chunk;
+                        return Ok(());
+                    }
+                    Some(Message::Close(frame)) => {
+                        let code = frame.as_ref().map(|f| u16::from(f.code));
+                        let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
+                        classify_download_close(&self.block_id, saw_eof, code, reason)?;
+                        self.done = true;
+                        return Ok(());
+                    }
+                    Some(Message::Ping(_) | Message::Pong(_)) => {}
+                    None => {
+                        return Err(RexError::TransferIncomplete(
+                            "download ended without confirmation".into(),
+                        ));
+                    }
+                    _ => {
+                        return Err(RexError::DataStreamFailed(
+                            "unexpected frame on download stream".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        with_stall_timeout(self.stall, next).await
+    }
+
+    /// Reads at most `limit` bytes. A successful final page includes a verified EOF and Close 1000.
+    pub async fn read_page(&mut self, limit: usize) -> Result<(Vec<u8>, bool), RexError> {
+        let mut out = Vec::new();
+        loop {
+            if self.pending.is_empty() && !self.done {
+                self.fill().await?;
+            }
+            if self.done || out.len() == limit {
+                return Ok((out, self.done));
+            }
+            let count = (limit - out.len()).min(self.pending.len());
+            out.extend_from_slice(&self.pending.split_to(count));
         }
-        other => Err(RexError::Handshake(format!(
-            "expected binary WELCOME on bytes stream, got {other:?}"
-        ))),
     }
 }
 
-/// Downloads a full file payload over `rex.data.bytes.v1`, enforcing `max_bytes` and `stall_timeout`.
-///
-/// Succeeds only after receiving an empty binary half-close frame followed by server Close `1000`.
 pub async fn download_bytes_stream(
     endpoint: &RexEndpoint,
     block_id: &str,
@@ -410,68 +519,9 @@ pub async fn download_bytes_stream(
     max_bytes: usize,
     stall_timeout: Duration,
 ) -> Result<Vec<u8>, RexError> {
-    let mut ws = open_bytes_stream(endpoint, ticket, stall_timeout).await?;
-    let mut out = Vec::new();
-    let mut saw_eof = false;
-
-    loop {
-        let next_item = tokio::time::timeout(stall_timeout, ws.next())
-            .await
-            .map_err(|_| RexError::TransferStalled {
-                stall_ms: stall_timeout.as_millis() as u64,
-            })?;
-
-        match next_item {
-            Some(Ok(Message::Binary(chunk))) => {
-                if chunk.is_empty() {
-                    if saw_eof {
-                        return Err(RexError::DataStreamFailed(
-                            "server sent duplicate empty EOF frame on download stream".to_owned(),
-                        ));
-                    }
-                    saw_eof = true;
-                    continue;
-                }
-                if saw_eof {
-                    return Err(RexError::DataStreamFailed(
-                        "server sent bytes after empty EOF half-close frame".to_owned(),
-                    ));
-                }
-                if out.len().saturating_add(chunk.len()) > max_bytes {
-                    let _ = ws
-                        .send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Library(4001),
-                            reason: "transfer exceeded max_bytes".into(),
-                        })))
-                        .await;
-                    return Err(RexError::TransferTooLarge { max_bytes });
-                }
-                out.extend_from_slice(&chunk);
-            }
-            Some(Ok(Message::Close(frame))) => {
-                let code = frame.as_ref().map(|f| u16::from(f.code));
-                let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
-                classify_download_close(block_id, saw_eof, code, reason)?;
-                return Ok(out);
-            }
-            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-            Some(Ok(Message::Text(_))) => {
-                return Err(RexError::DataStreamFailed(
-                    "unexpected text frame on rex.data.bytes.v1 download stream".to_owned(),
-                ));
-            }
-            Some(Err(e)) => {
-                return Err(RexError::ConnectionLost(format!(
-                    "download bytes stream failed: {e}"
-                )));
-            }
-            None => {
-                return Err(RexError::TransferIncomplete(
-                    "download stream ended without close frame 1000".to_owned(),
-                ));
-            }
-        }
-    }
+    let mut download =
+        RexByteDownload::open(endpoint, block_id, ticket, max_bytes as u64, stall_timeout).await?;
+    Ok(download.read_page(max_bytes).await?.0)
 }
 
 /// Uploads an exact byte payload over `rex.data.bytes.v1` in ≤64 KiB chunks followed by an empty
@@ -483,57 +533,339 @@ pub async fn upload_bytes_stream(
     bytes: &[u8],
     stall_timeout: Duration,
 ) -> Result<(), RexError> {
-    let mut ws = open_bytes_stream(endpoint, ticket, stall_timeout).await?;
+    send_upload(
+        endpoint,
+        block_id,
+        ticket,
+        UploadContent::Bytes(bytes),
+        stall_timeout,
+    )
+    .await
+}
 
-    for chunk in upload_chunks(bytes) {
-        tokio::time::timeout(
-            stall_timeout,
-            ws.send(Message::Binary(chunk.to_vec().into())),
-        )
-        .await
-        .map_err(|_| RexError::TransferStalled {
-            stall_ms: stall_timeout.as_millis() as u64,
-        })?
-        .map_err(|e| RexError::ConnectionLost(format!("upload chunk send failed: {e}")))?;
+#[derive(Clone, Copy)]
+pub(crate) enum UploadContent<'a> {
+    Bytes(&'a [u8]),
+    Base64(&'a str),
+}
+
+pub(crate) async fn send_upload(
+    endpoint: &RexEndpoint,
+    block_id: &str,
+    ticket: &str,
+    content: UploadContent<'_>,
+    stall_timeout: Duration,
+) -> Result<(), RexError> {
+    let ws = open_bytes_stream(endpoint, ticket, stall_timeout).await?;
+    match ws {
+        RexWs::Tcp(ws) => upload_stream(*ws, block_id, content, stall_timeout).await,
+        RexWs::Unix(ws) => upload_stream(*ws, block_id, content, stall_timeout).await,
     }
+}
 
-    // Empty binary frame marks client half-close (EOF).
-    tokio::time::timeout(stall_timeout, ws.send(Message::Binary(Vec::new().into())))
+async fn upload_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    block_id: &str,
+    content: UploadContent<'_>,
+    stall_timeout: Duration,
+) -> Result<(), RexError> {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut sink, mut stream) = ws.split();
+    let upload = async {
+        let input = match content {
+            UploadContent::Bytes(bytes) => bytes,
+            UploadContent::Base64(s) => s.as_bytes(),
+        };
+        for part in upload_chunks(input) {
+            // Chunk boundaries are multiples of four, so each base64 segment decodes independently.
+            let data = match content {
+                UploadContent::Bytes(_) => part.to_vec(),
+                UploadContent::Base64(_) => base64::engine::general_purpose::STANDARD
+                    .decode(part)
+                    .map_err(|e| RexError::InvalidInput(e.to_string()))?,
+            };
+            with_stall_timeout(stall_timeout, async {
+                sink.send(Message::Binary(data.into()))
+                    .await
+                    .map_err(|e| RexError::ConnectionLost(e.to_string()))
+            })
+            .await?;
+        }
+        with_stall_timeout(stall_timeout, async {
+            sink.send(Message::Binary(Bytes::new()))
+                .await
+                .map_err(|e| RexError::ConnectionLost(e.to_string()))
+        })
         .await
-        .map_err(|_| RexError::TransferStalled {
-            stall_ms: stall_timeout.as_millis() as u64,
-        })?
-        .map_err(|e| RexError::ConnectionLost(format!("upload EOF frame send failed: {e}")))?;
-
-    loop {
-        let next_item = tokio::time::timeout(stall_timeout, ws.next())
-            .await
-            .map_err(|_| RexError::TransferStalled {
-                stall_ms: stall_timeout.as_millis() as u64,
-            })?;
-
-        match next_item {
-            Some(Ok(Message::Close(frame))) => {
-                let code = frame.as_ref().map(|f| u16::from(f.code));
-                let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
-                return classify_upload_close(block_id, code, reason);
-            }
-            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-            Some(Ok(Message::Binary(_) | Message::Text(_))) => {
-                return Err(RexError::DataStreamFailed(
-                    "unexpected data frame from server on upload stream".to_owned(),
-                ));
-            }
-            Some(Err(e)) => {
-                return Err(RexError::ConnectionLost(format!(
-                    "upload stream failed awaiting close confirmation: {e}"
-                )));
-            }
-            None => {
-                return Err(RexError::TransferIncomplete(
-                    "upload stream closed before server confirmation 1000".to_owned(),
-                ));
+    };
+    let confirmation = async {
+        loop {
+            match stream
+                .next()
+                .await
+                .transpose()
+                .map_err(|e| RexError::ConnectionLost(e.to_string()))?
+            {
+                Some(Message::Close(frame)) => {
+                    let code = frame.as_ref().map(|f| u16::from(f.code));
+                    let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
+                    return classify_upload_close(block_id, code, reason);
+                }
+                Some(Message::Ping(_) | Message::Pong(_)) => {}
+                None => {
+                    return Err(RexError::TransferIncomplete(
+                        "upload ended without confirmation".into(),
+                    ));
+                }
+                _ => {
+                    return Err(RexError::DataStreamFailed(
+                        "unexpected frame on upload stream".into(),
+                    ));
+                }
             }
         }
+    };
+    tokio::pin!(confirmation);
+    tokio::select! {
+        biased;
+        result = &mut confirmation => result.and(Err(RexError::TransferIncomplete("server acknowledged before upload EOF".into()))),
+        sent = upload => {
+            let confirmed = with_stall_timeout(stall_timeout, confirmation).await;
+            match (sent, confirmed) {
+                (_, Err(typed @ (RexError::BlockClosed(_) | RexError::DataStreamFailed(_) | RexError::TransferIncomplete(_)))) => Err(typed),
+                (sent, confirmed) => sent.and(confirmed),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_transfer_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::handshake::server::{Request, Response},
+    };
+
+    const TICKET: &str = "AAECAwQFBgcICQoLDA0ODw";
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "tungstenite fixes the handshake callback error type"
+    )]
+    async fn accept_byte_stream(
+        listener: TcpListener,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(socket, |request: &Request, mut response: Response| {
+            assert_eq!(
+                request.headers()["Sec-WebSocket-Protocol"],
+                DATA_SUBPROTOCOL_BYTES
+            );
+            response.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                DATA_SUBPROTOCOL_BYTES.parse().unwrap(),
+            );
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            &ws.next().await.unwrap().unwrap().into_data()[..],
+            &encode_hello_from_ticket(TICKET).unwrap()
+        );
+        let mut welcome = vec![0; 32];
+        welcome[0] = MSG_WELCOME;
+        welcome[24] = 1;
+        ws.send(Message::Binary(welcome.into())).await.unwrap();
+        ws
+    }
+
+    async fn download_fixture(max: u64) -> RexByteDownload {
+        download_fixture_with(max, &[b"abc", b"defg", b""], Some(1000)).await
+    }
+
+    /// Serves `frames` as binary messages, then closes with `close` or drops the socket.
+    async fn download_fixture_with(
+        max: u64,
+        frames: &[&'static [u8]],
+        close: Option<u16>,
+    ) -> RexByteDownload {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let frames = frames.to_vec();
+        tokio::spawn(async move {
+            let mut ws = accept_byte_stream(listener).await;
+            for part in frames {
+                if ws
+                    .send(Message::Binary(Bytes::from_static(part)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            match close {
+                Some(code) => {
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::from(code),
+                            reason: "".into(),
+                        })))
+                        .await;
+                }
+                None => drop(ws),
+            }
+        });
+        RexByteDownload::open(
+            &RexEndpoint::Url(format!("ws://{address}")),
+            "block",
+            TICKET,
+            max,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn preserves_frame_remainders_and_protocol_completion_across_pages() {
+        let mut download = download_fixture(7).await;
+        assert_eq!(
+            download.read_page(4).await.unwrap(),
+            (b"abcd".to_vec(), false)
+        );
+        assert_eq!(
+            download.read_page(3).await.unwrap(),
+            (b"efg".to_vec(), true)
+        );
+        let mut too_small = download_fixture(6).await;
+        assert!(matches!(
+            too_small.read_page(7).await,
+            Err(RexError::TransferTooLarge { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn whole_file_read_at_the_limit_still_requires_eof_and_normal_close() {
+        // limit == max_bytes, as in whole-file reads: filling the page must not skip completion.
+        let mut exact = download_fixture_with(7, &[b"abc", b"defg", b""], Some(1000)).await;
+        assert_eq!(
+            exact.read_page(7).await.unwrap(),
+            (b"abcdefg".to_vec(), true)
+        );
+        let mut grew = download_fixture_with(7, &[b"abc", b"defg", b"h", b""], Some(1000)).await;
+        assert!(matches!(
+            grew.read_page(7).await,
+            Err(RexError::TransferTooLarge { .. })
+        ));
+        let mut failed = download_fixture_with(7, &[b"abc", b"defg", b""], Some(4002)).await;
+        assert!(matches!(
+            failed.read_page(7).await,
+            Err(RexError::DataStreamFailed(_))
+        ));
+        let mut dropped = download_fixture_with(7, &[b"abc", b"defg"], None).await;
+        assert!(dropped.read_page(7).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sends_exact_multiframe_base64_upload_and_waits_for_normal_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = RexEndpoint::Url(format!("ws://{}", listener.local_addr().unwrap()));
+        let expected: Vec<u8> = (0..180_001).map(|i| (i % 251) as u8).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&expected);
+        let (eof_seen, received_eof) = tokio::sync::oneshot::channel();
+        let (allow_close, close_allowed) = tokio::sync::oneshot::channel();
+        let server = async move {
+            let mut ws = accept_byte_stream(listener).await;
+            let mut received = 0;
+            let mut frames = 0;
+            loop {
+                let Message::Binary(bytes) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected a binary upload frame");
+                };
+                if bytes.is_empty() {
+                    break;
+                }
+                assert!(bytes.len() <= UPLOAD_CHUNK_SIZE);
+                assert_eq!(&bytes[..], &expected[received..received + bytes.len()]);
+                received += bytes.len();
+                frames += 1;
+            }
+            assert!(frames >= 3);
+            assert_eq!(received, expected.len());
+            eof_seen.send(()).unwrap();
+            close_allowed.await.unwrap();
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+        };
+        let client = send_upload(
+            &endpoint,
+            "block",
+            TICKET,
+            UploadContent::Base64(&encoded),
+            Duration::from_secs(2),
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            let checked_client = async {
+                tokio::pin!(client);
+                tokio::select! {
+                    biased;
+                    early = &mut client => panic!("upload completed before close: {early:?}"),
+                    eof = received_eof => eof.unwrap(),
+                }
+                assert!(futures_util::poll!(&mut client).is_pending());
+                allow_close.send(()).unwrap();
+                client.await
+            };
+            tokio::join!(checked_client, server)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_preserves_the_peer_close_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = RexEndpoint::Url(format!("ws://{}", listener.local_addr().unwrap()));
+        let peer = tokio::spawn(async move {
+            let mut ws = accept_byte_stream(listener).await;
+            ws.close(Some(CloseFrame {
+                code: 4006.into(),
+                reason: "size mismatch".into(),
+            }))
+            .await
+            .unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let bytes = vec![0; UPLOAD_CHUNK_SIZE * 3];
+        let result = send_upload(
+            &endpoint,
+            "block",
+            TICKET,
+            UploadContent::Bytes(&bytes),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(RexError::TransferIncomplete(ref msg)) if msg.contains("4006")),
+            "{result:?}"
+        );
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounds_stalled_websocket_upgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = RexEndpoint::Url(format!("ws://{}", listener.local_addr().unwrap()));
+        let result = open_bytes_stream(&endpoint, TICKET, Duration::from_millis(30)).await;
+        assert!(matches!(result, Err(RexError::TransferStalled { .. })));
     }
 }

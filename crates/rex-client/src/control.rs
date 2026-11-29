@@ -21,12 +21,20 @@ pub(crate) async fn dial_ws_tcp_or_unix(
     endpoint: &RexEndpoint,
     request: http::Request<()>,
 ) -> Result<RexWs, RexError> {
+    dial_ws_with_config(endpoint, request, None).await
+}
+
+pub(crate) async fn dial_ws_with_config(
+    endpoint: &RexEndpoint,
+    request: http::Request<()>,
+    config: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
+) -> Result<RexWs, RexError> {
     match endpoint {
         RexEndpoint::Socket(path) => {
             let unix = UnixStream::connect(path).await.map_err(|e| {
                 RexError::Connection(format!("failed to connect to {}: {e}", path.display()))
             })?;
-            let (ws, _) = tokio_tungstenite::client_async(request, unix)
+            let (ws, _) = tokio_tungstenite::client_async_with_config(request, unix, config)
                 .await
                 .map_err(|e| {
                     RexError::Handshake(format!(
@@ -37,7 +45,7 @@ pub(crate) async fn dial_ws_tcp_or_unix(
             Ok(RexWs::Unix(Box::new(ws)))
         }
         RexEndpoint::Url(_) => {
-            let (ws, _) = tokio_tungstenite::connect_async(request)
+            let (ws, _) = tokio_tungstenite::connect_async_with_config(request, config, false)
                 .await
                 .map_err(|e| {
                     RexError::Connection(format!(
@@ -81,6 +89,53 @@ pub struct RexEventMessage {
     pub payload: Value,
 }
 
+/// A borrowed view of the routing fields in a Rex server or session event.
+pub struct RexEventView<'a> {
+    pub name: &'a str,
+    pub event_type: &'a str,
+    pub envelope_type: &'a str,
+    pub session_id: Option<&'a str>,
+    pub block_id: Option<&'a str>,
+    pub fields: &'a Value,
+}
+
+impl RexEventMessage {
+    pub fn view(&self) -> Option<RexEventView<'_>> {
+        let outer = &self.payload;
+        let envelope_type = outer.get("type")?.as_str()?;
+        let event = if envelope_type == "session_event" {
+            outer.pointer("/payload/event")?
+        } else {
+            outer
+        };
+        let event_type = event.get("type")?.as_str()?;
+        let payload = event.get("payload").unwrap_or(&Value::Null);
+        let block_event = event_type == "block_event";
+        let name = if block_event {
+            payload.get("name")?.as_str()?
+        } else {
+            event_type
+        };
+        let session_id = outer
+            .pointer("/payload/session_id")
+            .or_else(|| outer.pointer("/payload/session/session_id"))
+            .or_else(|| outer.get("session_id"))
+            .and_then(Value::as_str);
+        Some(RexEventView {
+            name,
+            event_type,
+            envelope_type,
+            session_id,
+            block_id: payload.get("block_id").and_then(Value::as_str),
+            fields: if block_event {
+                payload.get("payload").unwrap_or(&Value::Null)
+            } else {
+                payload
+            },
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RexWelcomeInfo {
     pub api_revision: u32,
@@ -91,7 +146,13 @@ pub struct RexWelcomeInfo {
     pub features: Vec<String>,
 }
 
-type PendingRequests = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RexError>>>>>;
+struct ControlResponse {
+    seq: u64,
+    payload: Value,
+}
+
+type PendingRequests =
+    Arc<Mutex<HashMap<String, oneshot::Sender<Result<ControlResponse, RexError>>>>>;
 
 struct ActiveConnection {
     tx: mpsc::Sender<String>,
@@ -112,7 +173,16 @@ pub struct RexControl {
 
 impl RexControl {
     pub fn new(config: RexConfig) -> Self {
-        let (events, _) = broadcast::channel(4096);
+        Self::with_event_capacity(config, 4096)
+    }
+
+    /// A dedicated host-wide event reader, with a bounded burst buffer.
+    pub fn for_event_feed(config: RexConfig) -> Self {
+        Self::with_event_capacity(config, 512)
+    }
+
+    fn with_event_capacity(config: RexConfig, capacity: usize) -> Self {
+        let (events, _) = broadcast::channel(capacity);
         Self {
             config,
             conn: Arc::new(Mutex::new(None)),
@@ -162,7 +232,9 @@ impl RexControl {
             self.ensure_attached(&session_id).await?;
         }
 
-        self.raw_request(method, payload, timeout).await
+        self.raw_request(method, payload, timeout)
+            .await
+            .map(|reply| reply.payload)
     }
 
     pub async fn ensure_attached(&self, session_id: &str) -> Result<(), RexError> {
@@ -190,12 +262,51 @@ impl RexControl {
         Ok(())
     }
 
+    /// Returns the sequence of the snapshot, and labels for session policy checks.
+    pub async fn attach_event_feed(&self) -> Result<(u64, HashMap<String, String>), RexError> {
+        let reply = self
+            .raw_request(
+                "session.attach_all",
+                Some(json!({"event_scope": "all"})),
+                None,
+            )
+            .await?;
+        #[derive(Deserialize)]
+        struct Session {
+            session_id: String,
+            label: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Snapshot {
+            sessions: Option<Vec<Session>>,
+        }
+        let snapshot: Snapshot = serde_json::from_value(reply.payload)
+            .map_err(|e| RexError::Handshake(format!("invalid event feed snapshot: {e}")))?;
+        Ok((
+            reply.seq,
+            snapshot
+                .sessions
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| (s.session_id, s.label.unwrap_or_default()))
+                .collect(),
+        ))
+    }
+
+    /// Waits for the current control reader to close, including idle connections.
+    pub async fn disconnected(&self) {
+        let sender = self.conn.lock().await.as_ref().map(|c| c.tx.clone());
+        if let Some(sender) = sender {
+            sender.closed().await
+        }
+    }
+
     async fn raw_request(
         &self,
         method: &str,
         payload: Option<Value>,
         timeout: Option<Duration>,
-    ) -> Result<Value, RexError> {
+    ) -> Result<ControlResponse, RexError> {
         let _ = self.connect().await?;
         let (tx, pending, max_bytes) = {
             let guard = self.conn.lock().await;
@@ -391,7 +502,7 @@ impl RexControl {
                         let Ok(msg) = frame else { break };
                         match msg {
                             Message::Text(text) => {
-                                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                                let Ok(mut val) = serde_json::from_str::<Value>(&text) else {
                                     break;
                                 };
                                 match val.get("type").and_then(Value::as_str) {
@@ -405,14 +516,15 @@ impl RexControl {
                                                 let message = err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned();
                                                 let _ = waiter.send(Err(RexError::from_server_error(code, status, message)));
                                             } else {
-                                                let payload = val.get("payload").cloned().unwrap_or(Value::Null);
-                                                let _ = waiter.send(Ok(payload));
+                                                let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                                                let payload = val["payload"].take();
+                                                let _ = waiter.send(Ok(ControlResponse { seq, payload }));
                                             }
                                         }
                                     }
                                     Some("event") => {
                                         let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
-                                        let payload = val.get("payload").cloned().unwrap_or(Value::Null);
+                                        let payload = val["payload"].take();
                                         let _ = events_tx.send(RexEventMessage { seq, payload });
                                     }
                                     _ => {}

@@ -2,20 +2,22 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::data::{
-    DATA_SUBPROTOCOL_TERMINAL, DEFAULT_TRANSFER_STALL_TIMEOUT, TerminalActivity,
-    download_bytes_stream, open_terminal_activity, upload_bytes_stream,
+    DATA_SUBPROTOCOL_TERMINAL, DEFAULT_TRANSFER_STALL_TIMEOUT, RexByteDownload, TerminalActivity,
+    UploadContent, open_terminal_activity, send_upload,
 };
 use crate::text::{
     OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText, find_output_match,
 };
 use crate::{RexConfig, RexControl, RexError, RexEventMessage, RexWelcomeInfo};
 
+const MAX_TERMINAL_BYTES: usize = 15 << 20;
 const DEFAULT_TAIL_BYTES: usize = 65_536;
 const DEFAULT_SETTLE: Duration = Duration::from_millis(100);
 pub const DEFAULT_MAX_FILE_BYTES: usize = 1_048_576;
@@ -27,6 +29,7 @@ pub struct RexFileInfo {
     pub path: String,
     pub name: String,
     pub size: u64,
+    #[serde(alias = "modified_at")]
     pub modified_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -45,6 +48,76 @@ pub struct RexDownloadedFile {
 pub struct RexPasteFile {
     pub name: String,
     pub bytes: Vec<u8>,
+}
+
+/// Borrowed upload input validated before any file in the batch is reserved.
+pub struct RexUploadFile<'a> {
+    name: &'a str,
+    content: UploadContent<'a>,
+    size: usize,
+}
+
+impl<'a> RexUploadFile<'a> {
+    pub fn bytes(name: &'a str, bytes: &'a [u8]) -> Self {
+        Self {
+            name,
+            content: UploadContent::Bytes(bytes),
+            size: bytes.len(),
+        }
+    }
+
+    pub fn base64(name: &'a str, encoded: &'a str) -> Result<Self, RexError> {
+        let bytes = encoded.as_bytes();
+        if !bytes.len().is_multiple_of(4) {
+            return Err(RexError::InvalidInput("invalid base64 length".into()));
+        }
+        let (body, last) = bytes.split_at(bytes.len().saturating_sub(4));
+        if !body
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        {
+            return Err(RexError::InvalidInput("invalid base64 character".into()));
+        }
+        let mut tail = [0; 3];
+        let tail_len = base64::engine::general_purpose::STANDARD
+            .decode_slice(last, &mut tail)
+            .map_err(|e| RexError::InvalidInput(format!("invalid base64: {e}")))?;
+        Ok(Self {
+            name,
+            size: body.len() / 4 * 3 + tail_len,
+            content: UploadContent::Base64(encoded),
+        })
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+#[derive(Deserialize)]
+struct DownloadReply {
+    #[serde(flatten)]
+    info: RexFileInfo,
+    #[serde(default)]
+    not_modified: bool,
+    ticket: Option<String>,
+}
+
+impl DownloadReply {
+    fn parse(raw: Value, validator: Option<&str>) -> Result<Self, RexError> {
+        let reply: Self = serde_json::from_value(raw).map_err(|e| {
+            RexError::InvalidResponse(format!("invalid download_begin response: {e}"))
+        })?;
+        if reply.not_modified == reply.ticket.is_some()
+            || (reply.not_modified
+                && (validator.is_none() || reply.info.version.as_deref() != validator))
+        {
+            return Err(RexError::InvalidResponse(
+                "expected a download ticket or a validated not_modified reply".into(),
+            ));
+        }
+        Ok(reply)
+    }
 }
 
 /// High-level Rex client bound to one Rex server (local or remote host).
@@ -120,6 +193,7 @@ impl RexHostClient {
             .await?;
         let session_id = res
             .pointer("/results/0/match/session_id")
+            .or_else(|| res.pointer("/results/0/target/session_id"))
             .and_then(Value::as_str)
             .map(str::to_owned);
         Ok(session_id)
@@ -133,7 +207,9 @@ impl RexHostClient {
         max_bytes: Option<usize>,
         timeout: Option<Duration>,
     ) -> Result<RexTerminalText, RexError> {
-        let limit = max_bytes.unwrap_or(DEFAULT_TAIL_BYTES);
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_TAIL_BYTES)
+            .min(MAX_TERMINAL_BYTES);
         let first = self
             .call_block_method(
                 session_id,
@@ -194,6 +270,15 @@ impl RexHostClient {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        if content.len() > MAX_TERMINAL_BYTES
+            || first["total"]
+                .as_u64()
+                .is_some_and(|n| n > MAX_TERMINAL_BYTES as u64)
+        {
+            return Err(RexError::TransferTooLarge {
+                max_bytes: MAX_TERMINAL_BYTES,
+            });
+        }
         if let Some(id) = first.get("id").and_then(Value::as_u64) {
             let mut offset = content.len();
             loop {
@@ -207,6 +292,11 @@ impl RexHostClient {
                     )
                     .await?;
                 let piece = page.get("content").and_then(Value::as_str).unwrap_or("");
+                if piece.len() > MAX_TERMINAL_BYTES - content.len() {
+                    return Err(RexError::TransferTooLarge {
+                        max_bytes: MAX_TERMINAL_BYTES,
+                    });
+                }
                 content.push_str(piece);
                 offset += piece.len();
                 let eof = page.get("eof").and_then(Value::as_bool).unwrap_or(false);
@@ -303,7 +393,9 @@ impl RexHostClient {
             Some(id) => Some(self.marks.get(id, session_id, block_id)?),
             None => None,
         };
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| RexError::InvalidInput("wait deadline out of range".into()))?;
         let mut rx = self.open_activity(session_id, block_id).await?;
 
         // Wait for Ready first.
@@ -376,7 +468,9 @@ impl RexHostClient {
         quiet_for: Duration,
         timeout: Duration,
     ) -> Result<bool, RexError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| RexError::InvalidInput("wait deadline out of range".into()))?;
         let mut rx = self.open_activity(session_id, block_id).await?;
         match tokio::time::timeout_at(deadline.into(), rx.recv()).await {
             Ok(Some(Ok(TerminalActivity::Ready))) => {}
@@ -420,7 +514,9 @@ impl RexHostClient {
             return Ok(Some(code));
         }
 
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| RexError::InvalidInput("wait deadline out of range".into()))?;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -456,7 +552,9 @@ impl RexHostClient {
         } else {
             let _ = self.control.connect().await?;
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| RexError::InvalidInput("wait deadline out of range".into()))?;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -494,6 +592,40 @@ impl RexHostClient {
         request_timeout: Option<Duration>,
     ) -> Result<RexDownloadedFile, RexError> {
         let limit = max_bytes.unwrap_or(DEFAULT_MAX_FILE_BYTES);
+        let (info, stream) = self
+            .open_file(
+                session_id,
+                block_id,
+                path,
+                if_none_match,
+                limit as u64,
+                stall_timeout,
+                request_timeout,
+            )
+            .await?;
+        let not_modified = stream.is_none();
+        let bytes = match stream {
+            Some(mut stream) => stream.read_page(limit).await?.0,
+            None => Vec::new(),
+        };
+        Ok(RexDownloadedFile {
+            info,
+            bytes,
+            not_modified,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_file(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        path: &str,
+        if_none_match: Option<&str>,
+        max_bytes: u64,
+        stall_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(RexFileInfo, Option<RexByteDownload>), RexError> {
         let stall = stall_timeout.unwrap_or(DEFAULT_TRANSFER_STALL_TIMEOUT);
         let data_ref = format!("download:{}", Uuid::new_v4().hyphenated());
         let mut args = json!({
@@ -514,60 +646,26 @@ impl RexHostClient {
             )
             .await?;
 
-        let info = RexFileInfo {
-            path: resp
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or(path)
-                .to_owned(),
-            name: resp
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            size: resp.get("size").and_then(Value::as_u64).unwrap_or(0),
-            modified_at: resp
-                .get("modified_at")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            version: resp
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        };
-
-        if resp
-            .get("not_modified")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Ok(RexDownloadedFile {
-                info,
-                not_modified: true,
-                bytes: Vec::new(),
+        let reply = DownloadReply::parse(resp, if_none_match)?;
+        if reply.ticket.is_some() && reply.info.size > max_bytes {
+            return Err(RexError::TransferTooLarge {
+                max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
             });
         }
-
-        let ticket = resp
-            .get("ticket")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RexError::InvalidResponse("download_begin missing ticket".to_owned()))?;
-
-        let bytes = download_bytes_stream(
-            &self.control.config().endpoint,
-            block_id,
-            ticket,
-            limit,
-            stall,
-        )
-        .await?;
-
-        Ok(RexDownloadedFile {
-            info,
-            not_modified: false,
-            bytes,
-        })
+        let stream = match reply.ticket {
+            Some(ticket) => Some(
+                RexByteDownload::open(
+                    &self.control.config().endpoint,
+                    block_id,
+                    &ticket,
+                    max_bytes,
+                    stall,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        Ok((reply.info, stream))
     }
 
     /// Uploads one or more files via `upload_begin` + `rex.data.bytes.v1`; once all files in the
@@ -580,26 +678,45 @@ impl RexHostClient {
         stall_timeout: Option<Duration>,
         request_timeout: Option<Duration>,
     ) -> Result<usize, RexError> {
-        if files.is_empty() {
+        let sources: Vec<_> = files
+            .iter()
+            .map(|f| RexUploadFile::bytes(&f.name, &f.bytes))
+            .collect();
+        self.paste_sources(
+            session_id,
+            block_id,
+            &sources,
+            stall_timeout,
+            request_timeout,
+        )
+        .await
+    }
+
+    pub async fn paste_sources(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        files: &[RexUploadFile<'_>],
+        stall_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
+    ) -> Result<usize, RexError> {
+        if files.is_empty() || files.iter().any(|f| f.name.trim().is_empty()) {
             return Err(RexError::InvalidInput(
-                "paste_files requires at least one file".to_owned(),
+                "at least one file is required, each with a nonempty name".into(),
             ));
         }
+        let total_bytes = files
+            .iter()
+            .try_fold(0usize, |sum, f| sum.checked_add(f.size))
+            .ok_or_else(|| RexError::InvalidInput("upload size overflow".into()))?;
         let stall = stall_timeout.unwrap_or(DEFAULT_TRANSFER_STALL_TIMEOUT);
         let batch_id = (files.len() > 1).then(|| Uuid::new_v4().hyphenated().to_string());
-        let mut total_bytes = 0usize;
-
         for (index, file) in files.iter().enumerate() {
-            if file.name.trim().is_empty() {
-                return Err(RexError::InvalidInput(format!(
-                    "paste_files entry {index} has empty file name"
-                )));
-            }
             let data_ref = format!("upload:{}", Uuid::new_v4().hyphenated());
             let mut args = json!({
                 "ref": data_ref,
                 "name": file.name,
-                "size": file.bytes.len(),
+                "size": file.size,
             });
             if let Some(ref batch) = batch_id {
                 args["batch"] = Value::String(batch.clone());
@@ -619,15 +736,14 @@ impl RexHostClient {
                 RexError::InvalidResponse("upload_begin missing ticket".to_owned())
             })?;
 
-            upload_bytes_stream(
+            send_upload(
                 &self.control.config().endpoint,
                 block_id,
                 ticket,
-                &file.bytes,
+                file.content,
                 stall,
             )
             .await?;
-            total_bytes += file.bytes.len();
         }
 
         Ok(total_bytes)
@@ -635,22 +751,16 @@ impl RexHostClient {
 }
 
 fn extract_child_exit(ev: &RexEventMessage, session_id: &str, block_id: &str) -> Option<i64> {
-    let p = &ev.payload;
-    let is_block_event = p.get("type").and_then(Value::as_str) == Some("block_event");
-    if !is_block_event {
-        return None;
-    }
-    let inner = p.get("payload")?;
-    if inner.get("session_id").and_then(Value::as_str) != Some(session_id)
-        || inner.get("block_id").and_then(Value::as_str) != Some(block_id)
+    let event = ev.view()?;
+    if event.name == "child_exited"
+        && event.event_type == "block_event"
+        && event.session_id == Some(session_id)
+        && event.block_id == Some(block_id)
     {
-        return None;
+        event.fields.get("exit_code").and_then(Value::as_i64)
+    } else {
+        None
     }
-    let name = inner.get("name").and_then(Value::as_str)?;
-    if name == "child_exited" {
-        return inner.pointer("/payload/exit_code").and_then(Value::as_i64);
-    }
-    None
 }
 
 fn event_matches(
@@ -659,38 +769,14 @@ fn event_matches(
     session_id: Option<&str>,
     block_id: Option<&str>,
 ) -> bool {
-    let p = &ev.payload;
-    if let Some(want_type) = event_type {
-        let top = p.get("type").and_then(Value::as_str);
-        let nested_name = p.pointer("/payload/name").and_then(Value::as_str);
-        let nested_type = p.pointer("/payload/type").and_then(Value::as_str);
-        if top != Some(want_type)
-            && nested_name != Some(want_type)
-            && nested_type != Some(want_type)
-        {
-            return false;
-        }
-    }
-    if let Some(want_sid) = session_id {
-        let sid = p
-            .get("session_id")
-            .or_else(|| p.pointer("/payload/session_id"))
-            .or_else(|| p.pointer("/payload/session/session_id"))
-            .and_then(Value::as_str);
-        if sid != Some(want_sid) {
-            return false;
-        }
-    }
-    if let Some(want_bid) = block_id {
-        let bid = p
-            .get("block_id")
-            .or_else(|| p.pointer("/payload/block_id"))
-            .and_then(Value::as_str);
-        if bid != Some(want_bid) {
-            return false;
-        }
-    }
-    true
+    let Some(event) = ev.view() else {
+        // An unfiltered wait matches any activity, including events without a parseable view.
+        return event_type.is_none() && session_id.is_none() && block_id.is_none();
+    };
+    event_type
+        .is_none_or(|name| [event.name, event.event_type, event.envelope_type].contains(&name))
+        && session_id.is_none_or(|sid| event.session_id == Some(sid))
+        && block_id.is_none_or(|bid| event.block_id == Some(bid))
 }
 
 /// Multi-host runtime pool caching one persistent [`RexHostClient`] per host label/address.
@@ -762,5 +848,86 @@ impl RexRuntimePool {
             .await
             .insert(name.to_owned(), client.clone());
         Ok(client)
+    }
+}
+
+#[cfg(test)]
+mod file_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn cached_file_requires_a_matching_validator_and_real_metadata() {
+        let mut reply = json!({"path": "/file", "name": "file", "size": 12, "modified_at": "2026-01-01T00:00:00Z",
+            "not_modified": true, "version": "v1"});
+        assert!(DownloadReply::parse(reply.clone(), Some("v1")).is_ok());
+        assert!(DownloadReply::parse(reply.clone(), Some("v2")).is_err());
+        assert!(DownloadReply::parse(reply.clone(), None).is_err());
+        let mut no_version = reply.clone();
+        no_version.as_object_mut().unwrap().remove("version");
+        assert!(DownloadReply::parse(no_version, Some("v1")).is_err());
+        reply.as_object_mut().unwrap().remove("size");
+        assert!(DownloadReply::parse(reply, Some("v1")).is_err());
+    }
+
+    #[test]
+    fn validates_entire_base64_batch_input_before_upload() {
+        for s in ["", "Zm9v", "Zg==", "YmFyZm9vZg=="] {
+            assert_eq!(
+                RexUploadFile::base64("x", s).unwrap().size(),
+                base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .unwrap()
+                    .len()
+            );
+        }
+        for s in ["A", "ab=cZg==", "Zh==", "____", "Zg==!!!!"] {
+            assert!(RexUploadFile::base64("x", s).is_err(), "{s}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn matches_a_wire_child_exit_and_preserves_its_original_envelope() {
+        let body = json!({"type":"session_event","payload":{"session_id":"session:1","event":{
+            "type":"block_event","payload":{"block_id":"block:2","creator_name":"com.superlogical.terminal",
+            "name":"child_exited","payload":{"exit_code":7}}}}});
+        let event = RexEventMessage {
+            seq: 5,
+            payload: body.clone(),
+        };
+        assert_eq!(extract_child_exit(&event, "session:1", "block:2"), Some(7));
+        assert_eq!(extract_child_exit(&event, "session:other", "block:2"), None);
+        for kind in ["child_exited", "block_event", "session_event"] {
+            assert!(event_matches(
+                &event,
+                Some(kind),
+                Some("session:1"),
+                Some("block:2")
+            ));
+        }
+        assert!(!event_matches(
+            &event,
+            Some("child_exited"),
+            None,
+            Some("block:other")
+        ));
+        assert_eq!(event.payload, body);
+    }
+
+    #[test]
+    fn an_unfiltered_wait_matches_events_without_a_parseable_view() {
+        let event = RexEventMessage {
+            seq: 6,
+            payload: json!({"type":"session_event","payload":{"session_id":"session:1","event":{
+                "type":"block_event","payload":{"block_id":"block:2"}}}}),
+        };
+        assert!(event.view().is_none());
+        assert!(event_matches(&event, None, None, None));
+        assert!(!event_matches(&event, None, Some("session:1"), None));
+        assert!(!event_matches(&event, Some("block_event"), None, None));
     }
 }
