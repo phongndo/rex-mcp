@@ -44,7 +44,7 @@
 - **Control channel (`rex.control.v1`):** Handshakes with `api_revision` negotiation (`min..=max`), correlates concurrent requests by `id`, maps server error codes to typed `RexError` variants, tracks session attachments lazily (auto-attaching once per session per connection), and distributes server/session/block events to bounded subscribers.
 - **Data channels (`rex.data.terminal.v1` + `rex.data.bytes.v1`):**
   - Terminal stream: binary `HELLO`/`WELCOME`/`REJECT`/`RESUME` framing and chunk-safe `ESC _ rex1;<nonce>;<json> ESC \` inline control parser.
-  - Byte stream: strict half-close + Close `1000` transfer validation, 64 KiB upload chunking, byte cap (`4001` abort), and 30s stall detection powering `terminals_readFile` (`download_begin`) and `terminals_pasteFiles` (`upload_begin` single & batch).
+  - File transfers validate the half-close and Close `1000` handshake, enforce a cumulative byte limit (`4001` abort), bound message buffers, and time out stalled reads. `terminals_readFile` uses `download_begin`. `terminals_pasteFiles` uses `upload_begin` and sends data in 64 KiB chunks for both single files and batches.
 - **High-level primitives (inspired by `dmmulroy/rex-sdk`):**
   - `terminals.mark` + `RexMarkStore` (256-entry per-session LRU keyed by `markId`): captures trailing anchor lines + byte offsets before `writeLine` so `waitForOutput({ since })` never false-matches prior scrollback or the typed command.
   - `terminals.waitForOutput`: zero-polling burst-settled tail reader using Rust's linear-time, ReDoS-safe `regex` crate.
@@ -78,7 +78,7 @@ Inspired by T3 Code's `outside-agents` and `remote-access` design so any user ca
 - **Discovery:** `GET /.well-known/oauth-protected-resource` (RFC 9728) and `GET /.well-known/oauth-authorization-server` (RFC 8414), plus `WWW-Authenticate: Bearer resource_metadata="..."` on `401` and `error="insufficient_scope"` on `403`.
 - **Client registration:** Supports both **CIMD** (Client ID Metadata Documents — HTTPS URL `client_id`) and **Dynamic Client Registration** (`POST /oauth/register`) for ChatGPT/Dots, Meta Muse, Claude, and Codex.
 - **Authorization flow:** OAuth 2.1 Authorization Code + mandatory PKCE (`S256`) + RFC 8707 `resource` audience binding. Ownership is proven on `/oauth/authorize` via a short-lived one-time pairing code generated locally with `rex-mcp pair`, where the user confirms or narrows the granted preset/scopes.
-- **Scoped Bearer tokens:** `rex-mcp auth token create --label <name> --preset <preset> --ttl <duration>` mints opaque high-entropy tokens stored as SHA-256 hashes (plaintext shown once), revocable anytime via `rex-mcp auth revoke <id>`.
+- **Scoped Bearer tokens:** `rex-mcp auth token create --label <name> --preset <preset> --ttl-days <u64>` mints opaque high-entropy tokens stored as SHA-256 hashes (plaintext shown once), revocable via `rex-mcp auth token revoke <id>`. CLI and HTTP writers serialize updates with a lock and atomically replace the existing JSON store. Readers refresh their indexed snapshot when the file changes.
 
 ### 5. `rex-mcp-server` & `rex-mcp` CLI
 - **Local harnesses:** `rex-mcp stdio [--mode codemode|tools] [--preset full|...]` and `rex-mcp install --target <claude|codex|opencode|pi|agy|fx|copilot|zed|muse|all> [--write]` (dry-run by default; lossless JSON/JSONC/TOML merging with per-harness quirks like Codex `env_vars` and `fx` `shared: false`).
@@ -86,6 +86,10 @@ Inspired by T3 Code's `outside-agents` and `remote-access` design so any user ca
 - **Diagnostics:** `rex-mcp doctor` verifies local Rex socket reachability, API revision negotiation, configured Rex hosts, and active auth state.
 
 ---
+
+File downloads use a bounded set of live byte streams. Paged responses carry a cursor bound to the grant, Rex host, session, block, and path. Each webhook host feed decodes session and block envelopes once. Matching leases share queued event bodies, with bounded queues and explicit loss counters. HTTP delivery checks the credential before sending and validates DNS addresses in the connector.
+
+Tailscale exposure uses a foreground route for the bound listener. A parent-lifetime pipe releases the route on process exit. Installer writes stage private files before replacing individual destinations and preserve JSONC comments, local settings, and symlink destinations.
 
 ## Implementation Status
 

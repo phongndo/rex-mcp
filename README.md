@@ -27,7 +27,7 @@ rex-mcp install --target claude
 rex-mcp install --target codex      # automatically selects --mode tools + REX_* env_vars
 rex-mcp install --target all
 
-# Atomically merge into existing harness configs without clobbering other servers
+# Merge settings and replace each harness config atomically
 rex-mcp install --target all --write
 ```
 
@@ -57,6 +57,18 @@ rex-mcp pair --preset sandboxed
 # 2b. Scoped Bearer token (Grok Bot, scripts, CI)
 rex-mcp auth token create --label grok-bot --preset sandboxed --ttl-days 30
 ```
+
+The daemon and CLI share the same auth store. When using a custom `--auth-store`, pass the same path to both. On upgrade, restart the daemon before writing to the store with the new CLI. Pairing, token creation, and revocation then take effect while the server is running. New OAuth grants have separate ownership even when issued to the same client. Refreshing a new grant preserves its ownership. Older OAuth tokens still work, but their records lack a grant ID. Their first refresh establishes the identity used for subsequent refreshes. Refresh requests must include the issuing `client_id`. Reusing a rotated refresh token revokes its grant. For legacy records that identify only a client, revocation covers all indistinguishable legacy grants for that client and their rotated tokens. Credentials with no recoverable issuing client ID require pairing again when their access token expires.
+
+### Reading large files
+
+`rex_terminals_readFile` returns a small file inline. For larger files, pass `chunkBytes` (up to 1 MiB) with the session, block and path. Each page contains base64 `content`, its byte `offset`, `bytesRead`, and `done`. While `done` is false, call the same tool with the same target and path, the returned `cursor`, and `offset` set to the previous offset plus `bytesRead`. Consume each page before requesting the next. A grant can hold two transfers at a time. A cursor expires after 60 seconds without a new page. Replaying a page keeps the original deadline. To release a cursor early, pass the same target, path, and cursor with `closeCursor: true`.
+
+For both `rex_terminals_readFile` and `rex_execute`, clients can use `structuredContent` when present or parse the JSON in the text result. Results larger than 64 KiB travel once in the text result.
+
+### Receiving events
+
+Webhook leases belong to the grant that created them. A host feed reconnects after interruptions. Delivery is best effort. `rex_webhooks_list` reports successful deliveries, failed POSTs, dropped events and feed interruptions. When the lease or its credential expires, subscribe again with a valid credential. Each grant can send four concurrent POSTs and hold up to 8 MiB of pending delivery bodies. Use `--webhook-allow-hosts` for an explicitly trusted private HTTPS receiver. HTTP requires an explicit `http://hostname` allowlist entry or an explicitly listed loopback destination. Link-local addresses are blocked.
 
 ### Inspect environment & connectivity
 
