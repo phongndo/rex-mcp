@@ -8,13 +8,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use rex_auth::{AuthStore, OAuthConfig, default_auth_store_path};
 use rex_client::{AmbientContext, RexConfig, RexRuntimePool};
-use rex_mcp_server::{
-    ExposureMode, RexMcpHandler, WebhookBroker, WebhookConfig, serve_http, serve_stdio,
-};
+use rex_mcp_server::http::{serve_http_listener, shutdown_signal};
+use rex_mcp_server::{ExposureMode, RexMcpHandler, WebhookBroker, WebhookConfig, serve_stdio};
 use rex_policy::{
     AuditLogger, GrantPolicy, HostRule, OwnershipRegistry, PolicyEngine, Preset, Principal,
 };
@@ -88,7 +87,7 @@ enum Command {
         /// External HTTPS port for Tailscale Serve/Funnel (Funnel allows 443, 8443, or 10000)
         #[arg(long, default_value_t = 443)]
         tailscale_port: u16,
-        /// Comma-separated hostnames/IPs allowed as non-HTTPS or private webhook targets
+        /// Comma-separated private webhook hosts. Use http://hostname to opt into plaintext.
         #[arg(long, value_delimiter = ',')]
         webhook_allow_hosts: Vec<String>,
         #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
@@ -102,6 +101,13 @@ enum Command {
         /// Optional append-only JSONL audit log path
         #[arg(long)]
         audit_log: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    TailscaleRoute {
+        #[arg(value_enum)]
+        exposure: TailscaleExposure,
+        port: u16,
+        target: String,
     },
     /// Generate or write MCP config snippets for local harnesses (dry-run by default; pass --write to apply)
     Install {
@@ -228,10 +234,18 @@ fn make_audit(path: Option<PathBuf>) -> Result<AuditLogger> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let mut runtime = match cli.command {
+        Command::Stdio { .. } | Command::Serve { .. } => {
+            tokio::runtime::Builder::new_multi_thread()
+        }
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    runtime.enable_all().build()?.block_on(run(cli))
+}
 
+async fn run(cli: Cli) -> Result<()> {
     // Always log to stderr so stdout stays strictly clean for stdio MCP frames.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -282,18 +296,15 @@ async fn main() -> Result<()> {
                 None
             };
 
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            let bound = listener.local_addr()?;
             let base = match (public_url, exposure) {
                 (Some(url), _) => url,
                 (None, Some(_)) => {
-                    let dns = discover_dns_name()?;
+                    let dns = discover_dns_name().await?;
                     format_tailscale_url(&dns, tailscale_port)
                 }
-                (None, None) => format!("http://{bind}"),
-            };
-
-            let _ts_guard = match exposure {
-                Some(exp) => Some(TailscaleGuard::start(exp, bind, tailscale_port)?),
-                None => None,
+                (None, None) => format!("http://{bound}"),
             };
 
             let cfg = make_rex_config(server.as_deref())?;
@@ -320,13 +331,44 @@ async fn main() -> Result<()> {
             )
             .with_webhooks(webhooks);
 
+            let mut guard = match exposure {
+                Some(exp) => Some(TailscaleGuard::start(exp, bound, tailscale_port).await?),
+                None => None,
+            };
             print_connection_guide(exposure, &oauth_cfg.public_base_url);
             eprintln!(
                 "OAuth 2.1 metadata: {}",
                 oauth_cfg.protected_resource_metadata_url()
             );
             eprintln!("Auth store: {}", store_path.display());
-            serve_http(bind, oauth_cfg, store, handler).await?;
+            // Keep the address reserved until the foreground route has been released,
+            // including while axum drains requests and drops its listener.
+            let reservation = listener.into_std()?;
+            let listener = tokio::net::TcpListener::from_std(reservation.try_clone()?)?;
+            let shutdown = async {
+                if let Some(guard) = &mut guard {
+                    tokio::select! {
+                        biased;
+                        result = shutdown_signal() => result,
+                        result = guard.wait() => result,
+                    }
+                } else {
+                    shutdown_signal().await
+                }
+            };
+            let served = serve_http_listener(listener, oauth_cfg, store, handler, shutdown).await;
+            if let Some(guard) = &mut guard {
+                guard.stop().await?;
+            }
+            drop(reservation);
+            served?;
+        }
+        Command::TailscaleRoute {
+            exposure,
+            port,
+            target,
+        } => {
+            tailscale::run_route_worker(exposure, port, &target).await?;
         }
         Command::Install {
             target,
@@ -336,12 +378,23 @@ async fn main() -> Result<()> {
             write,
         } => {
             let (preset_val, _) = parse_policy(&preset, None)?;
+            let home_dir = resolve_home_dir()?;
+            let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+                .unwrap_or_else(|| home_dir.join(".config"));
+            let codex_dir = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| home_dir.join(".codex"));
             let opts = InstallOptions {
                 target,
                 mode,
                 preset: preset_val.as_str().to_owned(),
                 bin_path,
-                home_dir: resolve_home_dir()?,
+                home_dir,
+                config_dir,
+                codex_dir,
             };
             let plans = plan_installs(&opts)?;
             if plans.is_empty() {
@@ -401,7 +454,10 @@ async fn main() -> Result<()> {
                     let (_, policy) = parse_policy(&preset, hosts.as_deref())?;
                     let store_path = auth_store.unwrap_or_else(default_auth_store_path);
                     let store = AuthStore::open(&store_path)?;
-                    let ttl = (ttl_days > 0).then(|| Duration::from_secs(ttl_days * 86_400));
+                    let seconds = ttl_days
+                        .checked_mul(86_400)
+                        .context("token TTL too large")?;
+                    let ttl = (seconds > 0).then(|| Duration::from_secs(seconds));
                     let issued = store.create_bearer_token(label, policy, audience, ttl)?;
                     println!("{}", serde_json::to_string_pretty(&issued)?);
                 }
@@ -433,10 +489,12 @@ async fn main() -> Result<()> {
                 (None, None) => None,
             };
             let store_path = auth_store.unwrap_or_else(default_auth_store_path);
-            let token_count = AuthStore::open(&store_path)
-                .and_then(|s| s.list_tokens())
-                .map(|tokens| tokens.len())
-                .unwrap_or(0);
+            // Report store problems alongside connectivity instead of aborting the diagnosis.
+            let (token_count, store_error) =
+                match AuthStore::open(&store_path).and_then(|store| store.list_tokens()) {
+                    Ok(tokens) => (Some(tokens.len()), None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -453,6 +511,7 @@ async fn main() -> Result<()> {
                     "authStore": {
                         "path": store_path.display().to_string(),
                         "tokens": token_count,
+                        "error": store_error,
                     }
                 }))?
             );
