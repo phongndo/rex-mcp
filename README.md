@@ -15,6 +15,7 @@ Designed for **every** AI harness — local coding agents (**Claude Code, Codex,
   - `rex-mcp stdio` for local harnesses, plus `rex-mcp install --target <harness|all>` dry-run/atomic config generator with per-harness env & timeout quirks handled automatically.
   - `rex-mcp serve` for Streamable HTTP + SSE with automatic `--tailscale-serve` / `--tailscale-funnel` lifecycle supervision or any reverse proxy (`--public-url`).
 - **Built-in single-user OAuth 2.1 + T3-style pairing (`rex-auth`):** RFC 9728 protected-resource metadata, RFC 8707 audience binding, PKCE `S256`, Dynamic Client Registration & CIMD, 10-minute one-time pairing codes (`rex-mcp pair`), and CLI-minted scoped Bearer tokens (`rex-mcp auth token create`).
+- **Agent primitives beyond the CLI:** `terminals_follow` tails output incrementally with a cursor, `tunnels_fetch` sends HTTP to a dev server on the Rex machine, `tunnels_forward` maps it to a local port, and opt-in approvals let a confined agent ask you for one call instead of needing a broader grant.
 - **Scoped permissions by default (`rex-policy`):** Remote grants default to `readonly` or `sandboxed` (`owned-only` session confinement), enforced in Rust at the host boundary across direct tool calls, `rex_execute` scripts, and webhook event delivery, with an append-only JSONL audit log.
 
 ## Quick Start
@@ -43,6 +44,15 @@ rex-mcp stdio --mode tools
 
 ### Remote & cloud agents (`Grok Bot`, `OpenAI Dots`, `Meta Muse`)
 
+The quickest path is one command. It serves over your tailnet, prints the MCP URL with a QR code of it, and issues a pairing code to enter on the consent page:
+
+```sh
+rex-mcp connect                    # tailnet only (Tailscale Serve)
+rex-mcp connect --funnel           # public internet (Tailscale Funnel)
+```
+
+Or set the pieces up yourself:
+
 ```sh
 # 1a. Start Streamable HTTP on loopback with automatic Tailscale Serve (tailnet) or Funnel (public HTTPS)
 rex-mcp serve --tailscale-serve
@@ -66,6 +76,29 @@ The daemon and CLI share the same auth store. When using a custom `--auth-store`
 
 For both `rex_terminals_readFile` and `rex_execute`, clients can use `structuredContent` when present or parse the JSON in the text result. Results larger than 64 KiB travel once in the text result.
 
+### Following output
+
+`rex_terminals_follow` returns the complete lines a terminal printed since a cursor. Call it once without `cursor` to get a starting point, then pass back the returned `cursor` with `timeoutMs` to wait for more. `partial` holds the current unfinished line, such as a prompt or progress bar. When `alignment` is `unaligned`, the terminal was cleared or scrolled past the read window: treat the lines as a fresh start. Waits on the same terminal share one Rex data connection, so a follow loop can run alongside `waitForOutput` or `waitForQuiet`.
+
+### Reaching dev servers
+
+`rex_tunnels_fetch` sends one HTTP request to a port on the Rex host's machine through a temporary Rex tunnel, for example `{ sessionId, port: 3000, path: "/health" }` after starting a dev server in a terminal. It returns the status, headers, and body. `targetHost` defaults to `127.0.0.1` on that machine, and redirects are not followed. It needs `rex:write` on the session, so a `sandboxed` grant can reach servers only through sessions it created.
+
+`rex_tunnels_forward` listens on a loopback port on the MCP server's machine and forwards it to `targetHost:port` on the Rex machine, like `ssh -L`, so a browser or other tool can use the remote server. It requires an unrestricted grant. List forwards with `rex_tunnels_list` and stop them with `rex_tunnels_close`. A forward stops for good when its tunnel block closes or rex-mcp's connection to Rex drops, because Rex never hands a tunnel back to a new connection. The first connection after that fails, and `tunnels_list` then reports the forward as stopped and why. Forwards don't survive a restart of rex-mcp, and they keep running after the credential that created them is revoked until you close them.
+
+### Approvals
+
+A grant can ask you for a call its policy denies instead of failing. Enable it with `--approvals` on `rex-mcp pair`, `rex-mcp auth token create`, or `rex-mcp stdio`; `rex-mcp connect` enables it by default. A denied call then fails with `ApprovalRequired: {approvalId, ...}` and appears in:
+
+```sh
+rex-mcp approvals list
+rex-mcp approvals approve apr_4680e3e785b6             # run that one call once
+rex-mcp approvals approve apr_4680e3e785b6 --remember  # and let the grant use that session
+rex-mcp approvals deny apr_4680e3e785b6
+```
+
+The agent calls `rex_approvals_wait({ approvalId, timeoutMs })`, which runs the original call exactly once if you approve it and returns its result. Only the CLI on the server's machine can approve. Requests expire after 15 minutes, each grant can have 8 pending, and `--remember` lasts until the server restarts. `serve` also prints each new request to stderr.
+
 ### Receiving events
 
 Webhook leases belong to the grant that created them. A host feed reconnects after interruptions. Delivery is best effort. `rex_webhooks_list` reports successful deliveries, failed POSTs, dropped events and feed interruptions. When the lease or its credential expires, subscribe again with a valid credential. Each grant can send four concurrent POSTs and hold up to 8 MiB of pending delivery bodies. Use `--webhook-allow-hosts` for an explicitly trusted private HTTPS receiver. HTTP requires an explicit `http://hostname` allowlist entry or an explicitly listed loopback destination. Link-local addresses are blocked.
@@ -85,7 +118,7 @@ rex-mcp doctor
 | [`rex-codemode`](crates/rex-codemode) | Embedded `djs-embed` JS/TS sandbox with `CodeModeEngine` abstraction and strict budgets |
 | [`rex-auth`](crates/rex-auth) | Single-user OAuth 2.1 IdP (PKCE, RFC 9728/8707, DCR/CIMD), pairing codes, scoped bearer tokens |
 | [`rex-mcp-server`](crates/rex-mcp-server) | `rmcp` v3.12 dual-mode (`codemode`/`tools`) & dual-transport (`stdio`/`http`) MCP server |
-| [`rex-mcp`](crates/rex-mcp) | CLI binary (`stdio`, `serve`, `install`, `pair`, `auth`, `doctor`) |
+| [`rex-mcp`](crates/rex-mcp) | CLI binary (`stdio`, `serve`, `connect`, `install`, `pair`, `auth`, `approvals`, `doctor`) |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design specification.
 
@@ -94,6 +127,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design specification.
 ```sh
 cargo test
 cargo clippy --workspace --all-targets
+
+# End-to-end tests against your real Rex server (creates and destroys a scratch session)
+REX_MCP_LIVE=1 cargo test -p rex-mcp-server --test live_rex -- --ignored
 ```
 
 ## License

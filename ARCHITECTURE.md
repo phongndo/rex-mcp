@@ -51,6 +51,9 @@
   - `terminals.waitForQuiet` & `terminals.waitForExit`: event/activity-driven waits with explicit `{ timedOut: true } | { timedOut: false, ... }` outcomes.
   - `targets.sessionForBlock`: resolves `REX_BLOCK` → `sessionId` via `target.resolve` for Rex `0.1.0-preview.23`+ where `REX_SESSION` is no longer injected.
   - `RexRuntimePool`: caches one runtime per host (`"local"` default, resolving named hosts via local `hosts.list()`).
+  - **Shared activity streams:** Rex allows a client one data connection per block (`REJECT 0x02` "client already holds a data connection for this block"), so every wait on a terminal subscribes to one shared `rex.data.terminal.v1` connection per block. It lingers 3 s after the last waiter so follow loops reuse it, and reopening retries while Rex releases a just-closed connection.
+  - `terminals.follow`: incremental reads with a self-contained cursor (byte offset of the next unread line plus FNV-1a fingerprints of the last four lines read). Alignment is by verified offset, then by relocating the fingerprints (a suffix of at least two lines after scrolling), else `unaligned` (a reset). The last line of a live terminal is reported as `partial`, never as read.
+  - **Tunnels (`com.superlogical.tunnel.dial`):** `create_dial_tunnel` (`session.new_block`, owned by this client while attached) and `open_tunnel_stream` (`data.connect` with `conn:<uuid>` on `rex.data.bytes.v1`), exposed as a duplex `AsyncRead + AsyncWrite` stream: an empty message is a TCP FIN, Close `1000` after both FINs is success, `1001` means the target refused or reset.
 
 ### 2. `rex-codemode` — Embedded `djs-embed` JS/TS Sandbox
 - Uses [`earendil-works/djs`](https://github.com/earendil-works/djs) (`djs-embed`) — the same `no_std` Rust JS/TS engine built for Pi's codemode — wrapped behind an internal `CodeModeEngine` trait.
@@ -70,7 +73,8 @@ Every operation carries a required `Scope` and target metadata. Policy enforceme
 - **Resource confinement:**
   - Host allowlist (`local`, named hosts, or `*`).
   - Session selector (`All`, `AllowPrefixes(Vec<String>)`, or `OwnedOnly` tracked per principal).
-- **Audit log:** Append-only JSONL recording timestamp, principal/client label, host, operation, target IDs, decision (`allow`/`deny`), and error tag (with optional argument redaction).
+- **Audit log:** Append-only JSONL recording timestamp, principal/client label, host, operation, target IDs, decision (`allow`/`deny`/`approval_required`/`approved`), and error tag (with optional argument redaction).
+- **Approvals (opt-in per grant, `GrantPolicy.approvals`):** a call the policy denies is stored as a pending request (exact operation, host, session, and arguments, at most 16 KiB; at most 8 pending per grant; 15-minute expiry) and fails with `ApprovalRequired: {approvalId, ...}`. Only the owner decides, from the `rex-mcp approvals` CLI on the server's machine; no MCP operation can approve. `approvals_wait` claims an approved request atomically (it becomes `consumed`) and runs the stored call once on a dispatcher that waives only that operation's denial. `--remember` also records the session as owned by the grant until the server restarts.
 
 ### 4. `rex-auth` — Single-User OAuth 2.1 + T3-Style Pairing
 Inspired by T3 Code's `outside-agents` and `remote-access` design so any user can connect cloud agents safely without deploying an external identity provider:
@@ -83,7 +87,10 @@ Inspired by T3 Code's `outside-agents` and `remote-access` design so any user ca
 ### 5. `rex-mcp-server` & `rex-mcp` CLI
 - **Local harnesses:** `rex-mcp stdio [--mode codemode|tools] [--preset full|...]` and `rex-mcp install --target <claude|codex|opencode|pi|agy|fx|copilot|zed|muse|all> [--write]` (dry-run by default; lossless JSON/JSONC/TOML merging with per-harness quirks like Codex `env_vars` and `fx` `shared: false`).
 - **Remote & cloud agents:** `rex-mcp serve [--bind 127.0.0.1:7298] [--public-url https://...] [--tailscale-serve | --tailscale-funnel] [--webhook-allow-hosts ...]` with 15s MCP `notifications/progress` heartbeats on long waits/scripts and SSRF-hardened HMAC-SHA256 event webhook leases (`webhooks_subscribe` / `list` / `unsubscribe`).
+- **One-command remote setup:** `rex-mcp connect [--funnel]` runs `serve` over Tailscale Serve (tailnet only; Funnel needs the explicit flag), then prints the MCP URL, a QR code of the URL only, and a one-time pairing code. Grants from it ask for approval by default (`--no-approvals` to deny outright).
+- **Tunnels:** `tunnels_fetch` sends one HTTP/1.1 request (hyper `client::conn::http1`, no redirects, capped body) through a temporary dial tunnel whose block is closed by a drop guard, so cancelled calls never leak blocks. `tunnels_forward` listens on `127.0.0.1` on the MCP server's machine and carries each connection with `copy_bidirectional`; it requires unrestricted sessions, and a forward whose block closed, or whose tunnel lost its owner (Rex accepts the stream, then closes it with `4006` once data flows), reports `stopped` in `tunnels_list` after the next connection attempt.
 - **Diagnostics:** `rex-mcp doctor` verifies local Rex socket reachability, API revision negotiation, configured Rex hosts, and active auth state.
+- **Live tests:** `REX_MCP_LIVE=1 cargo test -p rex-mcp-server --test live_rex -- --ignored` runs follow, concurrent waits, tunnels, and approvals against the real Rex server in a uniquely labelled scratch session that is always destroyed.
 
 ---
 
@@ -95,3 +102,4 @@ Tailscale exposure uses a foreground route for the bound listener. A parent-life
 
 - **Phase 1 (Foundation — complete):** Full Cargo workspace, `rex-policy` (scopes, presets, `owned-only` confinement, audit log), `rex-client` (Unix/WS control protocol, `mark`/`since`, `waitForOutput`/`waitForQuiet`/`waitForExit`, `readTail`, `sessionForBlock`, multi-host pool), `rex-codemode` (`djs-embed` async engine), `rex-auth` (OAuth 2.1 + PKCE + pairing + scoped tokens), `rex-mcp-server` (`rmcp` v3.12 dual-mode stdio + HTTP server), and `rex-mcp` CLI.
 - **Phase 2 (Hardening & Cloud Ecosystem — complete):** Full `rex.data.bytes.v1` file transfers (`terminals_readFile` / `terminals_pasteFiles`), MCP progress heartbeats on long waits/scripts, SSRF-hardened HMAC-SHA256 webhooks (`webhooks_subscribe` / `list` / `unsubscribe`) with `owned-only` isolation, `rex-mcp install` auto-configurator for 9 harnesses, `--tailscale-serve` / `--tailscale-funnel` supervisor lifecycle, end-to-end HTTP OAuth 2.1 + Streamable HTTP integration tests, and multi-target GitHub Release CI.
+- **Phase 3 (Agent primitives):** shared per-block activity streams, `terminals_follow`, `tunnels_fetch` / `tunnels_forward` / `tunnels_list` / `tunnels_close`, Executor-style approvals (`approvals_wait` + `rex-mcp approvals`), `rex-mcp connect`, and live integration tests against a real Rex server.
