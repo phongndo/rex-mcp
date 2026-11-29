@@ -24,6 +24,9 @@ jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
 rustix = { version = "1", features = ["fs"] }
 http = "1"
 http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+bytes = "1"
 rand = "0.9"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }

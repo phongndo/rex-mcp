@@ -5,6 +5,7 @@ pub mod dispatch;
 mod files;
 pub mod handler;
 pub mod http;
+mod tunnels;
 mod webhook_delivery;
 pub mod webhooks;
 

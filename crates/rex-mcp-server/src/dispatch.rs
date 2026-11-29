@@ -23,6 +23,7 @@ pub struct RexDispatcher {
     webhooks: WebhookBroker,
     credential: Option<VerifiedCredential>,
     files: crate::files::FileTransfers,
+    forwards: crate::tunnels::Forwards,
 }
 
 impl RexDispatcher {
@@ -63,7 +64,13 @@ impl RexDispatcher {
             webhooks,
             credential: None,
             files,
+            forwards: Default::default(),
         }
+    }
+
+    pub(crate) fn with_forwards(mut self, forwards: crate::tunnels::Forwards) -> Self {
+        self.forwards = forwards;
+        self
     }
 
     pub fn with_credential(mut self, credential: Option<VerifiedCredential>) -> Self {
@@ -292,7 +299,11 @@ impl RexDispatcher {
         if restricted
             && matches!(
                 op.name,
-                "api_call" | "clients_perform" | "server_stop" | "server_reloadConfig"
+                "api_call"
+                    | "clients_perform"
+                    | "server_stop"
+                    | "server_reloadConfig"
+                    | "tunnels_forward"
             )
         {
             return Err("PolicyDenied: host-wide control requires unrestricted sessions".into());
@@ -335,6 +346,13 @@ impl RexDispatcher {
         {
             return Err("PolicyDenied: launching a command requires rex:write".into());
         }
+        if op.name == "tunnels_list" {
+            return Ok(self.forwards.list(&self.principal.id));
+        }
+        if op.name == "tunnels_close" {
+            let id = req_str(&obj, "forwardId", "forward_id")?;
+            return self.forwards.close(&self.principal.id, id).await;
+        }
         if op.name == "webhooks_list" {
             let subs = self
                 .webhooks
@@ -376,6 +394,47 @@ impl RexDispatcher {
             .await
             .map_err(|_| "RexRequestTimeout: webhook registration timed out")??;
             return serde_json::to_value(resp).map_err(|e| e.to_string());
+        }
+
+        match op.name {
+            "tunnels_fetch" => {
+                let sid = req_str(&obj, "sessionId", "session_id")?;
+                return crate::tunnels::fetch(client, sid, &obj).await;
+            }
+            "tunnels_forward" => {
+                let sid = req_str(&obj, "sessionId", "session_id")?;
+                return self
+                    .forwards
+                    .open(client, &self.principal.id, host, sid, &obj)
+                    .await;
+            }
+            "terminals_follow" => {
+                let sid = req_str(&obj, "sessionId", "session_id")?;
+                let bid = req_str(&obj, "blockId", "block_id")?;
+                let cursor = obj.get("cursor").and_then(Value::as_str);
+                let max_lines = obj
+                    .get("maxLines")
+                    .and_then(Value::as_u64)
+                    .map_or(200, |n| n as usize);
+                let max_bytes = obj
+                    .get("maxBytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let wait_ms = obj.get("timeoutMs").and_then(Value::as_u64).unwrap_or(0);
+                let followed = client
+                    .follow(
+                        sid,
+                        bid,
+                        cursor,
+                        max_lines,
+                        max_bytes,
+                        Duration::from_millis(wait_ms.min(600_000)),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return serde_json::to_value(followed).map_err(|e| e.to_string());
+            }
+            _ => {}
         }
 
         let response = match op.kind {

@@ -14,7 +14,8 @@ Workflow:
 3. Pass `host` (e.g. "z" or a server URL) on any operation to target another Rex host when your grant allows it; omit `host` for the local Rex server.
 4. rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
 5. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
-6. Failures reject with a tagged error prefix such as RexSessionNotFound:, RexTerminalExited:, RexConnectionLost:, or PolicyDenied:."#;
+6. Failures reject with a tagged error prefix such as RexSessionNotFound:, RexTerminalExited:, RexConnectionLost:, or PolicyDenied:.
+7. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal."#;
 
 #[derive(Clone, Debug)]
 pub enum OperationKind {
@@ -49,6 +50,8 @@ impl OperationSpec {
             self.name,
             "webhooks_subscribe"
                 | "api_call"
+                | "tunnels_fetch"
+                | "tunnels_forward"
                 | "terminals_write"
                 | "terminals_writeLine"
                 | "terminals_pasteFiles"
@@ -634,6 +637,87 @@ pub fn build_catalog() -> Vec<OperationSpec> {
             destructive: true,
             kind: OperationKind::BlockMethod("reset"),
             input_schema: obj_schema(block_target_props(json!({})), &["sessionId", "blockId"]),
+        },
+        OperationSpec {
+            name: "terminals_follow",
+            namespace: "terminals",
+            description: "Stream a terminal's output incrementally. Without cursor, returns the newest lines and a cursor. With cursor, returns only complete lines printed since it, waiting up to timeoutMs for at least one. `partial` is the current unfinished line (prompt or progress bar). alignment `unaligned` means the terminal was cleared or scrolled past the window: treat it as a reset. Loop on the returned cursor to tail a build or server log.",
+            scope: Scope::RexRead,
+            is_mutation: false,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                block_target_props(json!({
+                    "cursor": { "type": "string", "description": "Opaque cursor from the previous call; omit to start." },
+                    "timeoutMs": { "type": "number", "minimum": 0, "description": "How long to wait for new lines (default 0: return immediately)." },
+                    "maxLines": { "type": "number", "minimum": 1, "maximum": 2000, "description": "Most lines to return (default 200); older new lines are counted in `skipped`." },
+                    "maxBytes": { "type": "number", "minimum": 1, "description": "Size of the terminal tail to read (default 65536). Raise it for chatty programs." }
+                })),
+                &["sessionId", "blockId"],
+            ),
+        },
+        // --- Tunnels ---
+        OperationSpec {
+            name: "tunnels_fetch",
+            namespace: "tunnels",
+            description: "Send one HTTP/1.1 request to a port on the Rex host's machine through a temporary Rex tunnel, e.g. to check a dev server started in a terminal (`port` 3000, `path` \"/health\"). targetHost defaults to 127.0.0.1 on that machine. Redirects are not followed. Returns status, headers, and the body (utf8, or base64 when binary) up to maxBytes.",
+            scope: Scope::RexWrite,
+            is_mutation: true,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                json!({
+                    "sessionId": { "type": "string", "description": "Session to hold the temporary tunnel block." },
+                    "port": { "type": "number", "minimum": 1, "maximum": 65535 },
+                    "targetHost": { "type": "string", "description": "Host to connect to from the Rex machine (default 127.0.0.1)." },
+                    "method": { "type": "string", "description": "HTTP method (default GET)." },
+                    "path": { "type": "string", "description": "Request target starting with / (default /)." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "body": { "type": "string" },
+                    "bodyEncoding": { "type": "string", "enum": ["utf8", "base64"] },
+                    "maxBytes": { "type": "number", "minimum": 1, "maximum": 8388608, "description": "Response body cap (default 1 MiB)." },
+                    "timeoutMs": { "type": "number", "minimum": 1, "description": "Whole-request deadline (default 30000, max 120000)." }
+                }),
+                &["sessionId", "port"],
+            ),
+        },
+        OperationSpec {
+            name: "tunnels_forward",
+            namespace: "tunnels",
+            description: "Forward a loopback port on the MCP server's machine to targetHost:port on the Rex host's machine (like ssh -L), so local tools and browsers can reach a remote dev server. Listens on 127.0.0.1 only; listenPort 0 picks a free port. Requires an unrestricted grant. Close with tunnels_close.",
+            scope: Scope::RexWrite,
+            is_mutation: true,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                json!({
+                    "sessionId": { "type": "string", "description": "Session to hold the tunnel block." },
+                    "port": { "type": "number", "minimum": 1, "maximum": 65535 },
+                    "targetHost": { "type": "string", "description": "Host to connect to from the Rex machine (default 127.0.0.1)." },
+                    "listenPort": { "type": "number", "minimum": 0, "maximum": 65535, "description": "Local loopback port (default 0: any free port)." }
+                }),
+                &["sessionId", "port"],
+            ),
+        },
+        OperationSpec {
+            name: "tunnels_list",
+            namespace: "tunnels",
+            description: "List this grant's port forwards with their local address, target, connection count, and whether they stopped (and why).",
+            scope: Scope::RexRead,
+            is_mutation: false,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(json!({}), &[]),
+        },
+        OperationSpec {
+            name: "tunnels_close",
+            namespace: "tunnels",
+            description: "Stop one of this grant's port forwards and close its tunnel block.",
+            scope: Scope::RexWrite,
+            is_mutation: true,
+            destructive: true,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(json!({ "forwardId": { "type": "string" } }), &["forwardId"]),
         },
         // --- Events, Webhooks, Targets, Hosts, Clients, Server, Creators ---
         OperationSpec {

@@ -1176,6 +1176,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1467,6 +1473,7 @@ dependencies = [
  "anyhow",
  "clap",
  "jsonc-parser",
+ "qrcode",
  "rex-auth",
  "rex-client",
  "rex-mcp-server",
@@ -1487,11 +1494,14 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "futures-util",
  "hex",
  "hmac",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "rex-auth",
  "rex-client",

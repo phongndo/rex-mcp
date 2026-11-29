@@ -40,6 +40,7 @@ pub struct RexMcpHandler {
     codemode: Arc<dyn CodeModeEngine>,
     webhooks: WebhookBroker,
     files: crate::files::FileTransfers,
+    forwards: crate::tunnels::Forwards,
 }
 
 impl RexMcpHandler {
@@ -60,6 +61,7 @@ impl RexMcpHandler {
             codemode: Arc::new(DjsCodeModeEngine::new()),
             webhooks: WebhookBroker::default(),
             files: crate::files::FileTransfers::default(),
+            forwards: crate::tunnels::Forwards::default(),
         }
     }
 
@@ -90,6 +92,7 @@ impl RexMcpHandler {
             self.webhooks.clone(),
             self.files.clone(),
         )
+        .with_forwards(self.forwards.clone())
     }
 
     fn tools_for_principal(&self, principal: &Principal) -> Vec<Tool> {
