@@ -41,6 +41,7 @@ pub struct RexMcpHandler {
     webhooks: WebhookBroker,
     files: crate::files::FileTransfers,
     forwards: crate::tunnels::Forwards,
+    approvals: Option<rex_auth::AuthStore>,
 }
 
 impl RexMcpHandler {
@@ -62,11 +63,18 @@ impl RexMcpHandler {
             webhooks: WebhookBroker::default(),
             files: crate::files::FileTransfers::default(),
             forwards: crate::tunnels::Forwards::default(),
+            approvals: None,
         }
     }
 
     pub fn with_webhooks(mut self, webhooks: WebhookBroker) -> Self {
         self.webhooks = webhooks;
+        self
+    }
+
+    /// Lets grants whose policy has `approvals` turn denials into requests stored in `store`.
+    pub fn with_approvals(mut self, store: rex_auth::AuthStore) -> Self {
+        self.approvals = Some(store);
         self
     }
 
@@ -93,6 +101,7 @@ impl RexMcpHandler {
             self.files.clone(),
         )
         .with_forwards(self.forwards.clone())
+        .with_approvals(self.approvals.clone())
     }
 
     fn tools_for_principal(&self, principal: &Principal) -> Vec<Tool> {

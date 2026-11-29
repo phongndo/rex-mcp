@@ -15,7 +15,8 @@ Workflow:
 4. rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
 5. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
 6. Failures reject with a tagged error prefix such as RexSessionNotFound:, RexTerminalExited:, RexConnectionLost:, or PolicyDenied:.
-7. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal."#;
+7. ApprovalRequired: {approvalId, ...} means your grant may ask the user. Tell the user the approvalId, then call rex_approvals_wait({ approvalId, timeoutMs }); it runs the original call once if approved. Never retry the original call.
+8. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal."#;
 
 #[derive(Clone, Debug)]
 pub enum OperationKind {
@@ -42,7 +43,11 @@ pub struct OperationSpec {
 
 impl OperationSpec {
     pub fn read_only(&self) -> bool {
-        !self.is_mutation && !matches!(self.name, "webhooks_subscribe" | "webhooks_unsubscribe")
+        !self.is_mutation
+            && !matches!(
+                self.name,
+                "webhooks_subscribe" | "webhooks_unsubscribe" | "approvals_wait"
+            )
     }
 
     pub fn open_world(&self) -> bool {
@@ -52,6 +57,7 @@ impl OperationSpec {
                 | "api_call"
                 | "tunnels_fetch"
                 | "tunnels_forward"
+                | "approvals_wait"
                 | "terminals_write"
                 | "terminals_writeLine"
                 | "terminals_pasteFiles"
@@ -654,6 +660,22 @@ pub fn build_catalog() -> Vec<OperationSpec> {
                     "maxBytes": { "type": "number", "minimum": 1, "description": "Size of the terminal tail to read (default 65536). Raise it for chatty programs." }
                 })),
                 &["sessionId", "blockId"],
+            ),
+        },
+        OperationSpec {
+            name: "approvals_wait",
+            namespace: "approvals",
+            description: "After a call fails with `ApprovalRequired: {approvalId, ...}`, wait up to timeoutMs for the user to decide on the rex-mcp host. If approved, runs the original call exactly once and returns { status: \"approved\", result | error }; otherwise { status: \"pending\" | \"denied\" | \"expired\" }. Never repeat the original call yourself.",
+            scope: Scope::RexRead,
+            is_mutation: false,
+            destructive: false,
+            kind: OperationKind::Composed,
+            input_schema: obj_schema(
+                json!({
+                    "approvalId": { "type": "string" },
+                    "timeoutMs": { "type": "number", "minimum": 0, "description": "How long to wait for a decision (default 0: check once)." }
+                }),
+                &["approvalId"],
             ),
         },
         // --- Tunnels ---

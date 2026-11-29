@@ -24,6 +24,10 @@ pub struct RexDispatcher {
     credential: Option<VerifiedCredential>,
     files: crate::files::FileTransfers,
     forwards: crate::tunnels::Forwards,
+    approvals: Option<rex_auth::AuthStore>,
+    /// Set only on the one-shot dispatcher that runs an approved call: the operation whose
+    /// recorded denial the owner waived.
+    approved_op: Option<&'static str>,
 }
 
 impl RexDispatcher {
@@ -65,7 +69,19 @@ impl RexDispatcher {
             credential: None,
             files,
             forwards: Default::default(),
+            approvals: None,
+            approved_op: None,
         }
+    }
+
+    /// Enables approval requests for grants whose policy opts in.
+    pub fn with_approvals(mut self, store: Option<rex_auth::AuthStore>) -> Self {
+        self.approvals = store;
+        self
+    }
+
+    fn waived(&self, operation: &str) -> bool {
+        self.approved_op == Some(operation)
     }
 
     pub(crate) fn with_forwards(mut self, forwards: crate::tunnels::Forwards) -> Self {
@@ -177,6 +193,7 @@ impl RexDispatcher {
             .iter()
             .find(|o| o.name == bare)
             .ok_or_else(|| format!("RexInvalidInput: unknown operation `{raw_name}`"))?;
+        let original_args = self.can_escalate(op).then(|| args.clone());
 
         let obj = match args {
             Value::Object(fields) if matches!(op.kind, OperationKind::ControlMethod(_)) => fields
@@ -239,6 +256,18 @@ impl RexDispatcher {
         let result = self
             .dispatch_request(op, obj, &action, requested_host.as_deref(), timeout)
             .await;
+        let result = match (result, original_args) {
+            (Err(reason), Some(args))
+                if reason.starts_with("PolicyDenied:")
+                    && reason != "PolicyDenied: credential is no longer active" =>
+            {
+                audit.decision = "approval_required";
+                audit.reason = Some(reason.clone());
+                self.policy.audit().record(audit);
+                return self.request_approval(op, &action, args, reason).await;
+            }
+            (result, _) => result,
+        };
         if let Err(reason) = &result
             && (reason.starts_with("PolicyDenied:")
                 || reason == "RexInvalidInput: unknown or expired download cursor"
@@ -249,6 +278,156 @@ impl RexDispatcher {
         }
         self.policy.audit().record(audit);
         result
+    }
+
+    fn can_escalate(&self, op: &OperationSpec) -> bool {
+        self.principal.policy.approvals
+            && self.approvals.is_some()
+            && self.approved_op.is_none()
+            && op.name != "approvals_wait"
+    }
+
+    /// Parks a denied call as an approval request and tells the agent how to continue.
+    async fn request_approval(
+        &self,
+        op: &OperationSpec,
+        action: &ActionRequest<'_>,
+        args: Value,
+        reason: String,
+    ) -> Result<Value, String> {
+        let Some(store) = self.approvals.clone() else {
+            return Err(reason);
+        };
+        let request = rex_auth::NewApproval {
+            principal_id: self.principal.id.clone(),
+            label: self.principal.label.clone(),
+            operation: op.name.to_owned(),
+            host: action.host.to_owned(),
+            session_id: action.session_id.map(str::to_owned),
+            block_id: action.block_id.map(str::to_owned),
+            arguments: args,
+            reason: reason.clone(),
+        };
+        let record = match store
+            .run_blocking(move |s| s.request_approval(request))
+            .await
+        {
+            Ok(record) => record,
+            Err(e) => return Err(format!("{reason} (approval request failed: {e})")),
+        };
+        eprintln!(
+            "rex-mcp: approval {} requested by {:?}: {} on host {:?}{}. Approve with `rex-mcp approvals approve {}` or deny with `rex-mcp approvals deny {}`.",
+            record.id,
+            record.label,
+            record.operation,
+            // Host and session come from the agent: debug-quote them so they cannot carry
+            // terminal control sequences into the operator's console.
+            record.host,
+            record
+                .session_id
+                .as_deref()
+                .map(|s| format!(" session {s:?}"))
+                .unwrap_or_default(),
+            record.id,
+            record.id,
+        );
+        let pending = json!({
+            "approvalId": record.id,
+            "operation": record.operation,
+            "reason": reason,
+            "expiresInMs": rex_auth::APPROVAL_TTL.as_millis() as u64,
+            "next": format!(
+                "The user must approve this on the rex-mcp host with `rex-mcp approvals approve {}`. Then call rex_approvals_wait with this approvalId: it runs the original call once and returns its result. Do not repeat the original call.",
+                record.id
+            ),
+        });
+        Err(format!("ApprovalRequired: {pending}"))
+    }
+
+    /// Waits for the owner's decision on an approval request and runs the call once if approved.
+    async fn wait_for_approval(&self, obj: &Map<String, Value>) -> Result<Value, String> {
+        let store = self
+            .approvals
+            .clone()
+            .ok_or("RexNotSupported: approvals are not enabled on this server")?;
+        let id = req_str(obj, "approvalId", "approval_id")?.to_owned();
+        let wait = Duration::from_millis(
+            obj.get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(600_000),
+        );
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let (claim_id, principal) = (id.clone(), self.principal.id.clone());
+            let claim = store
+                .run_blocking(move |s| s.claim_approval(&claim_id, &principal))
+                .await
+                .map_err(|e| match e {
+                    rex_auth::AuthError::NotFound(_) => {
+                        "RexInvalidInput: unknown approvalId".to_owned()
+                    }
+                    other => format!("RexInvalidInput: {other}"),
+                })?;
+            match claim {
+                rex_auth::ApprovalClaim::Pending => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Ok(json!({ "status": "pending", "approvalId": id }));
+                    }
+                    tokio::time::sleep((deadline - now).min(Duration::from_millis(500))).await;
+                }
+                rex_auth::ApprovalClaim::Denied => {
+                    return Ok(json!({ "status": "denied", "approvalId": id }));
+                }
+                rex_auth::ApprovalClaim::Expired => {
+                    return Ok(json!({ "status": "expired", "approvalId": id }));
+                }
+                rex_auth::ApprovalClaim::Approved(record) => {
+                    return self.run_approved(*record).await;
+                }
+            }
+        }
+    }
+
+    async fn run_approved(&self, record: rex_auth::ApprovalRecord) -> Result<Value, String> {
+        let op = self
+            .catalog
+            .iter()
+            .find(|o| o.name == record.operation)
+            .ok_or("RexInvalidResponse: approved operation is no longer available")?;
+        if record.remember
+            && let Some(session) = &record.session_id
+        {
+            self.policy
+                .ownership()
+                .record_session(&self.principal.id, &record.host, session);
+        }
+        let mut entry = AuditEntry::from_decision(
+            &self.principal,
+            &ActionRequest {
+                operation: op.name,
+                required_scope: op.scope,
+                is_mutation: op.is_mutation,
+                host: &record.host,
+                session_id: record.session_id.as_deref(),
+                session_label: None,
+                block_id: record.block_id.as_deref(),
+            },
+            None,
+        );
+        entry.decision = "approved";
+        entry.reason = Some(format!("approval {}", record.id));
+        self.policy.audit().record(entry);
+        let mut runner = self.clone();
+        runner.approved_op = Some(op.name);
+        let outcome = Box::pin(runner.dispatch(op.name, record.arguments)).await;
+        Ok(match outcome {
+            Ok(result) => {
+                json!({ "status": "approved", "approvalId": record.id, "result": result })
+            }
+            Err(error) => json!({ "status": "approved", "approvalId": record.id, "error": error }),
+        })
     }
 
     async fn dispatch_request(
@@ -281,16 +460,15 @@ impl RexDispatcher {
                     op.scope.as_str()
                 ));
             }
-        } else {
-            self.policy
-                .check(
-                    &self.principal,
-                    &ActionRequest {
-                        session_label: session_label.as_deref(),
-                        ..*action
-                    },
-                )
-                .map_err(|e| format!("PolicyDenied: {e}"))?;
+        } else if let Err(e) = self.policy.check(
+            &self.principal,
+            &ActionRequest {
+                session_label: session_label.as_deref(),
+                ..*action
+            },
+        ) && !self.waived(op.name)
+        {
+            return Err(format!("PolicyDenied: {e}"));
         }
         let rule = &self.principal.policy.sessions;
         let restricted = rule != &SessionRule::All;
@@ -305,10 +483,11 @@ impl RexDispatcher {
                     | "server_reloadConfig"
                     | "tunnels_forward"
             )
+            && !self.waived(op.name)
         {
             return Err("PolicyDenied: host-wide control requires unrestricted sessions".into());
         }
-        if confined_read && op.name == "clients_list" {
+        if confined_read && op.name == "clients_list" && !self.waived(op.name) {
             return Err(
                 "PolicyDenied: listing global client attachments requires unrestricted reads"
                     .into(),
@@ -318,7 +497,7 @@ impl RexDispatcher {
             .as_array()
             .is_some_and(|keys| keys.iter().any(|k| k == "sessionId"));
         if action.session_id.is_none_or(str::is_empty) {
-            if confined_read && op.name == "events_waitFor" {
+            if confined_read && op.name == "events_waitFor" && !self.waived(op.name) {
                 return Err("PolicyDenied: a confined event wait requires sessionId".into());
             }
             if requires_session {
@@ -331,6 +510,7 @@ impl RexDispatcher {
                 .get("label")
                 .and_then(Value::as_str)
                 .is_some_and(|label| prefixes.iter().any(|p| label.starts_with(p)))
+            && !self.waived(op.name)
         {
             return Err("PolicyDenied: new session label is outside the allowed prefixes".into());
         }
@@ -343,8 +523,12 @@ impl RexDispatcher {
                 .filter_map(|k| obj.get(*k))
                 .any(contains_command))
             && !self.principal.policy.has_scope(rex_policy::Scope::RexWrite)
+            && !self.waived(op.name)
         {
             return Err("PolicyDenied: launching a command requires rex:write".into());
+        }
+        if op.name == "approvals_wait" {
+            return self.wait_for_approval(&obj).await;
         }
         if op.name == "tunnels_list" {
             return Ok(self.forwards.list(&self.principal.id));
@@ -486,6 +670,7 @@ impl RexDispatcher {
             && let Some(sid) = action.session_id
             && rule.prefixes().is_some()
             && response.get("event").is_some()
+            && !self.waived(op.name)
         {
             let label = self.current_session_label(host, sid, timeout).await;
             self.policy
