@@ -1,3 +1,6 @@
+mod install;
+mod tailscale;
+
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -5,16 +8,26 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use rex_auth::{AuthStore, OAuthConfig, default_auth_store_path};
 use rex_client::{AmbientContext, RexConfig, RexRuntimePool};
-use rex_mcp_server::{ExposureMode, RexMcpHandler, serve_http, serve_stdio};
+use rex_mcp_server::{
+    ExposureMode, RexMcpHandler, WebhookBroker, WebhookConfig, serve_http, serve_stdio,
+};
 use rex_policy::{
     AuditLogger, GrantPolicy, HostRule, OwnershipRegistry, PolicyEngine, Preset, Principal,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
+
+use crate::install::{
+    InstallMode, InstallOptions, InstallTarget, apply_plans, plan_installs, resolve_home_dir,
+};
+use crate::tailscale::{
+    TailscaleExposure, TailscaleGuard, discover_dns_name, format_tailscale_url,
+    print_connection_guide,
+};
 
 #[derive(Parser)]
 #[command(
@@ -63,9 +76,21 @@ enum Command {
         /// Loopback bind address (never bind 0.0.0.0 without TLS + reverse proxy)
         #[arg(long, default_value = "127.0.0.1:7298")]
         bind: SocketAddr,
-        /// Public HTTPS base URL advertised in OAuth 2.1 metadata (e.g. https://box.tailnet.ts.net)
+        /// Public HTTPS base URL advertised in OAuth 2.1 metadata (auto-detected with --tailscale-serve/funnel)
         #[arg(long)]
         public_url: Option<String>,
+        /// Expose privately over your Tailscale tailnet via `tailscale serve` and tear down on exit
+        #[arg(long, conflicts_with = "tailscale_funnel")]
+        tailscale_serve: bool,
+        /// Expose publicly on the internet via `tailscale funnel` (for Dots, Muse, Claude Web) and tear down on exit
+        #[arg(long, conflicts_with = "tailscale_serve")]
+        tailscale_funnel: bool,
+        /// External HTTPS port for Tailscale Serve/Funnel (Funnel allows 443, 8443, or 10000)
+        #[arg(long, default_value_t = 443)]
+        tailscale_port: u16,
+        /// Comma-separated hostnames/IPs allowed as non-HTTPS or private webhook targets
+        #[arg(long, value_delimiter = ',')]
+        webhook_allow_hosts: Vec<String>,
         #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
         mode: ModeArg,
         /// Explicit Rex server address
@@ -77,6 +102,24 @@ enum Command {
         /// Optional append-only JSONL audit log path
         #[arg(long)]
         audit_log: Option<PathBuf>,
+    },
+    /// Generate or write MCP config snippets for local harnesses (dry-run by default; pass --write to apply)
+    Install {
+        /// Harness config to target
+        #[arg(long, value_enum)]
+        target: InstallTarget,
+        /// Tool exposure mode (`auto` picks `tools` for Codex/OpenCode/Pi and `codemode` for all others)
+        #[arg(long, value_enum, default_value_t = InstallMode::Auto)]
+        mode: InstallMode,
+        /// Local stdio permission preset (readonly, sandboxed, operator, full)
+        #[arg(long, default_value = "full")]
+        preset: String,
+        /// Binary path written to harness config (defaults to `rex-mcp` on PATH)
+        #[arg(long, default_value = "rex-mcp")]
+        bin_path: String,
+        /// Atomically write merged config files instead of previewing
+        #[arg(long)]
+        write: bool,
     },
     /// Generate a 10-minute one-time pairing code for OAuth 2.1 browser consent (T3-style)
     Pair {
@@ -222,18 +265,47 @@ async fn main() -> Result<()> {
         Command::Serve {
             bind,
             public_url,
+            tailscale_serve,
+            tailscale_funnel,
+            tailscale_port,
+            webhook_allow_hosts,
             mode,
             server,
             auth_store,
             audit_log,
         } => {
+            let exposure = if tailscale_funnel {
+                Some(TailscaleExposure::Funnel)
+            } else if tailscale_serve {
+                Some(TailscaleExposure::Serve)
+            } else {
+                None
+            };
+
+            let base = match (public_url, exposure) {
+                (Some(url), _) => url,
+                (None, Some(_)) => {
+                    let dns = discover_dns_name()?;
+                    format_tailscale_url(&dns, tailscale_port)
+                }
+                (None, None) => format!("http://{bind}"),
+            };
+
+            let _ts_guard = match exposure {
+                Some(exp) => Some(TailscaleGuard::start(exp, bind, tailscale_port)?),
+                None => None,
+            };
+
             let cfg = make_rex_config(server.as_deref())?;
             let pool = Arc::new(RexRuntimePool::new(cfg));
             let store_path = auth_store.unwrap_or_else(default_auth_store_path);
             let store = AuthStore::open(&store_path)?;
-            let base = public_url.unwrap_or_else(|| format!("http://{bind}"));
             let oauth_cfg = OAuthConfig::from_public_base(&base);
             let policy = PolicyEngine::new(OwnershipRegistry::new(), make_audit(audit_log)?);
+            let webhooks = WebhookBroker::new(WebhookConfig {
+                allowed_hosts: webhook_allow_hosts,
+                ..WebhookConfig::default()
+            });
             // Remote HTTP never trusts an unauthenticated default principal; middleware enforces Bearer/OAuth.
             let handler = RexMcpHandler::new(
                 mode.into(),
@@ -245,17 +317,58 @@ async fn main() -> Result<()> {
                     policy: GrantPolicy::from_preset(Preset::ReadOnly),
                 },
                 AmbientContext::default(),
-            );
-            eprintln!(
-                "rex-mcp serving Streamable HTTP at {}/mcp",
-                oauth_cfg.public_base_url
-            );
+            )
+            .with_webhooks(webhooks);
+
+            print_connection_guide(exposure, &oauth_cfg.public_base_url);
             eprintln!(
                 "OAuth 2.1 metadata: {}",
                 oauth_cfg.protected_resource_metadata_url()
             );
             eprintln!("Auth store: {}", store_path.display());
             serve_http(bind, oauth_cfg, store, handler).await?;
+        }
+        Command::Install {
+            target,
+            mode,
+            preset,
+            bin_path,
+            write,
+        } => {
+            let (preset_val, _) = parse_policy(&preset, None)?;
+            let opts = InstallOptions {
+                target,
+                mode,
+                preset: preset_val.as_str().to_owned(),
+                bin_path,
+                home_dir: resolve_home_dir()?,
+            };
+            let plans = plan_installs(&opts)?;
+            if plans.is_empty() {
+                bail!("no install targets selected");
+            }
+            if write {
+                apply_plans(&plans)?;
+                for plan in &plans {
+                    println!(
+                        "Wrote {} ({} mode) -> {}",
+                        plan.harness,
+                        plan.resolved_mode,
+                        plan.path.display()
+                    );
+                }
+            } else {
+                for plan in &plans {
+                    println!(
+                        "# {} ({} mode) -> {}",
+                        plan.harness,
+                        plan.resolved_mode,
+                        plan.path.display()
+                    );
+                    println!("{}\n", plan.snippet);
+                }
+                println!("Dry-run only. Re-run with `--write` to merge into these files.");
+            }
         }
         Command::Pair {
             preset,
