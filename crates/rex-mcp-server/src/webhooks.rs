@@ -129,6 +129,9 @@ impl Lease {
                 .as_deref()
                 .is_some_and(|bid| ev.block_id != Some(bid))
             || !self.can_observe(&self.principal, ev.session_id, labels)
+            // Copied text can hold secrets: only a grant that may read files receives it.
+            || (crate::dispatch::COPIED_TEXT_EVENTS.contains(&ev.name)
+                && !self.principal.policy.has_scope(rex_policy::Scope::RexFiles))
         {
             return None;
         }

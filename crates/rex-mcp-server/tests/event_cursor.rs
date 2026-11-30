@@ -166,6 +166,46 @@ async fn a_wait_that_times_out_still_reports_a_gap() {
     );
 }
 
+#[tokio::test]
+async fn copied_text_needs_permission_to_read_files() {
+    let wait = |preset| async move {
+        let disp = dispatcher(fake_rex().await, preset);
+        disp.dispatch(
+            "events_waitFor",
+            json!({ "sessionId": SESSION, "type": "clipboard_written", "timeoutMs": 2000 }),
+        )
+        .await
+        .unwrap()
+    };
+    let copy = |r: &Value| {
+        r.pointer("/event/payload/payload/event/payload/payload")
+            .cloned()
+            .unwrap()
+    };
+    let full = wait(Preset::Full).await;
+    assert_eq!(copy(&full)["text"], "hunter2");
+    let readonly = wait(Preset::ReadOnly).await;
+    let withheld = copy(&readonly);
+    assert!(withheld.get("text").is_none(), "{readonly}");
+    assert_eq!(withheld["bytes"], 7, "the size and id are still there");
+    assert!(withheld["text_withheld"].is_string());
+}
+
+#[tokio::test]
+async fn copied_text_is_withheld_however_the_event_is_shaped() {
+    let disp = dispatcher(fake_rex().await, Preset::ReadOnly);
+    let r = disp
+        .dispatch(
+            "events_waitFor",
+            json!({ "sessionId": SESSION, "type": "selection_copied", "timeoutMs": 2000 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["timedOut"], false, "{r}");
+    assert!(!r.to_string().contains("s3cret"), "{r}");
+    assert!(r.to_string().contains("text_withheld"), "{r}");
+}
+
 /// Serves `connections` in turn: each answers the attach, sends one exit event, then closes.
 #[allow(
     clippy::result_large_err,

@@ -177,7 +177,7 @@ rex-mcp keeps the last 4096 events for each Rex host once a wait has started.
 
 Floating layers are identified by `layerId`, which `sessions_view` lists under each window's `layers`.
 
-`terminals_clipboardRead` needs `rex:files`, like reading a file, because copies can hold secrets.
+`terminals_clipboardRead` needs `rex:files`, like reading a file, because copies can hold secrets. For the same reason, a grant without `rex:files` gets `clipboard_written` and `selection_copied` events from `events_waitFor` without their `text`, replaced by `text_withheld`. Its webhooks don't receive those events at all.
 
 ## Following a terminal
 

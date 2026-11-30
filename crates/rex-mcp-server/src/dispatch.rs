@@ -1348,8 +1348,19 @@ impl RexDispatcher {
                         args.timeout_ms.duration(),
                     )
                     .await?;
+                let may_read_copies = self.principal.policy.has_scope(rex_policy::Scope::RexFiles);
                 emit::<t::EventsWaitFor>(match waited {
-                    rex_client::RexEventWait::Arrived { event, cursor, gap } => {
+                    rex_client::RexEventWait::Arrived {
+                        mut event,
+                        cursor,
+                        gap,
+                    } => {
+                        let copied = event
+                            .view()
+                            .is_some_and(|v| COPIED_TEXT_EVENTS.contains(&v.name));
+                        if copied && !may_read_copies {
+                            withhold_copied_text(&mut event.payload);
+                        }
                         t::EventWait::Arrived(t::EventArrived {
                             timed_out: Bool,
                             event,
@@ -1453,6 +1464,28 @@ fn contains_command(value: &Value) -> bool {
         }
         Value::Array(items) => items.iter().any(contains_command),
         _ => false,
+    }
+}
+
+/// Rex events that carry text a program copied, or the user selected, in a terminal.
+pub(crate) const COPIED_TEXT_EVENTS: [&str; 2] = ["clipboard_written", "selection_copied"];
+
+/// Removes the text from a clipboard or selection event, however Rex nests it, for grants
+/// without `rex:files`: copies can hold secrets, so reading them needs the scope that reading
+/// files does. The copy's `id` and `bytes` stay.
+fn withhold_copied_text(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            if obj.remove("text").is_some() {
+                obj.insert(
+                    "text_withheld".into(),
+                    json!("reading copied text needs rex:files"),
+                );
+            }
+            obj.values_mut().for_each(withhold_copied_text);
+        }
+        Value::Array(items) => items.iter_mut().for_each(withhold_copied_text),
+        _ => {}
     }
 }
 
