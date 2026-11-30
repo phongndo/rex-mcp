@@ -21,6 +21,10 @@ use crate::{RexConfig, RexControl, RexError, RexEventMessage, RexWelcomeInfo};
 const MAX_TERMINAL_BYTES: usize = 15 << 20;
 const DEFAULT_TAIL_BYTES: usize = 65_536;
 const DEFAULT_SETTLE: Duration = Duration::from_millis(100);
+/// How long the echo of a typed line must be quiet before `write_line` presses Return, and the
+/// most it waits for that.
+const RETURN_SETTLE: Duration = Duration::from_millis(100);
+const RETURN_SETTLE_MAX: Duration = Duration::from_secs(1);
 pub const DEFAULT_MAX_FILE_BYTES: usize = 1_048_576;
 
 /// Metadata returned by `com.superlogical.terminal.download_begin`.
@@ -147,7 +151,13 @@ pub struct RexHostClient {
     /// Events kept for cursor-based waits, recorded once the first wait starts.
     events: Arc<crate::event_log::EventLog>,
     recording: Arc<std::sync::Once>,
+    /// One lock per terminal, held while `write_line` types a line and presses Return, so lines
+    /// sent to the same terminal at once never interleave.
+    line_locks: Arc<std::sync::Mutex<HashMap<BlockKey, Arc<tokio::sync::Mutex<()>>>>>,
 }
+
+/// A terminal: its session and block IDs.
+type BlockKey = (String, String);
 
 /// The outcome of [`RexHostClient::wait_for_event`].
 #[derive(Clone, Debug)]
@@ -176,6 +186,7 @@ impl RexHostClient {
             activity: Default::default(),
             events: Arc::new(crate::event_log::EventLog::new()),
             recording: Arc::new(std::sync::Once::new()),
+            line_locks: Default::default(),
         }
     }
 
@@ -376,7 +387,10 @@ impl RexHostClient {
         Ok(self.marks.put(session_id, block_id, mark))
     }
 
-    /// Marks the terminal, types `text` + Return, and returns the pre-command `markId`.
+    /// Marks the terminal, types `text`, presses Return, and returns the pre-command `markId`.
+    ///
+    /// Once typing starts, the line is finished even if the caller stops waiting: the work runs in
+    /// its own task, so the Return is never left unsent for the next caller to type after.
     pub async fn write_line(
         &self,
         session_id: &str,
@@ -384,18 +398,90 @@ impl RexHostClient {
         text: &str,
         timeout: Option<Duration>,
     ) -> Result<String, RexError> {
+        let lock = self.line_lock(session_id, block_id);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let this = self.clone();
+        let (session_id, block_id, text) =
+            (session_id.to_owned(), block_id.to_owned(), text.to_owned());
+        tokio::spawn(async move {
+            let _turn = lock.lock_owned().await;
+            // A caller that gave up while waiting for its turn gets nothing typed.
+            if done_tx.is_closed() {
+                return;
+            }
+            let result = this.type_line(&session_id, &block_id, &text, timeout).await;
+            let _ = done_tx.send(result);
+        });
+        done_rx
+            .await
+            .map_err(|_| RexError::ConnectionLost("the line was not typed".into()))?
+    }
+
+    fn line_lock(&self, session_id: &str, block_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.line_locks.lock().unwrap();
+        // Forget the locks of terminals nobody is typing into.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks
+            .entry((session_id.to_owned(), block_id.to_owned()))
+            .or_default()
+            .clone()
+    }
+
+    async fn type_line(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        text: &str,
+        timeout: Option<Duration>,
+    ) -> Result<String, RexError> {
         let mark_id = self.mark(session_id, block_id, timeout).await?;
-        let line = format!("{text}\r");
-        let _ = self
-            .call_block_method(
-                session_id,
-                block_id,
-                "write",
-                Some(json!({ "data": line })),
-                timeout,
-            )
-            .await?;
-        Ok(mark_id)
+        if !text.is_empty() {
+            self.write(session_id, block_id, text, timeout).await?;
+            // Return goes in a write of its own once the echo settles. Sent together, a long line
+            // reads as a paste to TUIs such as Claude Code, which take the CR in as pasted text
+            // instead of submitting. The cap covers opening the data stream too.
+            let settle =
+                self.wait_for_quiet(session_id, block_id, RETURN_SETTLE, RETURN_SETTLE_MAX);
+            let settled = tokio::time::timeout(RETURN_SETTLE_MAX, settle).await;
+            if !matches!(settled, Ok(Ok(_))) {
+                tokio::time::sleep(RETURN_SETTLE).await;
+            }
+        }
+        let mut pressed = self.write(session_id, block_id, "\r", timeout).await;
+        if pressed.is_err() && !text.is_empty() {
+            pressed = self.write(session_id, block_id, "\r", timeout).await;
+        }
+        match pressed {
+            Ok(()) => Ok(mark_id),
+            Err(
+                e @ (RexError::NotFound(_)
+                | RexError::BlockClosed(_)
+                | RexError::SessionNotFound(_)),
+            ) => Err(e),
+            Err(e) if !text.is_empty() => Err(RexError::ConnectionLost(format!(
+                "the line was typed but Return could not be pressed ({e}); press enter with sendKeys \
+                 rather than writing the line again (markId {mark_id})"
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn write(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        data: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(), RexError> {
+        self.call_block_method(
+            session_id,
+            block_id,
+            "write",
+            Some(json!({ "data": data })),
+            timeout,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn last_exit(&self, session_id: &str, block_id: &str) -> Result<Option<i64>, RexError> {
