@@ -15,10 +15,16 @@
       ];
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      # `rex-mcp` is the latest release's binary once nix/release.json records one, so
-      # installing it downloads rather than compiles. `rex-mcp-source` builds this checkout.
+      # Installing never compiles: `rex-mcp` is the released binary that nix/release.json pins,
+      # which the Release workflow writes. `rex-mcp-source` builds this checkout, for
+      # development and CI only.
       released = builtins.pathExists ./nix/release.json;
-      rexMcp = pkgs: if released then pkgs.callPackage ./nix/release.nix { } else rexMcpSource pkgs;
+      rexMcp =
+        pkgs:
+        if released then
+          pkgs.callPackage ./nix/release.nix { }
+        else
+          throw "rex-mcp has no release yet, so there is no binary to install. To compile this checkout instead, use rex-mcp-source.";
       rexMcpSource = pkgs: pkgs.callPackage ./nix/package.nix { };
     in
     {
@@ -27,19 +33,23 @@
         rex-mcp-source = rexMcpSource final;
       };
 
-      packages = forAllSystems (pkgs: rec {
-        rex-mcp = rexMcp pkgs;
-        rex-mcp-source = rexMcpSource pkgs;
-        default = rex-mcp;
-      });
+      packages = forAllSystems (
+        pkgs:
+        {
+          rex-mcp-source = rexMcpSource pkgs;
+        }
+        # Without a release there is no `rex-mcp` or default package, rather than a build.
+        // lib.optionalAttrs released rec {
+          rex-mcp = rexMcp pkgs;
+          default = rex-mcp;
+        }
+      );
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.callPackage ./nix/shell.nix { };
       });
 
-      checks = forAllSystems (pkgs: {
-        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) rex-mcp rex-mcp-source;
-      });
+      checks = forAllSystems (pkgs: self.packages.${pkgs.stdenv.hostPlatform.system});
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
     };

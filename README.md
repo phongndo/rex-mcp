@@ -46,9 +46,8 @@ Restart any agent that was already running, and it can use Rex.
 | Homebrew | `brew install phongndo/tap/rex-mcp` |
 | mise | `mise use -g github:phongndo/rex-mcp` |
 | Nix | `nix profile add github:phongndo/rex-mcp` |
-| Cargo | `cargo install --locked --git https://github.com/phongndo/rex-mcp rex-mcp` |
 
-Then run `rex-mcp setup`. Release binaries cover macOS (Apple silicon and Intel) and Linux (x86_64 and arm64, statically linked). Homebrew, mise, Nix and the install script all install the same release archives; Cargo builds from source.
+Then run `rex-mcp setup`. Every way installs the same prebuilt release archives, so nothing compiles on your machine. They cover macOS (Apple silicon and Intel) and Linux (x86_64 and arm64, statically linked).
 
 In a NixOS, nix-darwin or Home Manager configuration, add the flake as an input and use its overlay:
 
@@ -61,7 +60,7 @@ inputs.rex-mcp = {
 nixpkgs.overlays = [ inputs.rex-mcp.overlays.default ];
 ```
 
-`pkgs.rex-mcp` is the latest release's binary, pinned by hash in [`nix/release.json`](nix/release.json), so nothing compiles. `pkgs.rex-mcp-source` builds the flake's checkout with your nixpkgs instead, which needs Rust 1.88 or later. The flake covers Apple silicon Macs and Linux.
+`pkgs.rex-mcp` is the latest release's binary, pinned by hash in [`nix/release.json`](nix/release.json), so nothing compiles. The flake covers Apple silicon Macs and Linux.
 
 ### Verifying a download
 
@@ -132,6 +131,8 @@ See [Permissions](docs/permissions.md) for scopes, approvals and the audit log.
 - [Releasing](docs/releasing.md): how a release is built, staged, published and checked
 
 ## Development
+
+To build from source instead of installing a release, use `cargo install --locked --git https://github.com/phongndo/rex-mcp rex-mcp`, or `pkgs.rex-mcp-source` from the flake's overlay, which builds with your nixpkgs and needs Rust 1.88 or later.
 
 `nix develop`, or `direnv allow` with [direnv](https://direnv.net), opens a shell with the Rust toolchain, rust-analyzer and cargo-nextest. Without Nix, rustup installs the toolchain from `rust-toolchain.toml`.
 
