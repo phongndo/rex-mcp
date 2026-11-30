@@ -43,7 +43,8 @@ pub struct RexFollowResult {
     /// Pass to the next call to continue after these lines.
     pub cursor: String,
     pub lines: Vec<String>,
-    /// The final, possibly unfinished line (a prompt or progress bar); omitted once the program exits.
+    /// The last line while the program runs: a prompt, a progress bar, or a finished line nothing
+    /// has followed yet. Omitted once the program exits.
     pub partial: Option<String>,
     pub alignment: FollowAlignment,
     /// Lines dropped because more than `maxLines` arrived since the cursor.

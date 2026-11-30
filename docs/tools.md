@@ -183,8 +183,8 @@ Floating layers are identified by `layerId`, which `sessions_view` lists under e
 
 `terminals_follow` returns the complete lines a terminal printed since a cursor. Call it without `cursor` to get a starting point. Then pass back the returned `cursor` with `timeoutMs` to wait for more.
 
-- `partial` is the current unfinished line, such as a prompt or a progress bar. It is not counted as read.
-- `alignment: "unaligned"` means the terminal was cleared or scrolled past the read window. Treat the lines as a fresh start.
+- `partial` is the terminal's last line while its program runs, such as a prompt or a progress bar. It is not counted as read. Rex doesn't report where the cursor is, so a finished line that nothing has followed yet is `partial` too: it moves into `lines` once more output arrives or the program exits.
+- `alignment: "unaligned"` means the terminal was cleared, or more was printed since the cursor than the read window holds, so some lines were missed. Treat the lines as a fresh start.
 
 Follows and waits on the same terminal share one Rex data connection, so they can run at the same time.
 

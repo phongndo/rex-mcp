@@ -109,12 +109,14 @@ fn anchors_end_at(lines: &[TerminalLine], index: usize, anchors: &[u64]) -> bool
             .all(|(line, anchor)| fingerprint(&line.text) == *anchor)
 }
 
-/// Finds where reading resumes by locating the latest occurrence of the anchors. When the window
-/// lost its oldest lines, a shorter suffix of the anchors (at least two lines, or the only one)
-/// is accepted.
+/// Finds where reading resumes when the offset can't be trusted (the terminal was reset, its
+/// scrollback trimmed, or its text rewritten in place) by locating the latest occurrence of the
+/// anchors. When the window lost its oldest lines, a shorter suffix of the anchors (at least two
+/// lines, or the only one) is accepted. Of several copies the latest wins: an older one would
+/// return lines already read.
 fn relocate(lines: &[TerminalLine], anchors: &[u64]) -> Option<usize> {
-    let shortest = anchors.len().min(2);
-    (shortest.max(1)..=anchors.len()).rev().find_map(|k| {
+    let shortest = anchors.len().clamp(1, 2);
+    (shortest..=anchors.len()).rev().find_map(|k| {
         let suffix = &anchors[anchors.len() - k..];
         (k..=lines.len())
             .rev()
@@ -160,8 +162,18 @@ pub fn follow_step(
                     .is_none_or(|first| first.start_byte <= cursor.end)
                 && (cursor.anchors.is_empty()
                     || anchors_end_at(complete, by_offset, &cursor.anchors));
+            // The text only grows, or loses its oldest lines when scrollback is trimmed, unless
+            // the terminal was reset. So while it hasn't shrunk below the cursor, a window that
+            // starts after the cursor holds only lines printed since: some were missed, but
+            // looking for the anchors would only find a later copy, such as the next prompt.
+            let scrolled_out = text.total_bytes >= cursor.end
+                && complete
+                    .first()
+                    .is_some_and(|first| first.start_byte > cursor.end);
             if offset_ok {
                 (by_offset, FollowAlignment::Offset)
+            } else if scrolled_out {
+                (0, FollowAlignment::Unaligned)
             } else if let Some(found) = relocate(complete, &cursor.anchors) {
                 (found, FollowAlignment::Anchor)
             } else {
@@ -262,14 +274,41 @@ mod tests {
 
     #[test]
     fn scrolled_windows_realign_by_fingerprint_and_cap_lines() {
-        let a = follow_step(&snap("l1\nl2\nl3\nl4\n$ "), None, false, 100);
-        // The read window lost its head and offsets shifted, but the anchors are still visible.
+        let first = "l1\nl2\nl3\nl4\n$ ";
+        let a = follow_step(
+            &RexTerminalText::from_tail(first, 2000, true),
+            None,
+            false,
+            100,
+        );
+        // Scrollback was trimmed, so offsets moved down, but the anchors are still visible.
         let later = "l3\nl4\nn1\nn2\nn3\n$ ";
-        let text = RexTerminalText::from_tail(later, later.len() + 1000, true);
+        let text = RexTerminalText::from_tail(later, 1990, true);
         let b = follow_step(&text, Some(&a.next), false, 2);
         assert_eq!(b.alignment, FollowAlignment::Anchor);
         assert_eq!(b.lines, ["n2", "n3"]);
         assert_eq!(b.skipped, 1);
+    }
+
+    #[test]
+    fn output_past_the_window_is_not_mistaken_for_the_next_prompt() {
+        let a = follow_step(&snap("$ build\n\n/tmp\n$ "), None, false, 100);
+        // More than a window of output, then the same prompt again.
+        let later = "29999\n30000\nDONE\n\n/tmp\n$ ";
+        let text = RexTerminalText::from_tail(later, 200_000, true);
+        let b = follow_step(&text, Some(&a.next), false, 100);
+        assert_eq!(b.alignment, FollowAlignment::Unaligned);
+        assert_eq!(b.lines, ["29999", "30000", "DONE", "", "/tmp"]);
+    }
+
+    #[test]
+    fn text_rewritten_in_place_realigns_by_fingerprint() {
+        let a = follow_step(&snap("x\ny\nlast read\n$ "), None, false, 100);
+        // The window still covers the cursor's offset, but the first line was rewritten away.
+        let text = snap("y\nlast read\nnew line\n$ ");
+        let b = follow_step(&text, Some(&a.next), false, 100);
+        assert_eq!(b.alignment, FollowAlignment::Anchor);
+        assert_eq!(b.lines, ["new line"]);
     }
 
     #[test]

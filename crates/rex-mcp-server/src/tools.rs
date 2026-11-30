@@ -1818,7 +1818,7 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     TerminalsFollow = "terminals_follow" {
-        "Stream a terminal's output incrementally. Without cursor, returns the newest lines and a cursor. With cursor, returns only complete lines printed since it, waiting up to timeoutMs for at least one. `partial` is the current unfinished line (prompt or progress bar). alignment `unaligned` means the terminal was cleared or scrolled past the window: treat it as a reset. Loop on the returned cursor to tail a build or server log.",
+        "Stream a terminal's output incrementally. Without cursor, returns the newest lines and a cursor. With cursor, returns only complete lines printed since it, waiting up to timeoutMs for at least one. `partial` is the terminal's last line while its program runs: a prompt or progress bar, or a finished line nothing has followed yet (it moves into `lines` once more output arrives or the program exits). alignment `unaligned` means the terminal was cleared, or more was printed than the read window holds so earlier lines were missed: treat it as a reset. Loop on the returned cursor to tail a build or server log.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
         input: FollowArgs, output: RexFollowResult,
