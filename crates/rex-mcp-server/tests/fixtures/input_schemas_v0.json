@@ -1,0 +1,1675 @@
+{
+  "rex_api_call": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "method": {
+        "description": "Exact Rex control API method name.",
+        "type": "string"
+      },
+      "payload": {
+        "description": "Raw snake_case JSON payload.",
+        "type": "object"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "required": [
+      "method"
+    ],
+    "type": "object"
+  },
+  "rex_approvals_wait": {
+    "properties": {
+      "approvalId": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "timeoutMs": {
+        "description": "How long to wait for a decision (default 0: check once).",
+        "minimum": 0,
+        "type": "number"
+      }
+    },
+    "required": [
+      "approvalId"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_close": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_describe": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_focus": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_resize": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "delta": {
+        "type": "number"
+      },
+      "direction": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_sendEvent": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "event": {
+        "type": "object"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "event"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_setLabel": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "label"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_splitBeside": {
+    "properties": {
+      "anchorId": {
+        "description": "Block or split ID to place beside; defaults to focused block.",
+        "type": "string"
+      },
+      "command": {
+        "description": "Optional argv to run directly in the new terminal.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "cwd": {
+        "description": "Working directory for default terminal.",
+        "type": "string"
+      },
+      "focus": {
+        "type": "boolean"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "layout": {
+        "description": "Explicit Rex wire layout object.",
+        "type": "object"
+      },
+      "placement": {
+        "enum": [
+          "right",
+          "left",
+          "above",
+          "below"
+        ],
+        "type": "string"
+      },
+      "ratio": {
+        "type": "number"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      },
+      "windowId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "placement"
+    ],
+    "type": "object"
+  },
+  "rex_blocks_zoom": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      },
+      "zoomed": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_clients_list": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_clients_perform": {
+    "properties": {
+      "action": {
+        "type": "string"
+      },
+      "args": {
+        "type": "object"
+      },
+      "clientId": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  },
+  "rex_creators_list": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_events_waitFor": {
+    "properties": {
+      "blockId": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      },
+      "timeoutMs": {
+        "minimum": 0,
+        "type": "number"
+      },
+      "type": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "timeoutMs"
+    ],
+    "type": "object"
+  },
+  "rex_hosts_list": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_server_help": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_server_reloadConfig": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_server_status": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_server_stop": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "ifIdle": {
+        "type": "boolean"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_server_version": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_server_whoami": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_sessions_create": {
+    "properties": {
+      "cwd": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "initialWindows": {
+        "type": "array"
+      },
+      "label": {
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_sessions_destroy": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId"
+    ],
+    "type": "object"
+  },
+  "rex_sessions_list": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_sessions_listBlocks": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId"
+    ],
+    "type": "object"
+  },
+  "rex_sessions_setLabel": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "label"
+    ],
+    "type": "object"
+  },
+  "rex_sessions_view": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId"
+    ],
+    "type": "object"
+  },
+  "rex_targets_resolve": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "kinds": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "queries": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "required": [
+      "queries"
+    ],
+    "type": "object"
+  },
+  "rex_targets_sessionForBlock": {
+    "properties": {
+      "blockId": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "required": [
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_clear": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_follow": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "cursor": {
+        "description": "Opaque cursor from the previous call; omit to start.",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "maxBytes": {
+        "description": "Size of the terminal tail to read (default 65536). Raise it for chatty programs.",
+        "minimum": 1,
+        "type": "number"
+      },
+      "maxLines": {
+        "description": "Most lines to return (default 200); older new lines are counted in `skipped`.",
+        "maximum": 2000,
+        "minimum": 1,
+        "type": "number"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      },
+      "timeoutMs": {
+        "description": "How long to wait for new lines (default 0: return immediately).",
+        "minimum": 0,
+        "type": "number"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_inputMode": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_listDir": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "includeFiles": {
+        "type": "boolean"
+      },
+      "path": {
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_mark": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_modes": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_pasteFiles": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "files": {
+        "description": "At most 16 MiB of decoded input across the batch.",
+        "items": {
+          "properties": {
+            "base64": {
+              "description": "Standard base64 file bytes (mutually exclusive with text).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "File basename.",
+              "type": "string"
+            },
+            "text": {
+              "description": "UTF-8 file content (mutually exclusive with base64).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "type": "array"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "files"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_ports": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_process": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_programStatus": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_pwd": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_read": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "format": {
+        "enum": [
+          "text",
+          "html",
+          "vt"
+        ],
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      },
+      "trim": {
+        "type": "boolean"
+      },
+      "unwrap": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_readFile": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "chunkBytes": {
+        "description": "Read in base64 pages of this many bytes. Decode each page separately. Until done, pass cursor and offset + bytesRead with the same host, session, block and path. Idle cursors expire after 60 seconds.",
+        "maximum": 1048576,
+        "minimum": 1,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "closeCursor": {
+        "description": "Release this download cursor without reading another page.",
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "cursor": {
+        "description": "Continue an existing chunked download.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "encoding": {
+        "description": "Response encoding (default \"utf8\").",
+        "enum": [
+          "utf8",
+          "base64",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "ifNoneMatch": {
+        "description": "Cached file version from a prior readFile response.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "maxBytes": {
+        "description": "Maximum total bytes. Whole-file reads default to 1 MiB and must fit the MCP response. Chunked reads have no default total limit.",
+        "minimum": 1,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "offset": {
+        "description": "Expected byte offset when continuing a download.",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "path": {
+        "description": "File path (relative to terminal cwd, ~, or absolute).",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "path"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_readTail": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "maxBytes": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_reset": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_title": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_waitForExit": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      },
+      "timeoutMs": {
+        "minimum": 0,
+        "type": "number"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "timeoutMs"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_waitForOutput": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "lines": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "match": {
+        "properties": {
+          "flags": {
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "substring",
+              "regex"
+            ],
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ],
+        "type": "object"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      },
+      "since": {
+        "description": "markId from rex_terminals_writeLine or rex_terminals_mark.",
+        "type": "string"
+      },
+      "timeoutMs": {
+        "minimum": 0,
+        "type": "number"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "match",
+      "timeoutMs"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_waitForQuiet": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "quietForMs": {
+        "minimum": 1,
+        "type": "number"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      },
+      "timeoutMs": {
+        "minimum": 0,
+        "type": "number"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "quietForMs",
+      "timeoutMs"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_write": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "data": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "data"
+    ],
+    "type": "object"
+  },
+  "rex_terminals_writeLine": {
+    "properties": {
+      "blockId": {
+        "description": "Rex block ID (block:<uuid>).",
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Rex session ID (session:<uuid>).",
+        "type": "string"
+      },
+      "text": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "blockId",
+      "text"
+    ],
+    "type": "object"
+  },
+  "rex_tunnels_close": {
+    "properties": {
+      "forwardId": {
+        "type": "string"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "required": [
+      "forwardId"
+    ],
+    "type": "object"
+  },
+  "rex_tunnels_fetch": {
+    "properties": {
+      "body": {
+        "type": "string"
+      },
+      "bodyEncoding": {
+        "enum": [
+          "utf8",
+          "base64"
+        ],
+        "type": "string"
+      },
+      "headers": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "type": "object"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "maxBytes": {
+        "description": "Response body cap (default 1 MiB).",
+        "maximum": 8388608,
+        "minimum": 1,
+        "type": "number"
+      },
+      "method": {
+        "description": "HTTP method (default GET).",
+        "type": "string"
+      },
+      "path": {
+        "description": "Request target starting with / (default /).",
+        "type": "string"
+      },
+      "port": {
+        "maximum": 65535,
+        "minimum": 1,
+        "type": "number"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Session to hold the temporary tunnel block.",
+        "type": "string"
+      },
+      "targetHost": {
+        "description": "Host to connect to from the Rex machine (default 127.0.0.1).",
+        "type": "string"
+      },
+      "timeoutMs": {
+        "description": "Whole-request deadline (default 30000, max 120000).",
+        "minimum": 1,
+        "type": "number"
+      }
+    },
+    "required": [
+      "sessionId",
+      "port"
+    ],
+    "type": "object"
+  },
+  "rex_tunnels_forward": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "listenPort": {
+        "description": "Local loopback port (default 0: any free port).",
+        "maximum": 65535,
+        "minimum": 0,
+        "type": "number"
+      },
+      "port": {
+        "maximum": 65535,
+        "minimum": 1,
+        "type": "number"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "description": "Session to hold the tunnel block.",
+        "type": "string"
+      },
+      "targetHost": {
+        "description": "Host to connect to from the Rex machine (default 127.0.0.1).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "port"
+    ],
+    "type": "object"
+  },
+  "rex_tunnels_list": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_webhooks_list": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "rex_webhooks_subscribe": {
+    "properties": {
+      "blockId": {
+        "description": "Optional block filter.",
+        "type": "string"
+      },
+      "events": {
+        "description": "Event names to forward (default [\"child_exited\", \"program_status_changed\", \"program_status_removed\", \"block_closed\"], or [\"*\"]).",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "once": {
+        "description": "Auto-unsubscribe after the first successful delivery (default false).",
+        "type": "boolean"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "secret": {
+        "description": "Optional HMAC-SHA256 signing secret (auto-generated if omitted).",
+        "minLength": 16,
+        "type": "string"
+      },
+      "sessionId": {
+        "description": "Optional session filter.",
+        "type": "string"
+      },
+      "ttlSec": {
+        "description": "Lease duration in seconds (default 900, max 3600).",
+        "maximum": 3600,
+        "minimum": 30,
+        "type": "integer"
+      },
+      "url": {
+        "description": "HTTPS webhook URL (non-public hosts blocked unless allowlisted by server admin).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "type": "object"
+  },
+  "rex_webhooks_unsubscribe": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "id": {
+        "description": "Webhook subscription ID (wh_...).",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "type": "object"
+  },
+  "rex_windows_close": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      },
+      "windowId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId"
+    ],
+    "type": "object"
+  },
+  "rex_windows_create": {
+    "properties": {
+      "focus": {
+        "type": "boolean"
+      },
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "layout": {
+        "type": "object"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId"
+    ],
+    "type": "object"
+  },
+  "rex_windows_focus": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      },
+      "windowId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "windowId"
+    ],
+    "type": "object"
+  },
+  "rex_windows_setLabel": {
+    "properties": {
+      "host": {
+        "description": "Optional Rex host label (from hosts.list) or server address; defaults to \"local\".",
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "requestTimeoutMs": {
+        "description": "Per-request deadline in milliseconds (default 10000).",
+        "type": "number"
+      },
+      "sessionId": {
+        "type": "string"
+      },
+      "windowId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sessionId",
+      "label"
+    ],
+    "type": "object"
+  }
+}
