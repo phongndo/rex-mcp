@@ -75,7 +75,7 @@ impl RexTerminalMark {
 }
 
 /// How `since` located the mark inside a later terminal snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkAlignment {
     /// Exact match using the snapshot's byte offset.
@@ -127,24 +127,31 @@ pub fn lines_since_mark<'a>(
     (&text.lines[..], MarkAlignment::Unaligned)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// What a terminal line must contain.
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputPattern {
-    Substring {
-        value: String,
-    },
+    /// The line contains `value` verbatim.
+    Substring { value: String },
+    /// The line matches the regular expression `value` (Rust `regex` syntax, linear time).
     Regex {
         value: String,
+        /// Inline flags such as `i` (case-insensitive), `m`, `s`, or `x`.
         #[serde(default)]
         flags: Option<String>,
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The first terminal line that matched an [`OutputPattern`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OutputMatch {
+    /// The whole matching line.
     pub line: String,
+    /// The matched text within the line.
     pub text: String,
+    /// Regex capture groups; `null` for a group that did not participate.
     pub groups: Vec<Option<String>>,
+    /// How the `since` mark was located, when one was given.
     pub alignment: Option<MarkAlignment>,
 }
 

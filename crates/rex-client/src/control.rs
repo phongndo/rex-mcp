@@ -83,9 +83,11 @@ impl RexWs {
 }
 
 /// A Rex control event received over `/api/control`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RexEventMessage {
+    /// The event's position in the connection's event sequence.
     pub seq: u64,
+    /// The event as Rex sent it (snake_case fields).
     pub payload: Value,
 }
 

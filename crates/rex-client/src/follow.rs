@@ -64,7 +64,7 @@ impl FollowCursor {
 }
 
 /// How the cursor was located in the new snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FollowAlignment {
     /// No cursor was given: the newest lines are returned as a starting point.

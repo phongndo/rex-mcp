@@ -24,7 +24,7 @@ const DEFAULT_SETTLE: Duration = Duration::from_millis(100);
 pub const DEFAULT_MAX_FILE_BYTES: usize = 1_048_576;
 
 /// Metadata returned by `com.superlogical.terminal.download_begin`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RexFileInfo {
     pub path: String,
@@ -37,7 +37,7 @@ pub struct RexFileInfo {
 }
 
 /// Result of [`RexHostClient::follow`].
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RexFollowResult {
     /// Pass to the next call to continue after these lines.
