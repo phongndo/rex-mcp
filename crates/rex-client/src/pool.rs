@@ -294,31 +294,77 @@ impl RexHostClient {
         // shorter than asked, since Rex budgets its JSON-encoded size.
         let id = blob_id.unwrap();
         let start = total.saturating_sub(limit);
-        let (mut content, mut offset) = if start == 0 {
-            let read = first_content.len();
-            (first_content, read)
-        } else {
-            (String::new(), start)
-        };
-        loop {
+        if start == 0 {
+            let mut content = first_content;
+            let mut offset = content.len();
+            while offset < total {
+                let page = self
+                    .blob_page(session_id, block_id, id, offset, limit, timeout)
+                    .await?;
+                let piece = page_text(&page);
+                content.push_str(piece);
+                offset += piece.len();
+                if page_eof(&page) || piece.is_empty() {
+                    break;
+                }
+            }
+            return Ok(RexTerminalText::from_tail(&content, total, false));
+        }
+
+        // Start one byte early: if that byte ends the line before, the line at `start` is whole.
+        // A read that starts inside a character gets each leftover byte back as U+FFFD, three
+        // bytes long, which would throw off the offset of the next page. So move forward a byte
+        // at a time until the page starts on a character (one is at most four bytes). Pages
+        // never end inside one.
+        let mut from = start - 1;
+        let mut page = self
+            .blob_page(session_id, block_id, id, from, limit, timeout)
+            .await?;
+        while page_text(&page).starts_with('\u{FFFD}') && from < start + 3 {
+            from += 1;
+            page = self
+                .blob_page(session_id, block_id, id, from, limit, timeout)
+                .await?;
+        }
+        let mut content = page_text(&page).to_owned();
+        let mut offset = from + content.len();
+        let mut eof = page_eof(&page) || content.is_empty();
+        while !eof && offset < total {
             let page = self
-                .call_block_method(
-                    session_id,
-                    block_id,
-                    "blob_read",
-                    Some(json!({ "id": id, "offset": offset, "max_bytes": limit })),
-                    timeout,
-                )
+                .blob_page(session_id, block_id, id, offset, limit, timeout)
                 .await?;
             let piece = page_text(&page);
             content.push_str(piece);
             offset += piece.len();
-            let eof = page.get("eof").and_then(Value::as_bool).unwrap_or(false);
-            if eof || piece.is_empty() || offset >= total {
-                break;
-            }
+            eof = page_eof(&page) || piece.is_empty();
         }
-        Ok(RexTerminalText::from_tail(&content, total, start > 0))
+        if from == start - 1 && content.starts_with('\n') {
+            // The line at `start` begins right there: keep all of it.
+            content.remove(0);
+        } else if let Some(newline) = content.find('\n') {
+            // The first line is cut: drop it, unless it is all there is.
+            content.drain(..=newline);
+        }
+        Ok(RexTerminalText::from_tail(&content, total, true))
+    }
+
+    async fn blob_page(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        id: u64,
+        offset: usize,
+        max_bytes: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RexError> {
+        self.call_block_method(
+            session_id,
+            block_id,
+            "blob_read",
+            Some(json!({ "id": id, "offset": offset, "max_bytes": max_bytes })),
+            timeout,
+        )
+        .await
     }
 
     /// Reads a terminal's entire screen and scrollback, paging through `blob_read` when needed.
@@ -1170,6 +1216,10 @@ fn is_direct_address(name: &str) -> bool {
 }
 
 /// The text of a `blob_read` page (`data`), or of a `format` reply (`content`).
+fn page_eof(page: &Value) -> bool {
+    page.get("eof").and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn page_text(page: &Value) -> &str {
     page.get("data")
         .or_else(|| page.get("content"))
