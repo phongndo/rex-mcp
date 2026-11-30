@@ -131,6 +131,24 @@ Starting a program or typing with `initialInput` needs `rex:write`, like typing 
 
 Waits are driven by Rex's output stream, not by polling. Regular expressions use the Rust `regex` crate, which runs in linear time. A wait that runs out of time returns `{ timedOut: true }`, not an error. If the connection to Rex drops during `terminals_waitForExit` or `events_waitFor`, the wait fails with `RexConnectionLost` rather than waiting out its timeout.
 
+`events_waitFor` returns a `cursor` with every result, including a timeout. Pass it back as `after` to get the next matching event, even one that arrived between the two calls:
+
+```ts
+let after;
+for (;;) {
+  const r = await tools.rex_events_waitFor({ sessionId, type: "child_exited", after, timeoutMs: 60000 });
+  after = r.cursor;
+  if (r.timedOut) continue;
+  if (r.gap) console.log("some events may have been missed");
+  // handle r.event
+}
+```
+
+rex-mcp keeps the last 4096 events for each Rex host once a wait has started.
+
+- **When `gap` is true:** events after the cursor may have been lost, because the connection to Rex dropped, rex-mcp restarted, or the cursor is older than the kept events.
+- **Filters:** pass the cursor with the same filters it came from.
+
 `terminals_readTail` returns the last lines of a terminal, and `terminals_read` returns its whole screen and scrollback.
 
 ## Keys, panes and layout

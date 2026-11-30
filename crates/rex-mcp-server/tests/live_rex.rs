@@ -719,3 +719,44 @@ async fn keys_layers_moves_sizes_and_the_clipboard_work_in_rex() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn an_event_between_two_waits_is_not_lost() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, block| async move {
+        let wait = |args: Value| {
+            let live = live.clone();
+            Box::pin(async move { live.full.dispatch("events_waitFor", args).await.unwrap() })
+        };
+        // Take a place in the event stream, then let a program exit while nobody waits.
+        let idle =
+            wait(json!({ "sessionId": session, "type": "child_exited", "timeoutMs": 100 })).await;
+        assert_eq!(idle["timedOut"], true);
+        let ran = live
+            .full
+            .dispatch(
+                "terminals_run",
+                json!({
+                    "sessionId": session, "anchorId": block, "script": "exit 5",
+                    "keepOpen": true, "timeoutMs": 10000,
+                }),
+            )
+            .await
+            .unwrap();
+        let caught = wait(json!({
+            "sessionId": session, "type": "child_exited", "timeoutMs": 2000,
+            "after": idle["cursor"],
+        }))
+        .await;
+        assert_eq!(caught["timedOut"], false, "the exit was kept: {caught}");
+        assert_eq!(caught["gap"], false);
+        assert!(
+            caught["event"]
+                .to_string()
+                .contains(ran["blockId"].as_str().unwrap()),
+            "{caught}"
+        );
+    })
+    .await;
+}

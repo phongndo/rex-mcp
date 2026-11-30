@@ -143,6 +143,23 @@ pub struct RexHostClient {
     control: RexControl,
     marks: RexMarkStore,
     activity: crate::activity::ActivityHub,
+    /// Events kept for cursor-based waits, recorded once the first wait starts.
+    events: Arc<crate::event_log::EventLog>,
+    recording: Arc<std::sync::Once>,
+}
+
+/// The outcome of [`RexHostClient::wait_for_event`].
+#[derive(Clone, Debug)]
+pub enum RexEventWait {
+    /// A matching event. Pass `cursor` to the next wait to continue after it.
+    Arrived {
+        event: RexEventMessage,
+        cursor: String,
+        /// Events between the starting cursor and this one may have been missed.
+        gap: bool,
+    },
+    /// Nothing matched in time. Pass `cursor` to the next wait to keep the place.
+    TimedOut { cursor: String },
 }
 
 impl RexHostClient {
@@ -151,6 +168,8 @@ impl RexHostClient {
             control: RexControl::new(config),
             marks: RexMarkStore::new(),
             activity: Default::default(),
+            events: Arc::new(crate::event_log::EventLog::new()),
+            recording: Arc::new(std::sync::Once::new()),
         }
     }
 
@@ -664,14 +683,30 @@ impl RexHostClient {
     }
 
     /// Waits for the next Rex event matching optional type/session/block filters.
+    /// Waits for the first event matching the filters after `after`, a cursor from an earlier
+    /// wait, or, without one, for the next event from now on. Events are kept between calls,
+    /// so one that arrives between two waits is still found. A cursor from before a dropped
+    /// connection, or older than the kept events, reports `gap`. Fails with `ConnectionLost`
+    /// if the connection to Rex drops during the wait.
     pub async fn wait_for_event(
         &self,
+        after: Option<&str>,
         event_type: Option<&str>,
         session_id: Option<&str>,
         block_id: Option<&str>,
         timeout: Duration,
-    ) -> Result<Option<RexEventMessage>, RexError> {
-        let mut events = self.control.subscribe_events();
+    ) -> Result<RexEventWait, RexError> {
+        let log = &self.events;
+        self.recording
+            .call_once(|| crate::event_log::spawn_recorder(self.control.clone(), log));
+        // Without a cursor, start before attaching, so events Rex sends right after the attach
+        // count as "from now on".
+        let (mut from, stale) = match after.map(|c| log.parse_cursor(c)) {
+            Some(Some(position)) => (position, false),
+            // A cursor from an earlier rex-mcp process: everything kept is new to the caller.
+            Some(None) => (log.first(), true),
+            None => (log.next(), false),
+        };
         let disconnected = match session_id {
             Some(sid) => self.control.attach_watch(sid).await?,
             None => self.control.connect_watch().await?,
@@ -681,73 +716,38 @@ impl RexHostClient {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| RexError::InvalidInput("wait deadline out of range".into()))?;
+        let mut gap = stale;
         loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
+            // Register for the next event before scanning, so none slips between the two.
+            let changed = log.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let scan = log.scan(from, |ev| {
+                event_matches(ev, event_type, session_id, block_id)
+            });
+            // A wait without a cursor starts now, so nothing earlier counts as missed.
+            gap |= scan.gap && after.is_some();
+            if let Some((position, event)) = scan.hit {
+                return Ok(RexEventWait::Arrived {
+                    event,
+                    cursor: log.cursor(position + 1),
+                    gap,
+                });
             }
-            let event = tokio::select! {
+            from = scan.next;
+            tokio::select! {
                 biased;
-                event = tokio::time::timeout(deadline - now, events.recv()) => event,
                 () = &mut disconnected => {
                     return Err(RexError::ConnectionLost(
                         "control connection dropped while waiting for an event".to_owned(),
                     ));
                 }
-            };
-            match event {
-                Err(_) => return Ok(None),
-                Ok(Err(_)) => {
-                    return Err(RexError::ConnectionLost(
-                        "event subscriber lagged or disconnected".to_owned(),
-                    ));
-                }
-                Ok(Ok(ev)) => {
-                    if event_matches(&ev, event_type, session_id, block_id) {
-                        return Ok(Some(ev));
-                    }
+                () = &mut changed => {}
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    return Ok(RexEventWait::TimedOut { cursor: log.cursor(from) });
                 }
             }
         }
-    }
-
-    /// Downloads a regular file on a terminal's machine via `download_begin` + `rex.data.bytes.v1`.
-    ///
-    /// Relative paths resolve against the terminal foreground process's working directory; a leading
-    /// `~` expands to the home directory on the target host.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn read_file(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        path: &str,
-        if_none_match: Option<&str>,
-        max_bytes: Option<usize>,
-        stall_timeout: Option<Duration>,
-        request_timeout: Option<Duration>,
-    ) -> Result<RexDownloadedFile, RexError> {
-        let limit = max_bytes.unwrap_or(DEFAULT_MAX_FILE_BYTES);
-        let (info, stream) = self
-            .open_file(
-                session_id,
-                block_id,
-                path,
-                if_none_match,
-                limit as u64,
-                stall_timeout,
-                request_timeout,
-            )
-            .await?;
-        let not_modified = stream.is_none();
-        let bytes = match stream {
-            Some(mut stream) => stream.read_page(limit).await?.0,
-            None => Vec::new(),
-        };
-        Ok(RexDownloadedFile {
-            info,
-            bytes,
-            not_modified,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]

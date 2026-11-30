@@ -1339,18 +1339,31 @@ impl RexDispatcher {
             }
             t::EventsWaitFor::NAME => {
                 let args = parse_input::<t::EventsWaitFor>(obj)?;
-                let event = client
+                let waited = client
                     .wait_for_event(
+                        args.after.as_deref(),
                         args.event_type.as_deref(),
                         args.session_id.as_deref(),
                         args.block_id.as_deref(),
                         args.timeout_ms.duration(),
                     )
                     .await?;
-                emit::<t::EventsWaitFor>(Wait::from_option(event.map(|event| t::EventArrived {
-                    timed_out: Bool,
-                    event,
-                })))
+                emit::<t::EventsWaitFor>(match waited {
+                    rex_client::RexEventWait::Arrived { event, cursor, gap } => {
+                        t::EventWait::Arrived(t::EventArrived {
+                            timed_out: Bool,
+                            event,
+                            cursor,
+                            gap,
+                        })
+                    }
+                    rex_client::RexEventWait::TimedOut { cursor } => {
+                        t::EventWait::TimedOut(t::EventTimedOut {
+                            timed_out: Bool,
+                            cursor,
+                        })
+                    }
+                })
             }
             t::TargetsSessionForBlock::NAME => {
                 let args = parse_input::<t::TargetsSessionForBlock>(obj)?;

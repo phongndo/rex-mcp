@@ -1303,6 +1303,10 @@ pub struct WaitForEventArgs {
     /// Event name, event type, or envelope type to match.
     #[serde(rename = "type")]
     pub event_type: Option<String>,
+    /// The `cursor` from an earlier result. The wait returns the first matching event after it,
+    /// including events that arrived between the two calls. Without it, the wait is for the
+    /// next event from now on. Pass it with the same filters.
+    pub after: Option<String>,
     pub session_id: Option<String>,
     pub block_id: Option<String>,
     /// How long to wait, in milliseconds (at most 600000).
@@ -1316,6 +1320,28 @@ pub struct WaitForEventArgs {
 pub struct EventArrived {
     pub timed_out: Bool<false>,
     pub event: RexEventMessage,
+    /// Pass as `after` to wait for the next matching event without missing any.
+    pub cursor: String,
+    /// True when events between `after` and this one may have been missed: the connection to
+    /// Rex dropped, rex-mcp restarted, or the cursor is older than the events rex-mcp keeps.
+    pub gap: bool,
+}
+
+/// No matching event arrived in time. Not an error: check `timedOut` first.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EventTimedOut {
+    pub timed_out: Bool<true>,
+    /// Pass as `after` to keep waiting from the same place.
+    pub cursor: String,
+}
+
+/// Either a matching event (`timedOut: false`) or `{ timedOut: true, cursor }`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum EventWait {
+    Arrived(EventArrived),
+    TimedOut(EventTimedOut),
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -1831,10 +1857,10 @@ tools! {
     }
     // --- Events, Webhooks, Targets, Hosts, Clients, Server, Creators ---
     EventsWaitFor = "events_waitFor" {
-        "Wait for the next Rex event matching optional type, sessionId, and blockId filters. Resolves to { timedOut: false, event } or { timedOut: true }.",
+        "Wait for a Rex event matching optional type, sessionId, and blockId filters. Resolves to { timedOut: false, event, cursor, gap } or { timedOut: true, cursor }. Pass `cursor` back as `after` to get the next matching event without missing any that arrived between calls; `gap: true` means some may have been missed.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
-        input: WaitForEventArgs, output: Wait<EventArrived>,
+        input: WaitForEventArgs, output: EventWait,
         errors: [], rex_api: true, structured: true,
     }
     WebhooksSubscribe = "webhooks_subscribe" {
