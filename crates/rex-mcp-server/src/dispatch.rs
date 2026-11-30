@@ -715,7 +715,8 @@ impl RexDispatcher {
                 // Rex validates the payload too; this catches type errors with a clear message
                 // and leaves undeclared fields to be forwarded as before.
                 op.validate(&obj)?;
-                let payload = to_snake_payload(&obj, &["host", "requestTimeoutMs"]);
+                let mut payload = to_snake_payload(&obj, &["host", "requestTimeoutMs"]);
+                adapt_control_payload(op.name, &mut payload)?;
                 let payload_opt = (!payload.is_empty()).then_some(Value::Object(payload));
                 let res = client.call(method, payload_opt, timeout).await?;
                 // Hosts named by label resolve through the local host list: drop the cached
@@ -729,7 +730,14 @@ impl RexDispatcher {
                 op.validate(&obj)?;
                 let sid = req_str(&obj, "sessionId", "session_id")?;
                 let bid = req_str(&obj, "blockId", "block_id")?;
-                let inner = to_snake_payload(&obj, BLOCK_TARGET_KEYS);
+                let mut inner = to_snake_payload(&obj, BLOCK_TARGET_KEYS);
+                if op.name == "terminals_listDir"
+                    && let Some(files) = inner.remove("include_files")
+                    && !files.is_null()
+                {
+                    // Rex calls it `files`.
+                    inner.insert("files".to_owned(), files);
+                }
                 let args_opt = (!inner.is_empty()).then_some(Value::Object(inner));
                 client
                     .call_block_method(sid, bid, short_method, args_opt, timeout)
@@ -842,7 +850,7 @@ impl RexDispatcher {
     }
 
     /// Prefix checks use the current server label. A lookup failure leaves the target unauthorized.
-    /// Rewrites `sessionId`, `blockId`, `anchorId` and `windowId` arguments that name their
+    /// Rewrites `sessionId`, `windowId` and block arguments (`blockId`, `anchorId` and the like) that name their
     /// target by label, window position or ID suffix into full IDs, using Rex's `target.resolve`.
     ///
     /// A grant limited to some sessions only matches sessions it may use: a label of any other
@@ -869,6 +877,8 @@ impl RexDispatcher {
             ("anchorId", pending("anchorId", &["block:", "split:"])),
             ("anchorBlockId", pending("anchorBlockId", &["block:"])),
             ("otherBlockId", pending("otherBlockId", &["block:"])),
+            ("beforeBlockId", pending("beforeBlockId", &["block:"])),
+            ("afterBlockId", pending("afterBlockId", &["block:"])),
         ]
         .into_iter()
         .filter_map(|(key, q)| q.map(|q| (key, q)))
@@ -1611,6 +1621,45 @@ const TERMINAL_OPTION_KEYS: &[&str] = &[
 
 /// Default size of the output `terminals_run` returns.
 const RUN_TAIL_BYTES: usize = 16 * 1024;
+
+/// Where a tool's arguments differ from the Rex method's payload.
+fn adapt_control_payload(op: &str, payload: &mut Map<String, Value>) -> Result<(), ToolError> {
+    match op {
+        "targets_resolve" => {
+            // Rex requires at least one kind; without any, look for the three a target can be.
+            let empty = payload
+                .get("kinds")
+                .is_none_or(|k| k.is_null() || k.as_array().is_some_and(Vec::is_empty));
+            if empty {
+                payload.insert("kinds".to_owned(), json!(["session", "window", "block"]));
+            }
+        }
+        "blocks_zoom" => {
+            // A missing target would zoom whatever the user last focused: ask for one.
+            let given = |key: &str| payload.get(key).is_some_and(|v| !v.is_null());
+            match (given("block_id"), given("window_id")) {
+                (true, true) => {
+                    return Err(ToolError::invalid_input(
+                        "rex_blocks_zoom: pass blockId or windowId, not both",
+                    ));
+                }
+                (false, false) => {
+                    return Err(ToolError::invalid_input(
+                        "rex_blocks_zoom: missing field `blockId` (or `windowId`)",
+                    ));
+                }
+                _ => {}
+            }
+            payload.retain(|_, v| !v.is_null());
+            // Rex calls it `zoom`.
+            if let Some(zoomed) = payload.remove("zoomed") {
+                payload.insert("zoom".to_owned(), zoomed);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 fn to_snake_payload(obj: &Map<String, Value>, skip: &[&str]) -> Map<String, Value> {
     let mut out = Map::new();

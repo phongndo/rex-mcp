@@ -661,8 +661,9 @@ pub struct CreateWindowArgs {
 pub struct WindowArgs {
     /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
-    pub window_id: Option<String>,
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2. Required, so a
+    /// missing ID never closes whichever window happens to be active.
+    pub window_id: Id,
     #[serde(flatten)]
     pub options: CallOptions,
 }
@@ -684,7 +685,7 @@ pub struct WindowLabelArgs {
     /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
     /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
-    pub window_id: Option<String>,
+    pub window_id: Id,
     #[schemars(required)]
     pub label: Option<String>,
     #[serde(flatten)]
@@ -710,9 +711,12 @@ pub struct LooseBlockArgs {
 pub struct ZoomArgs {
     /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
-    #[schemars(required)]
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID. Pass
+    /// this or `windowId`.
     pub block_id: Option<String>,
+    /// Instead of `blockId`: a window whose focused block to zoom, without making it active.
+    pub window_id: Option<String>,
+    /// true to zoom, false to restore the layout. Left out, it switches between the two.
     pub zoomed: Option<bool>,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -723,12 +727,24 @@ pub struct ZoomArgs {
 pub struct ResizeArgs {
     /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
-    pub block_id: Option<String>,
-    pub direction: Option<String>,
-    pub delta: Option<f64>,
+    /// The kind of border: `horizontal` between left and right panes, `vertical` between top
+    /// and bottom ones.
+    pub direction: SplitDirection,
+    /// A pane left of the border, or above it for `vertical`: its ID, label, or the end of its ID.
+    pub before_block_id: Id,
+    /// A pane right of the border, or below it for `vertical`: its ID, label, or the end of its ID.
+    pub after_block_id: Id,
+    /// The share of the split's space the `before` side gets, greater than 0 and less than 1.
+    pub ratio: f64,
     #[serde(flatten)]
     pub options: CallOptions,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitDirection {
+    Horizontal,
+    Vertical,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -737,7 +753,7 @@ pub struct BlockLabelArgs {
     /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
     /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
-    pub block_id: Option<String>,
+    pub block_id: Id,
     #[schemars(required)]
     pub label: Option<String>,
     #[serde(flatten)]
@@ -1094,7 +1110,10 @@ pub struct HostRemoveArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveArgs {
+    /// Labels, positions, or ID suffixes to resolve.
     pub queries: Vec<String>,
+    /// What each query may name: any of "session", "window" and "block", which is the default,
+    /// or "client" on its own to look up a connected Rex app.
     pub kinds: Option<Vec<String>>,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -1668,7 +1687,7 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     BlocksResize = "blocks_resize" {
-        "Resize a pane border inside a window.",
+        "Move the border between two panes in a window: `ratio` is the share the pane before the border (left, or above for `vertical`) gets.",
         scope: RexLayout, mutation: true, destructive: false,
         kind: ControlMethod("session.resize_pane"),
         input: ResizeArgs, output: RexResponse,
