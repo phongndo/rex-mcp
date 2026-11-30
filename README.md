@@ -16,10 +16,10 @@ rex-mcp is a single Rust binary. It has no runtime dependencies and runs on macO
 ## Quick start
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/phongndo/rex-mcp/main/scripts/install.sh | sh
+curl -fsSL https://github.com/phongndo/rex-mcp/releases/latest/download/install.sh | sh
 ```
 
-The script downloads the latest release for your machine and checks its checksum. It installs to `~/.local/bin`, then runs `rex-mcp setup`. Setup finds the AI agents you have installed, shows what it will add to each one's config, and asks before writing.
+The script downloads the latest release for your machine and checks its checksum, and with the [GitHub CLI](https://cli.github.com) signed in, its build attestation too. It installs to `~/.local/bin`, then runs `rex-mcp setup`. Setup finds the AI agents you have installed, shows what it will add to each one's config, and asks before writing. If setup can't configure an agent, the script says which one and how to retry, and exits with an error; rex-mcp itself stays installed.
 
 It supports:
 
@@ -45,20 +45,31 @@ Restart any agent that was already running, and it can use Rex.
 |---|---|
 | Homebrew | `brew install phongndo/tap/rex-mcp` |
 | mise | `mise use -g github:phongndo/rex-mcp` |
-| Nix | `nix profile install github:phongndo/rex-mcp` |
+| Nix | `nix profile add github:phongndo/rex-mcp` |
 | Cargo | `cargo install --locked --git https://github.com/phongndo/rex-mcp rex-mcp` |
 
-Then run `rex-mcp setup`. Release binaries cover macOS (Apple silicon and Intel) and Linux (x86_64 and arm64, statically linked).
+Then run `rex-mcp setup`. Release binaries cover macOS (Apple silicon and Intel) and Linux (x86_64 and arm64, statically linked). Homebrew, mise, Nix and the install script all install the same release archives; Cargo builds from source.
 
-In a NixOS, nix-darwin or Home Manager configuration, add the flake as an input and use its overlay, which provides `pkgs.rex-mcp`:
+In a NixOS, nix-darwin or Home Manager configuration, add the flake as an input and use its overlay:
 
 ```nix
-inputs.rex-mcp.url = "github:phongndo/rex-mcp";
+inputs.rex-mcp = {
+  url = "github:phongndo/rex-mcp";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
 # …
 nixpkgs.overlays = [ inputs.rex-mcp.overlays.default ];
 ```
 
-The overlay builds with your nixpkgs, which needs Rust 1.88 or later.
+`pkgs.rex-mcp` is the latest release's binary, pinned by hash in [`nix/release.json`](nix/release.json), so nothing compiles. `pkgs.rex-mcp-source` builds the flake's checkout with your nixpkgs instead, which needs Rust 1.88 or later. The flake covers Apple silicon Macs and Linux.
+
+### Verifying a download
+
+Each release archive comes with a SHA-256 checksum and a [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations) that ties it to the release workflow and the commit it was built from:
+
+```sh
+gh attestation verify rex-mcp-v0.1.0-aarch64-apple-darwin.tar.gz --repo phongndo/rex-mcp
+```
 
 ## Use it from a local agent
 
@@ -118,6 +129,7 @@ See [Permissions](docs/permissions.md) for scopes, approvals and the audit log.
 - [Remote access](docs/remote-access.md): serving over HTTPS, pairing, tokens and revocation
 - [Permissions](docs/permissions.md): scopes, presets, approvals and auditing
 - [Architecture](ARCHITECTURE.md): how the crates fit together
+- [Releasing](docs/releasing.md): how a release is built, staged, published and checked
 
 ## Development
 

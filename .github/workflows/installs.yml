@@ -1,0 +1,129 @@
+name: Installs
+
+# Installs the latest release the ways the README documents and checks what runs. Daily too,
+# so a tap or package that fell behind fails here before a user finds it.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 9 * * *"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  latest:
+    name: Latest release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+      hours: ${{ steps.latest.outputs.hours }}
+    steps:
+      - id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --json tagName,publishedAt,isLatest --jq '.[] | select(.isLatest)')
+          if [[ -z "$release" ]]; then
+            echo "::notice::Nothing has been released yet"
+            exit 0
+          fi
+          jq -r '"version=\(.tagName[1:])", "hours=\((now - (.publishedAt | fromdateiso8601)) / 3600 | floor)"' <<< "$release" |
+            tee -a "$GITHUB_OUTPUT"
+
+  attestations:
+    name: Attestations
+    needs: latest
+    if: needs.latest.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.latest.outputs.version }}
+    steps:
+      - name: Every archive was built by the release workflow from its tag
+        run: |
+          dir="$RUNNER_TEMP/release"
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir "$dir" --pattern '*.tar.gz' --pattern install.sh --pattern SHA256SUMS
+          (cd "$dir" && sha256sum --check SHA256SUMS)
+          for file in "$dir"/*.tar.gz "$dir/install.sh"; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/heads/main"
+          done
+
+  install:
+    name: ${{ matrix.channel }} (${{ matrix.os }})
+    needs: latest
+    if: needs.latest.outputs.version != ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [script, mise, homebrew, nix]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        exclude:
+          # The flake's nixpkgs no longer builds for Intel Macs.
+          - { channel: nix, os: macos-15-intel }
+    env:
+      VERSION: ${{ needs.latest.outputs.version }}
+      HOURS: ${{ needs.latest.outputs.hours }}
+      GITHUB_TOKEN: ${{ github.token }} # spares the runners' shared GitHub API rate limit
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: DeterminateSystems/determinate-nix-action@4b040423529d49b1a19ba918742e0aa9aa95031a # v3.24.3
+        if: matrix.channel == 'nix'
+      # Linux runners have no Homebrew.
+      - uses: Homebrew/actions/setup-homebrew@b4c226ae32acab42c7c2c0745ad224a1e9958022 # main
+        if: matrix.channel == 'homebrew'
+      - if: matrix.channel == 'script'
+        env:
+          # Signed in, the script also checks the archive's build attestation.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL https://github.com/phongndo/rex-mcp/releases/latest/download/install.sh | sh | tee "$RUNNER_TEMP/install.log"
+          grep -q "Build attestation verified" "$RUNNER_TEMP/install.log"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - if: matrix.channel == 'mise'
+        run: |
+          curl -fsSL https://mise.run | sh
+          # mise takes a release as the latest once it's a day old, or sooner by its version.
+          if (( HOURS >= 24 )); then tool=github:phongndo/rex-mcp; else tool="github:phongndo/rex-mcp@$VERSION"; fi
+          ~/.local/bin/mise use -g "$tool"
+          dirname "$(~/.local/bin/mise which rex-mcp)" >> "$GITHUB_PATH"
+      - if: matrix.channel == 'homebrew'
+        run: |
+          brew tap phongndo/tap
+          # Homebrew loads a tap formula only once it is trusted; install trusts the one it names, info does not.
+          brew trust --formula phongndo/tap/rex-mcp 2>/dev/null || true
+          formula=$(brew info --json=v2 phongndo/tap/rex-mcp | jq -r '.formulae[0].versions.stable') || formula=
+          if [[ "$formula" != "$VERSION" ]]; then
+            # The tap looks for new releases every hour; allow for a missed run.
+            (( HOURS < 3 )) || { echo "::error::The tap has ${formula:-nothing}, not $VERSION"; exit 1; }
+            echo "::notice::The tap has ${formula:-nothing} until it picks up $VERSION"
+            echo "VERSION=$formula" >> "$GITHUB_ENV"
+            [[ -n "$formula" ]] || exit 0
+          fi
+          brew install phongndo/tap/rex-mcp
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      - if: matrix.channel == 'nix'
+        run: |
+          # The tag's flake installs that release's binary rather than compiling it.
+          [[ "$(nix run "github:phongndo/rex-mcp/v$VERSION" -- --version)" == "rex-mcp $VERSION" ]]
+          nix profile add github:phongndo/rex-mcp
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+      - name: Check what was installed
+        if: env.VERSION != ''
+        run: |
+          installed=$(rex-mcp --version)
+          [[ "$installed" == "rex-mcp $VERSION" ]] || { echo "::error::Installed $installed, not rex-mcp $VERSION"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/home/.claude"
+          HOME="$RUNNER_TEMP/home" rex-mcp setup --target claude --dry-run

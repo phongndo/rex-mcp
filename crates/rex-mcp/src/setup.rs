@@ -144,8 +144,9 @@ pub fn run(args: SetupArgs) -> Result<()> {
                 return Ok(());
             }
             None => {
-                println!("\nNot running in a terminal. Run again with --yes to apply.");
-                return Ok(());
+                println!("\nNot running in a terminal. Run `rex-mcp setup --yes` to apply.");
+                // Nothing was written, but an agent that could not be planned still failed.
+                return finish(failures.is_empty());
             }
         }
     }

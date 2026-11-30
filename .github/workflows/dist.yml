@@ -1,0 +1,207 @@
+name: Distribution
+
+# Builds the release archives, then tests and installs each one on the machine it is for. The
+# Release workflow publishes exactly these archives, so the builds use no cache that a pull
+# request could have written.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/dist.yml
+      - scripts/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**/Cargo.toml
+      - rust-toolchain.toml
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dist-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # scripts/release.sh lists the same targets, and Release counts them.
+        include:
+          # Apple silicon builds both Mac targets faster than an Intel runner builds one.
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15, target: x86_64-apple-darwin }
+          # Static musl builds run on every Linux distribution, including NixOS.
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml picks the toolchain.
+      - run: rustup target add ${{ matrix.target }}
+      # ring compiles C, which Zig cross-compiles against musl.
+      - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: ${{ runner.os == 'Linux' && 'cargo-zigbuild,cargo-about' || 'cargo-about' }}
+      - name: Third-party licenses
+        run: |
+          mkdir -p dist
+          cargo about generate --locked --fail \
+            -c scripts/licenses/about.toml -m crates/rex-mcp/Cargo.toml \
+            scripts/licenses/about.hbs -o dist/THIRD_PARTY_LICENSES.html
+      - name: Build
+        env:
+          # The oldest macOS Rust supports on each processor.
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'x86_64-apple-darwin' && '10.12' || '11.0' }}
+        run: |
+          build=build
+          [[ "$RUNNER_OS" != Linux ]] || build=zigbuild
+          cargo "$build" --release --locked -p rex-mcp --target ${{ matrix.target }}
+      - name: Package
+        run: scripts/release.sh package ${{ matrix.target }} target/${{ matrix.target }}/release/rex-mcp
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rex-mcp-${{ matrix.target }}
+          path: dist/release/*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  install:
+    name: Install ${{ matrix.target }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rex-mcp-*
+          path: dist/release
+          merge-multiple: true
+      - name: Check the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version=$(scripts/release.sh version)
+          name="rex-mcp-v$version-$TARGET"
+          if command -v sha256sum >/dev/null; then
+            (cd dist/release && sha256sum --check "$name.tar.gz.sha256")
+          else
+            (cd dist/release && shasum -a 256 --check "$name.tar.gz.sha256")
+          fi
+          tar -xzf "dist/release/$name.tar.gz" -C "$RUNNER_TEMP"
+          ls "$RUNNER_TEMP/$name"
+          for file in rex-mcp LICENSE README.md THIRD_PARTY_LICENSES.html; do
+            [[ -f "$RUNNER_TEMP/$name/$file" ]] || { echo "::error::$name has no $file"; exit 1; }
+          done
+          binary="$RUNNER_TEMP/$name/rex-mcp"
+          [[ "$("$binary" --version)" == "rex-mcp $version" ]]
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Static, so it runs without a matching libc.
+            file "$binary"
+            file "$binary" | grep -Eq 'static(ally|-pie) linked'
+          else
+            # Only the system's own libraries.
+            otool -L "$binary"
+            if otool -L "$binary" | tail -n +2 | grep -Ev '^\s*(/usr/lib/|/System/Library/)'; then
+              echo "::error::$name links libraries macOS does not have"
+              exit 1
+            fi
+          fi
+          # The agents' configs it writes, without a Rex server.
+          home="$RUNNER_TEMP/home"
+          mkdir -p "$home/.claude"
+          HOME="$home" "$binary" setup --target claude --dry-run
+      - name: Install script
+        run: |
+          version=$(scripts/release.sh version)
+          scripts/release.sh checksums
+          home="$RUNNER_TEMP/script"
+          mkdir -p "$home"
+          HOME="$home" XDG_BIN_HOME='' REX_MCP_VERSION="$version" \
+            REX_MCP_RELEASE_BASE_URL="file://$PWD/dist/release" sh scripts/install.sh </dev/null
+          [[ "$("$home/.local/bin/rex-mcp" --version)" == "rex-mcp $version" ]]
+      - name: Install script rejects a bad checksum
+        run: |
+          version=$(scripts/release.sh version)
+          bad="$RUNNER_TEMP/bad"
+          cp -R dist/release "$bad"
+          awk '{ $1 = "0000000000000000000000000000000000000000000000000000000000000000"; print $1 "  " $2 }' \
+            dist/release/SHA256SUMS >"$bad/SHA256SUMS"
+          home="$RUNNER_TEMP/bad-home"
+          mkdir -p "$home"
+          if HOME="$home" XDG_BIN_HOME='' REX_MCP_VERSION="$version" REX_MCP_NO_SETUP=1 \
+            REX_MCP_RELEASE_BASE_URL="file://$bad" sh scripts/install.sh </dev/null; then
+            echo "::error::install.sh accepted a bad checksum"
+            exit 1
+          fi
+          [[ ! -e "$home/.local/bin/rex-mcp" ]]
+
+  # One of each system here; Installs tries the published formula on all four.
+  homebrew:
+    name: Homebrew (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rex-mcp-*
+          path: dist/release
+          merge-multiple: true
+      - uses: Homebrew/actions/setup-homebrew@b4c226ae32acab42c7c2c0745ad224a1e9958022 # main
+      - name: Install the formula from a local tap
+        run: |
+          version=$(scripts/release.sh version)
+          scripts/release.sh checksums
+          scripts/release.sh formula
+          tap="$RUNNER_TEMP/tap"
+          mkdir -p "$tap/Formula"
+          sed "s#https://github.com/phongndo/rex-mcp/releases/download/v$version#file://$PWD/dist/release#" \
+            dist/release/rex-mcp.rb >"$tap/Formula/rex-mcp.rb"
+          git -C "$tap" init --quiet
+          git -C "$tap" add Formula
+          git -C "$tap" -c user.name=ci -c user.email=ci@example.invalid commit --quiet -m formula
+          brew tap rex-mcp/test "$tap"
+          brew trust --formula rex-mcp/test/rex-mcp 2>/dev/null || true
+          brew style rex-mcp/test/rex-mcp
+          brew install rex-mcp/test/rex-mcp
+          brew test rex-mcp/test/rex-mcp
+          [[ "$("$(brew --prefix)/bin/rex-mcp" --version)" == "rex-mcp $version" ]]
