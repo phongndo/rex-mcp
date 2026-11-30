@@ -6,6 +6,7 @@ pub mod error;
 mod files;
 pub mod handler;
 pub mod http;
+pub mod keys;
 pub mod schema;
 pub mod tools;
 mod tunnels;

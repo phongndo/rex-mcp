@@ -872,6 +872,222 @@ pub struct RunResult {
     pub closed: bool,
 }
 
+/// Where a floating layer sits: `[x, y, w, h]` as fractions of its window's width and height.
+pub type Bounds = [f64; 4];
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateLayerArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2. Defaults to
+    /// the active window.
+    pub window_id: Option<String>,
+    /// Where the layer sits: `[x, y, w, h]` as fractions of the window, such as
+    /// `[0.6, 0.6, 0.38, 0.38]` for the bottom-right corner.
+    pub bounds: Bounds,
+    /// Focus the window and the layer's first block. Defaults to false.
+    pub focus: Option<bool>,
+    /// The terminal's label.
+    pub label: Option<String>,
+    /// How the layer's terminal starts, unless `layout` is given.
+    #[serde(flatten)]
+    pub terminal: TerminalOptions,
+    /// Explicit Rex wire layout object. Defaults to one terminal.
+    pub layout: Option<Map<String, Value>>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatBlockArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
+    pub block_id: Id,
+    /// Where the new layer sits: `[x, y, w, h]` as fractions of the window.
+    pub bounds: Bounds,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// The floating layer's ID (layer:<uuid>), from rex_sessions_view.
+    pub layer_id: Id,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizeLayerArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// The floating layer's ID (layer:<uuid>), from rex_sessions_view.
+    pub layer_id: Id,
+    /// The layer's new position and size: `[x, y, w, h]` as fractions of the window.
+    pub bounds: Bounds,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerState {
+    Normal,
+    Minimized,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerStateArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// The floating layer's ID (layer:<uuid>), from rex_sessions_view.
+    pub layer_id: Id,
+    pub state: LayerState,
+    /// Also raise the layer, focus its last focused block and activate its window.
+    pub focus: Option<bool>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StackLayerArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// The floating layer's ID (layer:<uuid>), from rex_sessions_view.
+    pub layer_id: Id,
+    /// Another floating layer in the window to place it next to. Defaults to the very front
+    /// (raise) or back (lower).
+    pub relative_layer_id: Option<String>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveBlockArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
+    pub block_id: Id,
+    /// The block to place it beside, which must be in a window: its ID, label, or the end of its
+    /// ID.
+    pub anchor_block_id: Id,
+    /// Where it goes beside the anchor. Defaults to right.
+    pub placement: Option<Placement>,
+    /// Fraction of the space the left or top block gets, between 0 and 1. Defaults to 0.5.
+    pub ratio: Option<f64>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapBlocksArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
+    pub block_id: Id,
+    /// The other block: its ID, label, or the end of its ID.
+    pub other_block_id: Id,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveWindowArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
+    pub window_id: Id,
+    /// The window to place it just before. Defaults to the end.
+    pub before_window_id: Option<String>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SendKeysArgs {
+    #[serde(flatten)]
+    pub target: BlockTarget,
+    /// Keys to press in order, as `rex send-key` writes them: `enter`, `ctrl+c`, `shift+tab`,
+    /// `alt+left`, `up`, `esc`, `f5`, `A`, `?`, or a physical key such as `[KeyQ]`. Modifiers
+    /// are shift, ctrl, alt and super (cmd). Printable keys use a US layout; to type text, use
+    /// rex_terminals_write.
+    #[schemars(length(min = 1, max = 256))]
+    pub keys: Vec<String>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+/// Result of rex_terminals_sendKeys.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KeysSent {
+    /// How many keys were pressed and released.
+    pub sent: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizeTerminalArgs {
+    #[serde(flatten)]
+    pub target: BlockTarget,
+    /// Width in columns, 1 to 65535.
+    #[schemars(range(min = 1, max = 65535))]
+    pub columns: u32,
+    /// Height in rows, 1 to 65535.
+    #[schemars(range(min = 1, max = 65535))]
+    pub rows: u32,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardReadArgs {
+    #[serde(flatten)]
+    pub target: BlockTarget,
+    /// The copy to read, from a `clipboard_written` event or an earlier reply. Defaults to the
+    /// newest.
+    pub id: Option<u64>,
+    /// Byte offset to read from, for text too large for one reply.
+    pub offset: Option<u64>,
+    /// Most bytes to return (Rex's default is 49152).
+    pub max_bytes: Option<u64>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPutArgs {
+    /// The host to add, or to store in place of the host with the same `id`, as Rex's
+    /// rex_hosts_list returns hosts.
+    pub host: Map<String, Value>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRemoveArgs {
+    /// The ID of the host to remove, from rex_hosts_list.
+    pub id: String,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveArgs {
@@ -1290,6 +1506,85 @@ tools! {
         input: SessionArgs, output: RexResponse,
         errors: [], rex_api: true, structured: false,
     }
+    // --- Floating layers ---
+    LayersCreate = "layers_create" {
+        "Open a floating pane (layer) over a window, with one terminal unless `layout` says otherwise. `bounds` is [x, y, w, h] as fractions of the window.",
+        scope: RexLayout, mutation: true, destructive: true,
+        kind: Composed,
+        input: CreateLayerArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    LayersFloat = "layers_float" {
+        "Move a block out of its window's layout into a new floating layer at `bounds`.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.float_block"),
+        input: FloatBlockArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    LayersResize = "layers_resize" {
+        "Move or resize a floating layer to `bounds`.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.resize_layer"),
+        input: ResizeLayerArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    LayersSetState = "layers_setState" {
+        "Minimize a floating layer or return it to normal, optionally raising and focusing it.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.set_layer_state"),
+        input: LayerStateArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    LayersRaise = "layers_raise" {
+        "Move a floating layer to the front, or just above another floating layer.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.raise_layer"),
+        input: StackLayerArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    LayersLower = "layers_lower" {
+        "Move a floating layer to the back, or just below another floating layer.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.lower_layer"),
+        input: StackLayerArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    LayersClose = "layers_close" {
+        "Close a floating layer and every block in it.",
+        scope: RexSessionAdmin, mutation: true, destructive: true,
+        kind: ControlMethod("session.close_layer"),
+        input: LayerArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    // --- Moving blocks and windows ---
+    BlocksMove = "blocks_move" {
+        "Move a block, or place a detached one, beside another block at placement right, left, above or below.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: Composed,
+        input: MoveBlockArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    BlocksSwap = "blocks_swap" {
+        "Swap the places of two blocks.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.swap_blocks"),
+        input: SwapBlocksArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    BlocksDetach = "blocks_detach" {
+        "Take a block out of its window without closing it; it keeps running. Place it again with rex_blocks_move.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.detach_block"),
+        input: BlockArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    WindowsMove = "windows_move" {
+        "Move a window (tab) to another place in the session's window order.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: ControlMethod("session.move_window"),
+        input: MoveWindowArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
     // --- Windows ---
     WindowsCreate = "windows_create" {
         "Create a new window (tab) inside a session, with one terminal unless `layout` says otherwise.",
@@ -1449,6 +1744,34 @@ tools! {
         errors: [RexBusy, RexTransferTooLarge, RexTransferIncomplete, RexTransferStalled, RexDataRejected, RexDataStreamFailed],
         rex_api: true, structured: true,
     }
+    TerminalsSendKeys = "terminals_sendKeys" {
+        "Press keys in a terminal, such as [\"ctrl+c\"], [\"up\", \"enter\"] or [\"esc\", \":\", \"w\", \"q\", \"enter\"], the way `rex send-key` does: for TUIs, prompts and interrupting programs. Use rex_terminals_write to type text.",
+        scope: RexWrite, mutation: true, destructive: true,
+        kind: Composed,
+        input: SendKeysArgs, output: KeysSent,
+        errors: [], rex_api: true, structured: true,
+    }
+    TerminalsSize = "terminals_size" {
+        "Get a terminal's size in columns and rows, its owner, and the size each client asked for.",
+        scope: RexRead, mutation: false, destructive: false,
+        kind: BlockMethod("size"),
+        input: BlockArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    TerminalsResize = "terminals_resize" {
+        "Ask for a terminal size in columns and rows. It applies at once if no client owns the block, and otherwise when this connection owns it.",
+        scope: RexLayout, mutation: true, destructive: false,
+        kind: BlockMethod("resize"),
+        input: ResizeTerminalArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    TerminalsClipboardRead = "terminals_clipboardRead" {
+        "Read text a program in the terminal copied to the clipboard (OSC 52). Rex keeps each copy for about a minute. Needs rex:files, since copies can hold secrets.",
+        scope: RexFiles, mutation: false, destructive: false,
+        kind: BlockMethod("clipboard_read"),
+        input: ClipboardReadArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
     TerminalsClear = "terminals_clear" {
         "Clear a terminal's screen and scrollback.",
         scope: RexSessionAdmin, mutation: true, destructive: true,
@@ -1554,6 +1877,20 @@ tools! {
         scope: RexRead, mutation: false, destructive: false,
         kind: ControlMethod("hosts.list"),
         input: NoArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    HostsPut = "hosts_put" {
+        "Add a host to the Rex server's host list, or replace the one with the same id.",
+        scope: RexServerAdmin, mutation: true, destructive: true,
+        kind: ControlMethod("hosts.put"),
+        input: HostPutArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    HostsRemove = "hosts_remove" {
+        "Remove a host from the Rex server's host list.",
+        scope: RexServerAdmin, mutation: true, destructive: true,
+        kind: ControlMethod("hosts.remove"),
+        input: HostRemoveArgs, output: RexResponse,
         errors: [], rex_api: true, structured: false,
     }
     ClientsList = "clients_list" {

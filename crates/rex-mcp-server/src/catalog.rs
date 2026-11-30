@@ -18,7 +18,7 @@ Workflow:
 2. In Code Mode, use rex_execute to combine search, split, writeLine, waitForOutput, and readTail in one script — returning only the summary you need.
 3. sessionId, blockId, anchorId and windowId take a full ID, a label, or the end of an ID (a window also takes its position, such as 2); blocks and windows are looked up in the call's session.
 4. Pass `host` (e.g. "z" or a server URL) on any operation to target another Rex host when your grant allows it; omit `host` for the local Rex server.
-5. To run a command and get its exit code and output, call rex_terminals_run: one call opens a pane, waits for the exit, reads the output and closes the pane. For an interactive program or a terminal that's already open: rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
+5. To run a command and get its exit code and output, call rex_terminals_run: one call opens a pane, waits for the exit, reads the output and closes the pane. To press keys such as ctrl+c, up or enter, call rex_terminals_sendKeys. For an interactive program or a terminal that's already open: rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
 6. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
 7. Failures carry a stable error code. In Code Mode they throw a RexToolError: switch on `e.code` (also `e._tag`), e.g. RexSessionNotFound, RexTerminalExited, RexConnectionLost, PolicyDenied; `e.message` starts with "<code>: ". In tools mode the error text starts with the same prefix. rex_describe lists each tool's outputSchema and error codes.
 8. ApprovalRequired: {approvalId, ...} means your grant may ask the user. Tell the user the approvalId, then call rex_approvals_wait({ approvalId, timeoutMs }); it runs the original call once if approved. Never retry the original call.
@@ -131,6 +131,8 @@ impl OperationSpec {
                 | "terminals_write"
                 | "terminals_writeLine"
                 | "terminals_run"
+                | "terminals_sendKeys"
+                | "layers_create"
                 | "terminals_pasteFiles"
                 | "blocks_splitBeside"
                 | "windows_create"
@@ -193,6 +195,8 @@ fn result_method(name: &str, kind: OperationKind) -> Option<String> {
             "blocks_splitBeside" => Some("session.new_split".to_owned()),
             "windows_create" => Some("session.new_window".to_owned()),
             "sessions_create" => Some("session.create".to_owned()),
+            "layers_create" => Some("session.new_layer".to_owned()),
+            "blocks_move" => Some("session.move_block".to_owned()),
             _ => None,
         },
     }

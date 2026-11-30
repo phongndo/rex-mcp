@@ -559,3 +559,163 @@ async fn tools_accept_labels_and_confined_grants_cannot_resolve_others() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn keys_layers_moves_sizes_and_the_clipboard_work_in_rex() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, block| async move {
+        let call = |name: &'static str, args: Value| {
+            let live = live.clone();
+            // Boxed, so the test body doesn't hold every call's future inline and overflow the
+            // stack of a debug build.
+            Box::pin(async move {
+                live.full
+                    .dispatch(name, args)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"))
+            })
+        };
+        // Keys: type into `cat`, see it echo, then stop it with ctrl+c.
+        let cat = call(
+            "blocks_splitBeside",
+            json!({
+                "sessionId": session, "anchorId": block, "placement": "right",
+                "command": ["cat"], "keepOpen": true, "focus": false, "label": "cat",
+            }),
+        )
+        .await["block_ids"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            "terminals_waitForQuiet",
+            json!({ "sessionId": session, "blockId": cat, "quietForMs": 300, "timeoutMs": 5000 }),
+        )
+        .await;
+        let sent = call(
+            "terminals_sendKeys",
+            json!({ "sessionId": session, "blockId": "cat", "keys": ["H", "i", "?", "enter"] }),
+        )
+        .await;
+        assert_eq!(sent["sent"], 4);
+        let echoed = call(
+            "terminals_waitForOutput",
+            json!({
+                "sessionId": session, "blockId": cat, "timeoutMs": 5000,
+                "match": { "type": "substring", "value": "Hi?" },
+            }),
+        )
+        .await;
+        assert_eq!(echoed["timedOut"], false, "{echoed}");
+        call(
+            "terminals_sendKeys",
+            json!({ "sessionId": session, "blockId": cat, "keys": ["ctrl+c"] }),
+        )
+        .await;
+        let exit = call(
+            "terminals_waitForExit",
+            json!({ "sessionId": session, "blockId": cat, "timeoutMs": 5000 }),
+        )
+        .await;
+        assert_eq!(exit["timedOut"], false, "ctrl+c stops cat: {exit}");
+        let bad = live
+            .full
+            .dispatch(
+                "terminals_sendKeys",
+                json!({ "sessionId": session, "blockId": block, "keys": ["a", "hyper+x"] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad.is(rex_mcp_server::ErrorCode::RexInvalidInput), "{bad}");
+
+        // Swap, detach and move the two panes back.
+        call("blocks_swap", json!({ "sessionId": session, "blockId": block, "otherBlockId": cat })).await;
+        call("blocks_detach", json!({ "sessionId": session, "blockId": cat })).await;
+        let blocks = call("sessions_listBlocks", json!({ "sessionId": session })).await;
+        assert!(blocks.to_string().contains("detached"), "{blocks}");
+        call(
+            "blocks_move",
+            json!({ "sessionId": session, "blockId": cat, "anchorBlockId": block, "placement": "below" }),
+        )
+        .await;
+
+        // A floating terminal: create, minimize, move, raise, close.
+        let layer = call(
+            "layers_create",
+            json!({ "sessionId": session, "bounds": [0.5, 0.5, 0.4, 0.4], "command": ["sleep", "60"] }),
+        )
+        .await;
+        let view = call("sessions_view", json!({ "sessionId": session })).await;
+        let layer_id = view["windows"][0]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["kind"] == "floating")
+            .and_then(|l| l["layer_id"].as_str())
+            .unwrap_or_else(|| panic!("a floating layer: {layer} {view}"))
+            .to_owned();
+        let target = json!({ "sessionId": session, "layerId": layer_id });
+        let with = |extra: Value| {
+            let mut args = target.clone();
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            args
+        };
+        call("layers_setState", with(json!({ "state": "minimized" }))).await;
+        call("layers_setState", with(json!({ "state": "normal" }))).await;
+        call("layers_resize", with(json!({ "bounds": [0.1, 0.1, 0.3, 0.3] }))).await;
+        call("layers_raise", target.clone()).await;
+        call("layers_lower", target.clone()).await;
+        call("layers_close", target.clone()).await;
+        let view = call("sessions_view", json!({ "sessionId": session })).await;
+        assert!(!view.to_string().contains(&layer_id), "the layer closed");
+
+        // Float the cat pane, then close its window position by moving windows around.
+        call(
+            "layers_float",
+            json!({ "sessionId": session, "blockId": cat, "bounds": [0.2, 0.2, 0.5, 0.5] }),
+        )
+        .await;
+        let second = call("windows_create", json!({ "sessionId": session, "label": "second" })).await;
+        let second_id = second["window_id"].as_str().unwrap().to_owned();
+        call("windows_move", json!({ "sessionId": session, "windowId": "second", "beforeWindowId": "1" })).await;
+        let view = call("sessions_view", json!({ "sessionId": session })).await;
+        assert_eq!(view["windows"][0]["window_id"], second_id.as_str(), "{view}");
+        assert_eq!(view["windows"][0]["label"], "second");
+
+        // Size, and a resize this connection may not own: Rex accepts the request either way.
+        let size = call("terminals_size", json!({ "sessionId": session, "blockId": block })).await;
+        assert!(size.to_string().contains("columns"), "{size}");
+        call(
+            "terminals_resize",
+            json!({ "sessionId": session, "blockId": block, "columns": 100, "rows": 30 }),
+        )
+        .await;
+
+        // The clipboard: a program copies with OSC 52, and the copy is read back.
+        let copied = call(
+            "terminals_run",
+            json!({
+                "sessionId": session, "anchorId": block, "keepOpen": true, "timeoutMs": 10000,
+                "script": "printf '\\033]52;c;%s\\007' \"$(printf rex-clip | base64)\"; sleep 0.5",
+            }),
+        )
+        .await;
+        let clip = call(
+            "terminals_clipboardRead",
+            json!({ "sessionId": session, "blockId": copied["blockId"] }),
+        )
+        .await;
+        assert!(clip.to_string().contains("rex-clip"), "{clip}");
+        let denied = live
+            .sandboxed
+            .dispatch(
+                "terminals_clipboardRead",
+                json!({ "sessionId": session, "blockId": copied["blockId"] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.is(rex_mcp_server::ErrorCode::PolicyDenied), "{denied}");
+    })
+    .await;
+}

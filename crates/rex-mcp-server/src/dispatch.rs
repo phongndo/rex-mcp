@@ -565,7 +565,7 @@ impl RexDispatcher {
         // Starting a program, or typing into a new terminal, is writing to it.
         if matches!(
             op.name,
-            "blocks_splitBeside" | "sessions_create" | "windows_create"
+            "blocks_splitBeside" | "sessions_create" | "windows_create" | "layers_create"
         ) && (["command", "initialInput"]
             .iter()
             .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
@@ -835,12 +835,20 @@ impl RexDispatcher {
         let block_queries: Vec<(&str, String)> = [
             ("blockId", pending("blockId", &["block:"])),
             ("anchorId", pending("anchorId", &["block:", "split:"])),
+            ("anchorBlockId", pending("anchorBlockId", &["block:"])),
+            ("otherBlockId", pending("otherBlockId", &["block:"])),
         ]
         .into_iter()
         .filter_map(|(key, q)| q.map(|q| (key, q)))
         .collect();
-        let window_query = pending("windowId", &["window:"]);
-        if session_query.is_none() && block_queries.is_empty() && window_query.is_none() {
+        let window_queries: Vec<(&str, String)> = [
+            ("windowId", pending("windowId", &["window:"])),
+            ("beforeWindowId", pending("beforeWindowId", &["window:"])),
+        ]
+        .into_iter()
+        .filter_map(|(key, q)| q.map(|q| (key, q)))
+        .collect();
+        if session_query.is_none() && block_queries.is_empty() && window_queries.is_empty() {
             return Ok(());
         }
         // Resolving reads Rex, so only for a grant that could read this host at all.
@@ -900,7 +908,11 @@ impl RexDispatcher {
         let lookups = block_queries
             .into_iter()
             .map(|(key, q)| (key, "block", "block_id", q))
-            .chain(window_query.map(|q| ("windowId", "window", "window_id", q)));
+            .chain(
+                window_queries
+                    .into_iter()
+                    .map(|(key, q)| (key, "window", "window_id", q)),
+            );
         for (key, kind, id_field, query) in lookups {
             // Blocks and windows are looked up inside the call's session; without one, Rex
             // reports the missing session itself.
@@ -1156,6 +1168,72 @@ impl RexDispatcher {
                     .call("session.new_window", Some(payload), timeout)
                     .await?;
                 emit::<t::WindowsCreate>(RexResponse(res))
+            }
+            t::LayersCreate::NAME => {
+                let args = parse_input::<t::LayersCreate>(obj)?;
+                let layout = match args.layout {
+                    Some(explicit) => Value::Object(explicit),
+                    None => args.terminal.layout(args.label.as_deref()),
+                };
+                let mut payload = json!({
+                    "session_id": args.session_id,
+                    "bounds": args.bounds,
+                    "layout": layout,
+                });
+                if let Some(window) = args.window_id {
+                    payload["window_id"] = Value::String(window);
+                }
+                if let Some(focus) = args.focus {
+                    payload["focus"] = json!(focus);
+                }
+                let res = client
+                    .call("session.new_layer", Some(payload), timeout)
+                    .await?;
+                emit::<t::LayersCreate>(RexResponse(res))
+            }
+            t::BlocksMove::NAME => {
+                let args = parse_input::<t::BlocksMove>(obj)?;
+                let (direction, side) = args.placement.unwrap_or(t::Placement::Right).split();
+                let mut payload = json!({
+                    "session_id": args.session_id,
+                    "block_id": args.block_id,
+                    "anchor_block_id": args.anchor_block_id,
+                    "direction": direction,
+                    "side": side,
+                });
+                if let Some(ratio) = args.ratio {
+                    payload["ratio"] = json!(ratio);
+                }
+                let res = client
+                    .call("session.move_block", Some(payload), timeout)
+                    .await?;
+                emit::<t::BlocksMove>(RexResponse(res))
+            }
+            t::TerminalsSendKeys::NAME => {
+                let args = parse_input::<t::TerminalsSendKeys>(obj)?;
+                // Parse every key first, so a typo sends nothing rather than half the keys.
+                let presses = args
+                    .keys
+                    .iter()
+                    .map(|k| crate::keys::parse(k))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        ToolError::invalid_input(format!("rex_terminals_sendKeys: {e}"))
+                    })?;
+                let b = &args.target;
+                for press in &presses {
+                    for action in ["press", "release"] {
+                        let payload = json!({
+                            "session_id": b.session_id,
+                            "block_id": b.block_id,
+                            "event": press.event(action),
+                        });
+                        client.call("block.event", Some(payload), timeout).await?;
+                    }
+                }
+                emit::<t::TerminalsSendKeys>(t::KeysSent {
+                    sent: presses.len(),
+                })
             }
             t::TerminalsRun::NAME => {
                 let args = parse_input::<t::TerminalsRun>(obj)?;

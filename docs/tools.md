@@ -133,6 +133,34 @@ Waits are driven by Rex's output stream, not by polling. Regular expressions use
 
 `terminals_readTail` returns the last lines of a terminal, and `terminals_read` returns its whole screen and scrollback.
 
+## Keys, panes and layout
+
+`terminals_sendKeys` presses keys the way `rex send-key` does, for full-screen programs, prompts and interrupts:
+
+```json
+{ "sessionId": "work", "blockId": "editor", "keys": ["esc", ":", "w", "q", "enter"] }
+```
+
+- **Key names:** a key is a name such as `enter`, `tab`, `esc`, `up` or `f5`, a character such as `a`, `A` or `?`, or a physical key such as `[KeyQ]`, with modifiers joined by `+`: `ctrl+c`, `shift+tab`, `alt+left`, `cmd+k`.
+- **Layout:** characters are read with a US keyboard layout. To type text exactly, use `terminals_write`.
+- **Validation:** every key is checked before any is sent, so a typo sends nothing.
+
+| Operation | Does |
+|---|---|
+| `layers_create` | Opens a floating pane over a window. `bounds` is `[x, y, w, h]` as fractions of the window. |
+| `layers_float` | Moves a pane out of the layout into a floating layer |
+| `layers_resize`, `layers_setState`, `layers_raise`, `layers_lower` | Move, minimize, restore and restack floating layers |
+| `layers_close` | Closes a floating layer and its panes |
+| `blocks_move` | Moves a pane, or places a detached one, beside another pane |
+| `blocks_swap`, `blocks_detach` | Swap two panes, or take one out of its window while it keeps running |
+| `windows_move` | Reorders windows (tabs) |
+| `terminals_size`, `terminals_resize` | Read a terminal's size, or ask for one |
+| `terminals_clipboardRead` | Reads text a program copied with OSC 52. Rex keeps each copy for about a minute. |
+
+Floating layers are identified by `layerId`, which `sessions_view` lists under each window's `layers`.
+
+`terminals_clipboardRead` needs `rex:files`, like reading a file, because copies can hold secrets.
+
 ## Following a terminal
 
 `terminals_follow` returns the complete lines a terminal printed since a cursor. Call it without `cursor` to get a starting point. Then pass back the returned `cursor` with `timeoutMs` to wait for more.
