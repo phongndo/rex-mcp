@@ -1,12 +1,15 @@
 #!/bin/sh
 # Installs rex-mcp from a GitHub release, then offers to add it to your AI agents.
 #
-#   curl -fsSL https://raw.githubusercontent.com/phongndo/rex-mcp/main/scripts/install.sh | sh
+#   curl -fsSL https://github.com/phongndo/rex-mcp/releases/latest/download/install.sh | sh
+#
+# Each release carries a copy of this script that installs that release by default.
 #
 # Environment:
 #   REX_MCP_VERSION           release to install, such as 0.1.0 [default: latest]
 #   REX_MCP_INSTALL_DIR       where to put the binary [default: $XDG_BIN_HOME or ~/.local/bin]
 #   REX_MCP_NO_SETUP=1        don't run `rex-mcp setup` afterwards
+#   REX_MCP_NO_ATTESTATION=1  don't check the archive's build attestation, even with `gh`
 #   REX_MCP_RELEASE_BASE_URL  download from here instead of GitHub (for testing)
 set -eu
 
@@ -92,6 +95,17 @@ else
   fail "sha256sum or shasum is needed to verify the download"
 fi
 [ "$actual" = "$expected" ] || fail "checksum mismatch for $package.tar.gz"
+say "✓ Checksum matches SHA256SUMS"
+
+# With the GitHub CLI signed in, also check that this repository's release workflow built the
+# archive. A checksum only shows the download matches SHA256SUMS from the same place.
+if [ -z "${REX_MCP_NO_ATTESTATION:-}" ] && [ -z "${REX_MCP_RELEASE_BASE_URL:-}" ] &&
+  command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  gh attestation verify "$tmp/$package.tar.gz" --repo "$repo" \
+    --signer-workflow "$repo/.github/workflows/release.yml" --source-ref refs/heads/main >/dev/null 2>&1 ||
+    fail "$package.tar.gz has no valid build attestation from $repo. Set REX_MCP_NO_ATTESTATION=1 to install it anyway."
+  say "✓ Build attestation verified with gh"
+fi
 
 tar -xzf "$tmp/$package.tar.gz" -C "$tmp"
 [ -x "$tmp/$package/rex-mcp" ] || fail "the archive does not contain rex-mcp"
@@ -119,5 +133,17 @@ if [ -n "${REX_MCP_NO_SETUP:-}" ]; then
   exit 0
 fi
 say ""
-# `setup` previews its changes and asks before writing anything.
-PATH="$install_dir:$PATH" "$install_dir/rex-mcp" setup || true
+# `setup` previews its changes and asks before writing anything. It reads the answer from the
+# terminal, since `curl … | sh` gives this script's stdin to sh.
+if ! PATH="$install_dir:$PATH" "$install_dir/rex-mcp" setup; then
+  # The binary is in place; only adding it to some agents failed.
+  printf '\n' >&2
+  printf 'rex-mcp install: rex-mcp %s is installed at %s, but setup could not configure every agent.\n' \
+    "$tag" "$install_dir/rex-mcp" >&2
+  printf '  The agents marked "skipped" above, or the error just before this, say which and why.\n' >&2
+  printf '  Once that is fixed, run setup again; it changes only what is out of date:\n' >&2
+  printf '    rex-mcp setup                    # every agent it finds\n' >&2
+  printf '    rex-mcp setup --target <agent>   # just one, such as claude or codex\n' >&2
+  printf '  To configure an agent by hand: https://github.com/%s/blob/main/docs/agents.md\n' "$repo" >&2
+  exit 1
+fi
