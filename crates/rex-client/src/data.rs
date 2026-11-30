@@ -259,7 +259,15 @@ pub async fn open_terminal_activity(
 
     tokio::spawn(async move {
         let mut parser = TerminalStreamParser::new(welcome.channel_nonce);
-        while let Some(item) = ws.next().await {
+        'read: loop {
+            // Watch the receiver too: an idle terminal sends nothing, so a failed send would never
+            // tell this task its waiters are gone, and Rex would keep counting the connection
+            // ("client already holds a data connection for this block").
+            let item = tokio::select! {
+                _ = tx.closed() => break 'read,
+                item = ws.next() => item,
+            };
+            let Some(item) = item else { break };
             match item {
                 Ok(Message::Binary(bytes)) => {
                     let (out_bytes, exits) = parser.push(&bytes);
@@ -277,7 +285,7 @@ pub async fn open_terminal_activity(
                             .await
                             .is_err()
                         {
-                            return;
+                            break 'read;
                         }
                     }
                 }
@@ -286,7 +294,7 @@ pub async fn open_terminal_activity(
                     if code == Some(4000) {
                         let _ = tx.send(Ok(TerminalActivity::Closed)).await;
                     }
-                    break;
+                    return;
                 }
                 Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Frame(_)) => {}
                 Err(e) => {
@@ -295,10 +303,12 @@ pub async fn open_terminal_activity(
                             "data stream error: {e}"
                         ))))
                         .await;
-                    break;
+                    return;
                 }
             }
         }
+        // Release the connection now rather than when the socket is eventually dropped.
+        let _ = ws.send(Message::Close(None)).await;
     });
 
     Ok(rx)
@@ -879,5 +889,71 @@ mod file_transfer_tests {
         let endpoint = RexEndpoint::Url(format!("ws://{}", listener.local_addr().unwrap()));
         let result = open_bytes_stream(&endpoint, TICKET, Duration::from_millis(30)).await;
         assert!(matches!(result, Err(RexError::TransferStalled { .. })));
+    }
+}
+
+#[cfg(test)]
+mod terminal_activity_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Response};
+
+    const TICKET: &str = "AAECAwQFBgcICQoLDA0ODw";
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "tungstenite fixes the handshake callback error type"
+    )]
+    async fn accept_terminal_stream(
+        listener: TcpListener,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(socket, |_: &_, mut response: Response| {
+            response.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                DATA_SUBPROTOCOL_TERMINAL.parse().unwrap(),
+            );
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        ws.next().await.unwrap().unwrap();
+        let mut welcome = vec![0; 32];
+        welcome[0] = MSG_WELCOME;
+        welcome[24] = 1;
+        ws.send(Message::Binary(welcome.into())).await.unwrap();
+        ws
+    }
+
+    /// Rex allows one data connection per terminal and client. A terminal that prints nothing
+    /// gives the reader no chance to notice its receiver is gone, so it must watch for that, or
+    /// the next wait on the terminal is rejected as already connected.
+    #[tokio::test]
+    async fn dropping_the_receiver_closes_an_idle_terminal_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // The terminal stays idle: nothing is ever sent after WELCOME.
+            let mut ws = accept_terminal_stream(listener).await;
+            let end = ws.next().await;
+            let _ = closed_tx.send(matches!(
+                end,
+                None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+            ));
+        });
+        let rx = open_terminal_activity(
+            RexEndpoint::Url(format!("ws://{address}")),
+            TICKET.to_owned(),
+        )
+        .await
+        .unwrap();
+        drop(rx);
+        let closed = tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("the idle terminal stream stayed open after its receiver was dropped")
+            .unwrap();
+        assert!(closed);
     }
 }

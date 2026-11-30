@@ -75,9 +75,31 @@ fn generated_input_schemas_keep_nullable_fields() {
     );
 }
 
+/// Deliberate breaks of the v0 schemas, each with the reason it was safe to make.
+const ALLOWED_BREAKS: &[(&str, &str, &str)] = &[
+    // Without it, Rex closed whichever window was active, with every pane in it (0.2.1).
+    ("rex_windows_close", "windowId", "required"),
+    // Rex always rejected calls without these, so no working call breaks (0.2.1).
+    ("rex_windows_setLabel", "windowId", "required"),
+    ("rex_blocks_setLabel", "blockId", "required"),
+    // The v0 arguments never matched Rex's session.resize_pane: no call ever worked (0.2.1).
+    ("rex_blocks_resize", "blockId", "removed"),
+    ("rex_blocks_resize", "delta", "removed"),
+    ("rex_blocks_resize", "direction", "required"),
+    ("rex_blocks_resize", "beforeBlockId", "required"),
+    ("rex_blocks_resize", "afterBlockId", "required"),
+    ("rex_blocks_resize", "ratio", "required"),
+];
+
+fn unexcused(name: &str, arg: &str, change: &str) -> bool {
+    !ALLOWED_BREAKS
+        .iter()
+        .any(|&(tool, a, c)| tool == name && a == arg && c == change)
+}
+
 /// Every call that worked against the v0 schemas still validates: no tool or argument was
 /// removed, no argument became required, and no enum value was dropped. Tools and optional
-/// arguments may be added.
+/// arguments may be added. `ALLOWED_BREAKS` lists the deliberate exceptions.
 #[test]
 fn generated_input_schemas_keep_the_original_arguments() {
     let before: serde_json::Map<String, Value> =
@@ -98,11 +120,13 @@ fn generated_input_schemas_keep_the_original_arguments() {
         assert_eq!(new["type"], "object", "{name}");
         let missing: Vec<_> = keys(&old["properties"])
             .difference(&keys(&new["properties"]))
+            .filter(|arg| unexcused(&name, arg, "removed"))
             .cloned()
             .collect();
         assert!(missing.is_empty(), "{name}: arguments removed: {missing:?}");
         let newly_required: Vec<_> = strings(&new["required"])
             .difference(&strings(&old["required"]))
+            .filter(|arg| unexcused(&name, arg, "required"))
             .cloned()
             .collect();
         assert!(

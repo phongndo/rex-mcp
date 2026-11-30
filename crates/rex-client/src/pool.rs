@@ -21,6 +21,10 @@ use crate::{RexConfig, RexControl, RexError, RexEventMessage, RexWelcomeInfo};
 const MAX_TERMINAL_BYTES: usize = 15 << 20;
 const DEFAULT_TAIL_BYTES: usize = 65_536;
 const DEFAULT_SETTLE: Duration = Duration::from_millis(100);
+/// How long the echo of a typed line must be quiet before `write_line` presses Return, and the
+/// most it waits for that.
+const RETURN_SETTLE: Duration = Duration::from_millis(100);
+const RETURN_SETTLE_MAX: Duration = Duration::from_secs(1);
 pub const DEFAULT_MAX_FILE_BYTES: usize = 1_048_576;
 
 /// Metadata returned by `com.superlogical.terminal.download_begin`.
@@ -43,7 +47,8 @@ pub struct RexFollowResult {
     /// Pass to the next call to continue after these lines.
     pub cursor: String,
     pub lines: Vec<String>,
-    /// The final, possibly unfinished line (a prompt or progress bar); omitted once the program exits.
+    /// The last line while the program runs: a prompt, a progress bar, or a finished line nothing
+    /// has followed yet. Omitted once the program exits.
     pub partial: Option<String>,
     pub alignment: FollowAlignment,
     /// Lines dropped because more than `maxLines` arrived since the cursor.
@@ -146,7 +151,13 @@ pub struct RexHostClient {
     /// Events kept for cursor-based waits, recorded once the first wait starts.
     events: Arc<crate::event_log::EventLog>,
     recording: Arc<std::sync::Once>,
+    /// One lock per terminal, held while `write_line` types a line and presses Return, so lines
+    /// sent to the same terminal at once never interleave.
+    line_locks: Arc<std::sync::Mutex<HashMap<BlockKey, Arc<tokio::sync::Mutex<()>>>>>,
 }
+
+/// A terminal: its session and block IDs.
+type BlockKey = (String, String);
 
 /// The outcome of [`RexHostClient::wait_for_event`].
 #[derive(Clone, Debug)]
@@ -175,6 +186,7 @@ impl RexHostClient {
             activity: Default::default(),
             events: Arc::new(crate::event_log::EventLog::new()),
             recording: Arc::new(std::sync::Once::new()),
+            line_locks: Default::default(),
         }
     }
 
@@ -282,31 +294,77 @@ impl RexHostClient {
         // shorter than asked, since Rex budgets its JSON-encoded size.
         let id = blob_id.unwrap();
         let start = total.saturating_sub(limit);
-        let (mut content, mut offset) = if start == 0 {
-            let read = first_content.len();
-            (first_content, read)
-        } else {
-            (String::new(), start)
-        };
-        loop {
+        if start == 0 {
+            let mut content = first_content;
+            let mut offset = content.len();
+            while offset < total {
+                let page = self
+                    .blob_page(session_id, block_id, id, offset, limit, timeout)
+                    .await?;
+                let piece = page_text(&page);
+                content.push_str(piece);
+                offset += piece.len();
+                if page_eof(&page) || piece.is_empty() {
+                    break;
+                }
+            }
+            return Ok(RexTerminalText::from_tail(&content, total, false));
+        }
+
+        // Start one byte early: if that byte ends the line before, the line at `start` is whole.
+        // A read that starts inside a character gets each leftover byte back as U+FFFD, three
+        // bytes long, which would throw off the offset of the next page. So move forward a byte
+        // at a time until the page starts on a character (one is at most four bytes). Pages
+        // never end inside one.
+        let mut from = start - 1;
+        let mut page = self
+            .blob_page(session_id, block_id, id, from, limit, timeout)
+            .await?;
+        while page_text(&page).starts_with('\u{FFFD}') && from < start + 3 {
+            from += 1;
+            page = self
+                .blob_page(session_id, block_id, id, from, limit, timeout)
+                .await?;
+        }
+        let mut content = page_text(&page).to_owned();
+        let mut offset = from + content.len();
+        let mut eof = page_eof(&page) || content.is_empty();
+        while !eof && offset < total {
             let page = self
-                .call_block_method(
-                    session_id,
-                    block_id,
-                    "blob_read",
-                    Some(json!({ "id": id, "offset": offset, "max_bytes": limit })),
-                    timeout,
-                )
+                .blob_page(session_id, block_id, id, offset, limit, timeout)
                 .await?;
             let piece = page_text(&page);
             content.push_str(piece);
             offset += piece.len();
-            let eof = page.get("eof").and_then(Value::as_bool).unwrap_or(false);
-            if eof || piece.is_empty() || offset >= total {
-                break;
-            }
+            eof = page_eof(&page) || piece.is_empty();
         }
-        Ok(RexTerminalText::from_tail(&content, total, start > 0))
+        if from == start - 1 && content.starts_with('\n') {
+            // The line at `start` begins right there: keep all of it.
+            content.remove(0);
+        } else if let Some(newline) = content.find('\n') {
+            // The first line is cut: drop it, unless it is all there is.
+            content.drain(..=newline);
+        }
+        Ok(RexTerminalText::from_tail(&content, total, true))
+    }
+
+    async fn blob_page(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        id: u64,
+        offset: usize,
+        max_bytes: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RexError> {
+        self.call_block_method(
+            session_id,
+            block_id,
+            "blob_read",
+            Some(json!({ "id": id, "offset": offset, "max_bytes": max_bytes })),
+            timeout,
+        )
+        .await
     }
 
     /// Reads a terminal's entire screen and scrollback, paging through `blob_read` when needed.
@@ -375,7 +433,10 @@ impl RexHostClient {
         Ok(self.marks.put(session_id, block_id, mark))
     }
 
-    /// Marks the terminal, types `text` + Return, and returns the pre-command `markId`.
+    /// Marks the terminal, types `text`, presses Return, and returns the pre-command `markId`.
+    ///
+    /// Once typing starts, the line is finished even if the caller stops waiting: the work runs in
+    /// its own task, so the Return is never left unsent for the next caller to type after.
     pub async fn write_line(
         &self,
         session_id: &str,
@@ -383,18 +444,90 @@ impl RexHostClient {
         text: &str,
         timeout: Option<Duration>,
     ) -> Result<String, RexError> {
+        let lock = self.line_lock(session_id, block_id);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let this = self.clone();
+        let (session_id, block_id, text) =
+            (session_id.to_owned(), block_id.to_owned(), text.to_owned());
+        tokio::spawn(async move {
+            let _turn = lock.lock_owned().await;
+            // A caller that gave up while waiting for its turn gets nothing typed.
+            if done_tx.is_closed() {
+                return;
+            }
+            let result = this.type_line(&session_id, &block_id, &text, timeout).await;
+            let _ = done_tx.send(result);
+        });
+        done_rx
+            .await
+            .map_err(|_| RexError::ConnectionLost("the line was not typed".into()))?
+    }
+
+    fn line_lock(&self, session_id: &str, block_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.line_locks.lock().unwrap();
+        // Forget the locks of terminals nobody is typing into.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks
+            .entry((session_id.to_owned(), block_id.to_owned()))
+            .or_default()
+            .clone()
+    }
+
+    async fn type_line(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        text: &str,
+        timeout: Option<Duration>,
+    ) -> Result<String, RexError> {
         let mark_id = self.mark(session_id, block_id, timeout).await?;
-        let line = format!("{text}\r");
-        let _ = self
-            .call_block_method(
-                session_id,
-                block_id,
-                "write",
-                Some(json!({ "data": line })),
-                timeout,
-            )
-            .await?;
-        Ok(mark_id)
+        if !text.is_empty() {
+            self.write(session_id, block_id, text, timeout).await?;
+            // Return goes in a write of its own once the echo settles. Sent together, a long line
+            // reads as a paste to TUIs such as Claude Code, which take the CR in as pasted text
+            // instead of submitting. The cap covers opening the data stream too.
+            let settle =
+                self.wait_for_quiet(session_id, block_id, RETURN_SETTLE, RETURN_SETTLE_MAX);
+            let settled = tokio::time::timeout(RETURN_SETTLE_MAX, settle).await;
+            if !matches!(settled, Ok(Ok(_))) {
+                tokio::time::sleep(RETURN_SETTLE).await;
+            }
+        }
+        let mut pressed = self.write(session_id, block_id, "\r", timeout).await;
+        if pressed.is_err() && !text.is_empty() {
+            pressed = self.write(session_id, block_id, "\r", timeout).await;
+        }
+        match pressed {
+            Ok(()) => Ok(mark_id),
+            Err(
+                e @ (RexError::NotFound(_)
+                | RexError::BlockClosed(_)
+                | RexError::SessionNotFound(_)),
+            ) => Err(e),
+            Err(e) if !text.is_empty() => Err(RexError::ConnectionLost(format!(
+                "the line was typed but Return could not be pressed ({e}); press enter with sendKeys \
+                 rather than writing the line again (markId {mark_id})"
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn write(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        data: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(), RexError> {
+        self.call_block_method(
+            session_id,
+            block_id,
+            "write",
+            Some(json!({ "data": data })),
+            timeout,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn last_exit(&self, session_id: &str, block_id: &str) -> Result<Option<i64>, RexError> {
@@ -1083,6 +1216,10 @@ fn is_direct_address(name: &str) -> bool {
 }
 
 /// The text of a `blob_read` page (`data`), or of a `format` reply (`content`).
+fn page_eof(page: &Value) -> bool {
+    page.get("eof").and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn page_text(page: &Value) -> &str {
     page.get("data")
         .or_else(|| page.get("content"))

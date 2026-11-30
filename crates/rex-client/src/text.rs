@@ -82,7 +82,8 @@ pub enum MarkAlignment {
     Offset,
     /// Exact match by relocating the trailing anchor lines in the window.
     Anchor,
-    /// Terminal cleared or scrolled past the read window; every line in the window counted.
+    /// The terminal was cleared, or the mark scrolled out of the read window; every line in the
+    /// window is counted. When it scrolled out, all of them came after the mark.
     Unaligned,
 }
 
@@ -91,7 +92,8 @@ pub fn lines_since_mark<'a>(
     text: &'a RexTerminalText,
     mark: &RexTerminalMark,
 ) -> (&'a [TerminalLine], MarkAlignment) {
-    // 1. Offset alignment: total_bytes did not shrink and mark falls within or at start of window.
+    // The byte counter only grows unless the terminal was reset, so while it hasn't gone back,
+    // offsets place the mark exactly.
     if text.total_bytes >= mark.total_bytes {
         let window_start = text
             .lines
@@ -99,8 +101,8 @@ pub fn lines_since_mark<'a>(
             .map(|l| l.start_byte)
             .unwrap_or(text.total_bytes);
         if mark.total_bytes >= window_start {
-            // Skip any line starting strictly before the mark's end, plus the prompt line where
-            // the command itself is typed if it began at or before `mark.total_bytes`.
+            // 1. The mark is inside the window: skip every line starting at or before it, which
+            // includes the prompt line the command is typed on.
             let idx = text
                 .lines
                 .iter()
@@ -108,22 +110,31 @@ pub fn lines_since_mark<'a>(
                 .unwrap_or(text.lines.len());
             return (&text.lines[idx..], MarkAlignment::Offset);
         }
+        // 2. The mark scrolled out of the window: every line in it came after the mark. Looking
+        // for the mark's anchor lines here would only find a later copy of them, such as the
+        // next identical prompt, and skip everything printed before it.
+        return (&text.lines[..], MarkAlignment::Unaligned);
     }
 
-    // 2. Anchor alignment: look for the last occurrence of the recorded trailing anchor lines.
-    if !mark.anchor_lines.is_empty() && text.lines.len() >= mark.anchor_lines.len() {
-        let k = mark.anchor_lines.len();
-        for start in (0..=text.lines.len() - k).rev() {
-            let matches = (0..k).all(|j| text.lines[start + j].text == mark.anchor_lines[j]);
-            if matches {
-                // Skip past the anchor block (and the immediate next line if the prompt got echoed
-                // onto the last anchor line — already excluded since it changed).
-                return (&text.lines[start + k..], MarkAlignment::Anchor);
-            }
+    // 3. The text shrank since the mark: the terminal was reset, or its scrollback trimmed, which
+    // moves every line to a lower offset. Find the mark's trailing lines again. The last of them
+    // is the line the command was then typed onto, so it only has to start the same way. Of
+    // several copies, take the last: an older copy would count output from before the mark,
+    // while a newer one (the same lines printed again) at worst makes a wait time out.
+    let k = mark.anchor_lines.len();
+    if k > 0 && text.lines.len() >= k {
+        let found = (0..=text.lines.len() - k).rev().find(|&start| {
+            text.lines[start + k - 1]
+                .text
+                .starts_with(&mark.anchor_lines[k - 1])
+                && (0..k - 1).all(|j| text.lines[start + j].text == mark.anchor_lines[j])
+        });
+        if let Some(start) = found {
+            return (&text.lines[start + k..], MarkAlignment::Anchor);
         }
     }
 
-    // 3. Fallback: output cleared or scrolled past window.
+    // 4. Fallback: the terminal was cleared; every line in the window counts.
     (&text.lines[..], MarkAlignment::Unaligned)
 }
 

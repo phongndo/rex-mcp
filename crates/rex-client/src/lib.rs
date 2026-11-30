@@ -137,6 +137,55 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_that_scrolled_out_keeps_every_later_line() {
+        // A cleared screen holds only the prompt, so the mark's anchor is that one line. The
+        // prompt printed after the output must not be taken for it.
+        let mark = RexTerminalMark::from_text(&RexTerminalText::from_tail("\u{276f}", 100, false));
+        let after =
+            RexTerminalText::from_tail("29999\n30000\nTAG\n\n/tmp\n\u{276f}", 200_000, true);
+        let (lines, alignment) = lines_since_mark(&after, &mark);
+        assert_eq!(alignment, MarkAlignment::Unaligned);
+        assert_eq!(lines.first().unwrap().text, "29999");
+        let found = find_output_match(
+            &after,
+            &OutputPattern::Substring {
+                value: "TAG".to_owned(),
+            },
+            Some(&mark),
+            None,
+        )
+        .unwrap();
+        assert_eq!(found.unwrap().line, "TAG");
+    }
+
+    #[test]
+    fn a_trimmed_scrollback_relocates_the_mark_by_its_lines() {
+        // At the mark: earlier output, then a fresh prompt.
+        let mark = RexTerminalMark::from_text(&RexTerminalText::from_tail(
+            "old 1\nold 2\n\n$ ",
+            5_000,
+            false,
+        ));
+        // Scrollback was trimmed (the text shrank), the command was typed onto the prompt, and
+        // the run printed more output.
+        let after =
+            RexTerminalText::from_tail("old 1\nold 2\n\n$ make\nBUILDING\nDONE\n\n$ ", 4_900, true);
+        let (lines, alignment) = lines_since_mark(&after, &mark);
+        assert_eq!(alignment, MarkAlignment::Anchor);
+        assert_eq!(lines.first().unwrap().text, "BUILDING");
+    }
+
+    #[test]
+    fn after_a_reset_without_the_anchors_every_line_counts() {
+        let mark =
+            RexTerminalMark::from_text(&RexTerminalText::from_tail("a\nb\nc\n$ ", 1_000, false));
+        let cleared = RexTerminalText::from_tail("fresh\n$ ", 20, false);
+        let (lines, alignment) = lines_since_mark(&cleared, &mark);
+        assert_eq!(alignment, MarkAlignment::Unaligned);
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
     fn mark_store_rejects_wrong_block() {
         let store = RexMarkStore::new();
         let text = RexTerminalText::from_tail("hi\n", 3, false);
