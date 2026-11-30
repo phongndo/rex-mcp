@@ -46,14 +46,29 @@ pub struct AmbientContext {
 
 impl AmbientContext {
     pub fn from_env() -> Self {
-        let non_empty = |k: &str| env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let var = |k: &str| env::var(k).ok().and_then(ambient_value);
         Self {
-            server: non_empty("REX_SERVER"),
-            session_id: non_empty("REX_SESSION"),
-            block_id: non_empty("REX_BLOCK"),
-            client: non_empty("REX_CLIENT"),
+            server: var("REX_SERVER"),
+            session_id: var("REX_SESSION"),
+            block_id: var("REX_BLOCK"),
+            client: var("REX_CLIENT"),
         }
     }
+}
+
+/// Treats blank values and placeholders an agent passed through unexpanded, such as
+/// `${REX_BLOCK:-}` or `{env:REX_BLOCK}`, as unset. Rex never puts `$` or `{` in these values.
+fn ambient_value(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains("${") || trimmed.starts_with("{env:") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('$')
+        && rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
+    }
+    Some(value)
 }
 
 /// Client identity sent in the Rex `hello` handshake.
@@ -227,4 +242,31 @@ fn percent_decode(input: &str) -> Result<String, RexError> {
         }
     }
     String::from_utf8(out).map_err(|e| RexError::Configuration(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ambient_value;
+
+    #[test]
+    fn unexpanded_placeholders_count_as_unset() {
+        for raw in [
+            "",
+            "  ",
+            "${REX_BLOCK}",
+            "${REX_BLOCK:-}",
+            "${env:REX_BLOCK}",
+            "{env:REX_BLOCK}",
+            "$REX_BLOCK",
+        ] {
+            assert_eq!(ambient_value(raw.to_owned()), None, "{raw:?}");
+        }
+        for raw in [
+            "block:01a22937-eef3-73a1-aa89-a6315d0bc611",
+            "unix:///Users/me/Library/Application%20Support/rex/server.sock",
+            "https://box.example.ts.net:7297",
+        ] {
+            assert_eq!(ambient_value(raw.to_owned()).as_deref(), Some(raw));
+        }
+    }
 }
