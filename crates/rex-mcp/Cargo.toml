@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Universal MCP server CLI for the Rex terminal multiplexer."
+description = "MCP server for the Rex terminal multiplexer."
 
 [[bin]]
 name = "rex-mcp"

@@ -18,7 +18,7 @@ use serde_json::Value;
 pub enum TailscaleExposure {
     /// Tailnet-private HTTPS via `tailscale serve`.
     Serve,
-    /// Public internet HTTPS via `tailscale funnel` (for cloud agents like OpenAI Dots & Meta Muse).
+    /// Public internet HTTPS via `tailscale funnel`.
     Funnel,
 }
 
@@ -310,24 +310,19 @@ pub async fn run_route_worker(exposure: TailscaleExposure, port: u16, target: &s
     Ok(())
 }
 
-/// Prints ready-to-use connection snippets for cloud agents and remote clients.
+/// Prints how remote clients connect to the server.
 pub fn print_connection_guide(exposure: Option<TailscaleExposure>, public_base_url: &str) {
     let mcp_url = format!("{}/mcp", public_base_url.trim_end_matches('/'));
     if let Some(exp) = exposure {
         eprintln!("Exposure: {}", exp.label());
     }
-    eprintln!("Streamable HTTP MCP endpoint: {mcp_url}");
+    eprintln!("MCP URL: {mcp_url}");
     eprintln!();
-    eprintln!("Connect remote / always-on agents:");
-    eprintln!("  OAuth 2.1 (OpenAI Dots, Meta Muse, Claude Web, MCP clients):");
-    eprintln!(
-        "    1. Run `rex-mcp pair --preset sandboxed --label <agent>` to generate a 10m code."
-    );
-    eprintln!("    2. Add MCP server URL `{mcp_url}` in the client and approve in browser.");
-    eprintln!("  Static Scoped Bearer Token (Grok Bot, CI bots, curl):");
-    eprintln!(
-        "    rex-mcp auth token create --label grok-bot --preset sandboxed --audience {mcp_url}"
-    );
+    eprintln!("Connect an agent with OAuth:");
+    eprintln!("  1. Run `rex-mcp pair --label <agent>` for a pairing code.");
+    eprintln!("  2. Add the MCP URL in the agent and enter the code on the consent page.");
+    eprintln!("Or create a bearer token for a script:");
+    eprintln!("  rex-mcp auth token create --label <name> --audience {mcp_url}");
 }
 
 #[cfg(test)]

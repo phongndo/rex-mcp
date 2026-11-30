@@ -1,0 +1,114 @@
+# Tools
+
+rex-mcp exposes Rex operations in two modes.
+
+| Mode | Tools the client sees | Use for |
+|---|---|---|
+| `codemode` (default) | `rex_search`, `rex_describe`, `rex_execute` | Most clients |
+| `tools` | One tool per operation, such as `rex_sessions_list` | Clients that already run their own Code Mode |
+
+Each client sees only the operations its preset allows. `rex_search` and `rex_describe` list them with their schemas and required scopes.
+
+## Code Mode
+
+`rex_execute` runs a JavaScript or TypeScript function body. Use `await` at the top level and `return` the result. Inside the script:
+
+- `tools.rex_*` are the Rex operations. Calls are async, so independent calls can run concurrently.
+- `rex_search` and `describeTool` look up operations.
+- `here` is the caller's `{ sessionId, blockId }` when rex-mcp runs inside a Rex terminal.
+- `console.log` output is returned with the result.
+
+```ts
+const { sessionId } = here;
+const { block_ids: [blockId] } = await tools.rex_blocks_splitBeside({
+  sessionId, anchorId: here.blockId, placement: "right",
+});
+const { markId } = await tools.rex_terminals_writeLine({ sessionId, blockId, text: "cargo test" });
+const result = await tools.rex_terminals_waitForOutput({
+  sessionId, blockId, since: markId,
+  match: { type: "regex", value: "^test result:" }, timeoutMs: 300000,
+});
+return { result, tail: await tools.rex_terminals_readTail({ sessionId, blockId }) };
+```
+
+Operations that wrap a Rex API call return Rex's response as is, with snake_case fields such as `block_ids`.
+
+Scripts run in an embedded engine with a 64 MiB memory limit, an instruction budget, and a deadline. The deadline defaults to 2 minutes and `timeoutMs` can raise it to 10. Scripts can't reach the network or the file system except through Rex operations, and every operation is checked against the caller's permissions.
+
+Long scripts and waits send MCP progress notifications every 15 seconds so clients don't time out.
+
+## Running commands and waiting
+
+`terminals_writeLine` types a line and presses Return. It returns a `markId` for that point in the output. Pass it as `since` to `terminals_waitForOutput` so the wait ignores earlier scrollback and the command you typed. `terminals_mark` creates a mark without typing anything.
+
+| Operation | Returns when |
+|---|---|
+| `terminals_waitForOutput` | A line matches a substring or regular expression |
+| `terminals_waitForQuiet` | The terminal prints nothing for a given time |
+| `terminals_waitForExit` | The program in the terminal exits |
+| `events_waitFor` | A matching Rex event arrives |
+
+Waits are driven by Rex's output stream, not by polling. Regular expressions use the Rust `regex` crate, which runs in linear time. A wait that runs out of time returns `{ timedOut: true }`, not an error.
+
+`terminals_readTail` returns the last lines of a terminal, and `terminals_read` returns its whole screen and scrollback.
+
+## Following a terminal
+
+`terminals_follow` returns the complete lines a terminal printed since a cursor. Call it without `cursor` to get a starting point. Then pass back the returned `cursor` with `timeoutMs` to wait for more.
+
+- `partial` is the current unfinished line, such as a prompt or a progress bar. It is not counted as read.
+- `alignment: "unaligned"` means the terminal was cleared or scrolled past the read window. Treat the lines as a fresh start.
+
+Follows and waits on the same terminal share one Rex data connection, so they can run at the same time.
+
+## Files
+
+`terminals_readFile` reads a file from the machine a terminal runs on. Small files are returned inline. For larger files, pass `chunkBytes` (up to 1 MiB) to read in pages:
+
+1. Each page has base64 `content`, its `offset`, `bytesRead` and `done`.
+2. While `done` is false, call again with the same target and path, the returned `cursor`, and `offset` set to the previous offset plus `bytesRead`.
+3. To stop early, pass the cursor with `closeCursor: true`.
+
+A cursor expires after 60 seconds without a request. Each client can run two transfers at a time.
+
+Reading files and listing directories need the `rex:files` scope.
+
+`terminals_pasteFiles` uploads up to 64 files, 16 MiB in total. Rex stores them and types their paths into the terminal, as if you had dropped them on it. It needs `rex:write`, like typing.
+
+Every result is returned as JSON text. Results up to 64 KiB are also returned as `structuredContent`.
+
+## Dev servers
+
+`tunnels_fetch` sends one HTTP request to a port on the Rex machine through a temporary Rex tunnel:
+
+```json
+{ "sessionId": "session:…", "port": 3000, "path": "/health" }
+```
+
+It returns the status, headers and body (up to 8 MiB). `targetHost` defaults to `127.0.0.1` on the Rex machine, and redirects are not followed. It needs `rex:write` on the session, so a `sandboxed` client can only use sessions it created.
+
+`tunnels_forward` listens on a loopback port on the rex-mcp machine and forwards it to a port on the Rex machine, like `ssh -L`. It requires an unrestricted grant. List forwards with `tunnels_list` and stop them with `tunnels_close`.
+
+A forward stops when its tunnel pane closes or when rex-mcp loses its connection to Rex, and `tunnels_list` then reports why. Forwards don't survive a restart of rex-mcp. They also keep running after the credential that created them is revoked, until you close them.
+
+## Webhooks
+
+Remote agents that can't hold a connection open can receive Rex events by webhook. `webhooks_subscribe` creates a lease that POSTs matching events to an HTTPS URL. By default it sends process exits, program status changes and closed panes.
+
+Each request carries these headers:
+
+| Header | Value |
+|---|---|
+| `X-Rex-Event` | The event name |
+| `X-Rex-Subscription-Id` | The lease ID |
+| `X-Rex-Delivery-Id` | A unique ID for this delivery |
+| `X-Rex-Signature-256` | `sha256=` and the hex HMAC-SHA256 of the body, keyed with the lease secret |
+
+Notes on delivery:
+
+- Leases last 15 minutes by default and at most an hour. When a lease or its credential expires, subscribe again.
+- Delivery is best effort. `webhooks_list` reports deliveries, failures, dropped events and interruptions.
+- Each client can have four requests in flight and 8 MiB of queued events.
+- A client only receives events from sessions it is allowed to read.
+
+By default, webhooks can only reach public HTTPS addresses. To allow a private receiver, start the server with `--webhook-allow-hosts`. Plain HTTP needs an explicit `http://hostname` entry. Link-local addresses are always blocked.

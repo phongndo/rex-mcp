@@ -575,7 +575,7 @@ impl AuthStore {
         })
     }
 
-    /// Mints a long-lived scoped Bearer token (e.g. for Grok Bot, scripts, or CI).
+    /// Mints a long-lived scoped bearer token for scripts and bots.
     pub fn create_bearer_token(
         &self,
         label: impl Into<String>,
@@ -614,7 +614,7 @@ impl AuthStore {
         })
     }
 
-    /// Generates a 10-minute single-use pairing code (T3 Connect style) for OAuth browser consent.
+    /// Generates a single-use pairing code for OAuth browser consent.
     pub fn create_pairing_code(
         &self,
         label: Option<String>,

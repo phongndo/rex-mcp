@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Native async Rust client for the Rex terminal multiplexer control and data APIs."
+description = "Async Rust client for the Rex terminal multiplexer's control and data APIs."
 
 [dependencies]
 base64.workspace = true

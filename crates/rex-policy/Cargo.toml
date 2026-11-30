@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Scoped permissions, resource confinement, and JSONL audit logging for rex-mcp."
+description = "Scopes, presets, session ownership and audit logging for rex-mcp."
 
 [dependencies]
 serde.workspace = true

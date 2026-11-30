@@ -94,7 +94,7 @@ impl RexError {
         }
     }
 
-    /// Stable machine-readable tag matching `dmmulroy/rex-sdk` error names.
+    /// Stable machine-readable error tag.
     pub fn tag(&self) -> &'static str {
         match self {
             Self::Configuration(_) => "RexConfigurationError",

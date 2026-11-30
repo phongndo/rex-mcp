@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Dual-mode (Code Mode + Tools) and dual-transport (stdio + Streamable HTTP) rmcp v3.12 server for Rex."
+description = "MCP server for Rex over stdio and Streamable HTTP."
 
 [dependencies]
 anyhow.workspace = true

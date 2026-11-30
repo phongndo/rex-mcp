@@ -1,4 +1,4 @@
-//! Single-user OAuth 2.1 Authorization Server, T3-style pairing codes, and scoped Bearer tokens.
+//! Single-user OAuth 2.1 authorization server, pairing codes, and scoped bearer tokens.
 
 mod http_routes;
 pub mod outbound;

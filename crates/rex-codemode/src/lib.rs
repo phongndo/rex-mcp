@@ -1,5 +1,4 @@
-//! Embedded JavaScript / TypeScript Code Mode runtime backed by `djs-embed`
-//! (Earendil Works' `no_std` Rust JS/TS engine built for Pi's codemode).
+//! Embedded JavaScript and TypeScript Code Mode runtime, built on the `djs` engine.
 
 use std::future::Future;
 use std::pin::Pin;

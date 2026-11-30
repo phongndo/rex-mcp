@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Embedded JavaScript/TypeScript Code Mode sandbox powered by Earendil Works' djs engine."
+description = "Sandboxed JavaScript and TypeScript runtime for rex-mcp Code Mode."
 
 [dependencies]
 djs-embed.workspace = true
