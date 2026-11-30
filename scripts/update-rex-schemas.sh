@@ -7,16 +7,27 @@
 #   scripts/update-rex-schemas.sh -S z       # another host
 set -eu
 out="$(dirname "$0")/../crates/rex-mcp-server/schemas/rex-output-schemas.json"
-version=$(rex "$@" version | sed -n 's/^rex //p')
-revision=$(rex "$@" version | sed -n 's/^api: revision \([0-9]*\).*/\1/p')
-rex "$@" api call help.all | jq -S --arg version "$version" --argjson revision "$revision" '{
-  rex_version: $version,
-  api_revision: $revision,
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Each step is checked on its own: in a pipeline, sh only sees the last command's status.
+rex "$@" api call server.version > "$tmp/version.json"
+rex "$@" api call help.all > "$tmp/help.json"
+jq -S --slurpfile server "$tmp/version.json" '{
+  rex_version: $server[0].rex_version,
+  api_revision: $server[0].api_revision,
   methods: (
     [.methods[] | {key: .name, value: .output_schema}]
     + [.block_types[].methods[] | {key: .invoke.method, value: .output_schema}]
     | map(select(.value != null)) | from_entries
   )
-}' > "$out.tmp"
-mv "$out.tmp" "$out"
-echo "wrote $out (Rex $version, API revision $revision)"
+}' "$tmp/help.json" > "$tmp/schemas.json"
+
+# Never replace the snapshot with an empty or partial one.
+count=$(jq '.methods | length' "$tmp/schemas.json")
+if [ "$count" -lt 1 ] || ! jq -e '.rex_version and .api_revision' "$tmp/schemas.json" > /dev/null; then
+  echo "error: Rex returned no method schemas or no version; the snapshot is unchanged" >&2
+  exit 1
+fi
+mv "$tmp/schemas.json" "$out"
+echo "wrote $out: $count methods (Rex $(jq -r .rex_version "$out"), API revision $(jq -r .api_revision "$out"))"

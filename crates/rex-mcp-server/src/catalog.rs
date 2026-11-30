@@ -428,7 +428,11 @@ pub fn describe_operation(
     match op.kind {
         OperationKind::ControlMethod(method) => desc["rexMethod"] = json!(method),
         OperationKind::BlockMethod(method) => desc["rexBlockMethod"] = json!(method),
-        OperationKind::Composed => {}
+        OperationKind::Composed => {
+            if let Some(method) = result_method(op.name, op.kind) {
+                desc["rexMethod"] = json!(method);
+            }
+        }
     }
     desc
 }
