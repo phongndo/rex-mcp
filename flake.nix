@@ -1,108 +1,37 @@
 {
-  description = "rex-mcp: universal MCP server for the Rex terminal multiplexer";
+  description = "MCP server for the Rex terminal multiplexer";
 
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-  };
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, rust-overlay, ... }:
+    { self, nixpkgs }:
     let
+      inherit (nixpkgs) lib;
       systems = [
         "aarch64-darwin"
         "aarch64-linux"
         "x86_64-linux"
       ];
-
-      forAllSystems =
-        function:
-        nixpkgs.lib.genAttrs systems (
-          system:
-          let
-            pkgs = import nixpkgs {
-              inherit system;
-              overlays = [ (import rust-overlay) ];
-            };
-          in
-          function {
-            inherit pkgs;
-            rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          }
-        );
+      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      packages = forAllSystems (
-        { pkgs, rustToolchain }:
-        let
-          inherit (pkgs) lib;
-          workspace = (lib.importTOML ./Cargo.toml).workspace.package;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
-          };
-        in
-        rec {
-          rex-mcp = rustPlatform.buildRustPackage {
-            pname = "rex-mcp";
-            inherit (workspace) version;
+      overlays.default = final: _prev: {
+        rex-mcp = final.callPackage ./nix/package.nix { };
+      };
 
-            src = lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.unions [
-                ./Cargo.toml
-                ./Cargo.lock
-                ./LICENSE
-                ./crates
-              ];
-            };
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
-            cargoBuildFlags = [
-              "--package"
-              "rex-mcp"
-            ];
+      packages = forAllSystems (pkgs: rec {
+        rex-mcp = pkgs.callPackage ./nix/package.nix { };
+        default = rex-mcp;
+      });
 
-            meta = {
-              description = "Universal MCP server CLI for the Rex terminal multiplexer.";
-              homepage = workspace.repository;
-              license = lib.licenses.mit;
-              mainProgram = "rex-mcp";
-              platforms = lib.platforms.unix;
-            };
-          };
-          default = rex-mcp;
-        }
-      );
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.callPackage ./nix/shell.nix { };
+      });
 
-      formatter = forAllSystems (
-        { pkgs, ... }:
-        pkgs.writeShellApplication {
-          name = "format-flake";
-          runtimeInputs = [ pkgs.nixfmt ];
-          text = ''exec nixfmt "$PWD/flake.nix"'';
-        }
-      );
+      checks = forAllSystems (pkgs: {
+        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) rex-mcp;
+      });
 
-      devShells = forAllSystems (
-        { pkgs, rustToolchain }:
-        {
-          default = pkgs.mkShell {
-            packages = with pkgs; [
-              rustToolchain
-              cargo-audit
-              git
-              nixfmt
-              ripgrep
-            ];
-            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-          };
-        }
-      );
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
     };
 }

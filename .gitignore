@@ -4,3 +4,4 @@
 /result-*
 *.profraw
 .DS_Store
+/.direnv/
