@@ -61,7 +61,7 @@ pub enum RexError {
     TransferStalled { stall_ms: u64 },
     #[error("RexBlockClosed: block `{0}` closed")]
     BlockClosed(String),
-    #[error("RexTerminalExited: block `{block_id}` exited with code {exit_code:?}")]
+    #[error("RexTerminalExited: block `{block_id}` exited{}", exit_suffix(*.exit_code))]
     TerminalExited {
         block_id: String,
         exit_code: Option<i64>,
@@ -70,6 +70,10 @@ pub enum RexError {
     UnknownMark { mark_id: String, reason: String },
     #[error("RexHostNotFound: host `{0}` not found in Rex hosts list")]
     HostNotFound(String),
+}
+
+fn exit_suffix(code: Option<i64>) -> String {
+    code.map(|c| format!(" with code {c}")).unwrap_or_default()
 }
 
 impl RexError {

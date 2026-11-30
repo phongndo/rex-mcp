@@ -14,7 +14,9 @@ pub use config::{
     AmbientContext, REX_API_MAX_REVISION, REX_API_MIN_REVISION, RexClientInfo, RexConfig,
     RexEndpoint, default_socket_path, default_socket_path_for, parse_server_address,
 };
-pub use control::{CONTROL_SUBPROTOCOL, RexControl, RexEventMessage, RexEventView, RexWelcomeInfo};
+pub use control::{
+    CONTROL_SUBPROTOCOL, Disconnected, RexControl, RexEventMessage, RexEventView, RexWelcomeInfo,
+};
 pub use data::{
     DATA_SUBPROTOCOL_BYTES, DATA_SUBPROTOCOL_TERMINAL, DEFAULT_TRANSFER_STALL_TIMEOUT, DataWelcome,
     RexByteDownload, TerminalActivity, TerminalStreamParser, classify_download_close,

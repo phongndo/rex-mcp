@@ -619,7 +619,10 @@ impl RexHostClient {
         timeout: Duration,
     ) -> Result<Option<i64>, RexError> {
         let mut events = self.control.subscribe_events();
-        self.control.ensure_attached(session_id).await?;
+        // Events arrive on the control connection that holds the attachment, so watch that one:
+        // a dropped connection would otherwise look like a timeout.
+        let disconnected = self.control.attach_watch(session_id).await?.wait();
+        tokio::pin!(disconnected);
         if let Some(code) = self.last_exit(session_id, block_id).await? {
             return Ok(Some(code));
         }
@@ -632,7 +635,16 @@ impl RexHostClient {
             if now >= deadline {
                 return Ok(None);
             }
-            match tokio::time::timeout(deadline - now, events.recv()).await {
+            let event = tokio::select! {
+                biased;
+                event = tokio::time::timeout(deadline - now, events.recv()) => event,
+                () = &mut disconnected => {
+                    return Err(RexError::ConnectionLost(format!(
+                        "control connection dropped while waiting for block `{block_id}` to exit"
+                    )));
+                }
+            };
+            match event {
                 Err(_) => return Ok(None),
                 Ok(Err(_)) => {
                     if let Some(code) = self.last_exit(session_id, block_id).await? {
@@ -642,6 +654,9 @@ impl RexHostClient {
                 Ok(Ok(ev)) => {
                     if let Some(code) = extract_child_exit(&ev, session_id, block_id) {
                         return Ok(Some(code));
+                    }
+                    if is_block_closed(&ev, session_id, block_id) {
+                        return Err(RexError::BlockClosed(block_id.to_owned()));
                     }
                 }
             }
@@ -657,11 +672,12 @@ impl RexHostClient {
         timeout: Duration,
     ) -> Result<Option<RexEventMessage>, RexError> {
         let mut events = self.control.subscribe_events();
-        if let Some(sid) = session_id {
-            self.control.ensure_attached(sid).await?;
-        } else {
-            let _ = self.control.connect().await?;
+        let disconnected = match session_id {
+            Some(sid) => self.control.attach_watch(sid).await?,
+            None => self.control.connect_watch().await?,
         }
+        .wait();
+        tokio::pin!(disconnected);
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| RexError::InvalidInput("wait deadline out of range".into()))?;
@@ -670,7 +686,16 @@ impl RexHostClient {
             if now >= deadline {
                 return Ok(None);
             }
-            match tokio::time::timeout(deadline - now, events.recv()).await {
+            let event = tokio::select! {
+                biased;
+                event = tokio::time::timeout(deadline - now, events.recv()) => event,
+                () = &mut disconnected => {
+                    return Err(RexError::ConnectionLost(
+                        "control connection dropped while waiting for an event".to_owned(),
+                    ));
+                }
+            };
+            match event {
                 Err(_) => return Ok(None),
                 Ok(Err(_)) => {
                     return Err(RexError::ConnectionLost(
@@ -952,6 +977,14 @@ fn extract_child_exit(ev: &RexEventMessage, session_id: &str, block_id: &str) ->
     } else {
         None
     }
+}
+
+fn is_block_closed(ev: &RexEventMessage, session_id: &str, block_id: &str) -> bool {
+    ev.view().is_some_and(|event| {
+        event.name == "block_closed"
+            && event.session_id.is_none_or(|sid| sid == session_id)
+            && event.block_id == Some(block_id)
+    })
 }
 
 fn event_matches(

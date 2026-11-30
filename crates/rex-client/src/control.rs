@@ -163,6 +163,18 @@ struct ActiveConnection {
     welcome: RexWelcomeInfo,
 }
 
+/// Resolves when one particular control connection closes, even if `RexControl` later dials a
+/// replacement. Waits use it to tell a lost event feed from a quiet one.
+pub struct Disconnected(Option<mpsc::Sender<String>>);
+
+impl Disconnected {
+    pub async fn wait(self) {
+        if let Some(tx) = self.0 {
+            tx.closed().await;
+        }
+    }
+}
+
 /// Persistent, lazily dialed `/api/control` connection with auto-attachment and event broadcast.
 #[derive(Clone)]
 pub struct RexControl {
@@ -262,6 +274,38 @@ impl RexControl {
             active.attached.lock().await.insert(session_id.to_owned());
         }
         Ok(())
+    }
+
+    async fn current_sender(&self) -> Option<mpsc::Sender<String>> {
+        self.conn.lock().await.as_ref().map(|c| c.tx.clone())
+    }
+
+    /// Connects and returns a watch on the connection that will deliver events.
+    pub async fn connect_watch(&self) -> Result<Disconnected, RexError> {
+        let _ = self.connect().await?;
+        match self.current_sender().await {
+            Some(tx) if !tx.is_closed() => Ok(Disconnected(Some(tx))),
+            _ => Err(RexError::ConnectionLost(
+                "control connection closed while connecting".to_owned(),
+            )),
+        }
+    }
+
+    /// Attaches to `session_id` and returns a watch on the connection that holds the attachment.
+    /// Fails if that connection was replaced while attaching, since its events would be lost.
+    pub async fn attach_watch(&self, session_id: &str) -> Result<Disconnected, RexError> {
+        let _ = self.connect().await?;
+        let before = self.current_sender().await;
+        self.ensure_attached(session_id).await?;
+        let after = self.current_sender().await;
+        match (before, after) {
+            (Some(before), Some(after)) if before.same_channel(&after) && !after.is_closed() => {
+                Ok(Disconnected(Some(after)))
+            }
+            _ => Err(RexError::ConnectionLost(
+                "control connection changed while attaching".to_owned(),
+            )),
+        }
     }
 
     /// Returns the sequence of the snapshot, and labels for session policy checks.
