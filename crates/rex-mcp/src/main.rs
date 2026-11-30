@@ -1,4 +1,5 @@
 mod install;
+mod setup;
 mod tailscale;
 
 use std::collections::BTreeSet;
@@ -21,18 +22,26 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use crate::install::{
-    InstallMode, InstallOptions, InstallTarget, apply_plans, plan_installs, resolve_home_dir,
+    InstallEnv, InstallMode, InstallOptions, InstallTarget, apply_plans, plan_installs,
+    resolve_bin_path,
 };
 use crate::tailscale::{
     TailscaleExposure, TailscaleGuard, discover_dns_name, format_tailscale_url,
     print_connection_guide,
 };
 
+const SETUP_AFTER_HELP: &str = "\
+Examples:
+  rex-mcp setup                      Configure every agent found, after asking
+  rex-mcp setup --target claude,codex --yes
+  rex-mcp setup --dry-run            Show the config each agent would get
+  rex-mcp setup --remove             Remove rex-mcp from every agent";
+
 #[derive(Parser)]
 #[command(
     name = "rex-mcp",
     version,
-    about = "Universal MCP server for Rex with embedded djs Code Mode, OAuth 2.1, and scoped permissions"
+    about = "MCP server for the Rex terminal multiplexer"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -56,55 +65,82 @@ impl From<ModeArg> for ExposureMode {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run as a local stdio MCP server (for Claude Code, Codex, OpenCode, Pi, agy, fx, Zed, etc.)
-    Stdio {
-        #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
-        mode: ModeArg,
-        /// Permission preset for the local stdio session (readonly, sandboxed, operator, full)
+    /// Add rex-mcp to the AI agents on this machine
+    #[command(after_help = SETUP_AFTER_HELP)]
+    Setup {
+        /// Agents to configure, comma-separated [default: every agent found]
+        #[arg(long = "target", short, value_enum, value_delimiter = ',')]
+        targets: Vec<InstallTarget>,
+        /// Apply the changes without asking
+        #[arg(long, short)]
+        yes: bool,
+        /// Show the changes without applying them
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+        /// Remove rex-mcp from the agents instead
+        #[arg(long)]
+        remove: bool,
+        /// Tool mode; `auto` picks the right one for each agent
+        #[arg(long, value_enum, default_value_t = InstallMode::Auto)]
+        mode: InstallMode,
+        /// Permission preset: readonly, sandboxed, operator or full
         #[arg(long, default_value = "full")]
         preset: String,
-        /// Explicit Rex server address (socket path or URL); defaults to REX_SERVER / local socket
+        /// Command agents run to start rex-mcp [default: the rex-mcp on PATH]
+        #[arg(long)]
+        bin_path: Option<String>,
+    },
+    /// Run an MCP server over stdio for a local agent
+    Stdio {
+        /// codemode exposes rex_search, rex_describe and rex_execute; tools exposes every operation
+        #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
+        mode: ModeArg,
+        /// Permission preset: readonly, sandboxed, operator or full
+        #[arg(long, default_value = "full")]
+        preset: String,
+        /// Rex server address (socket path or URL) [default: $REX_SERVER or the local socket]
         #[arg(long)]
         server: Option<String>,
-        /// Optional append-only JSONL audit log path
+        /// Append every permission decision to this JSON Lines file
         #[arg(long)]
         audit_log: Option<PathBuf>,
-        /// Turn calls the preset denies into approval requests (decide with `rex-mcp approvals`)
+        /// Ask for approval instead of denying calls outside the preset
         #[arg(long)]
         approvals: bool,
-        /// Auth state file that holds approval requests
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
-    /// Run as an authenticated Streamable HTTP + OAuth 2.1 MCP server (for Grok Bot, Dots, Muse, etc.)
+    /// Run an authenticated MCP server over HTTP for remote agents
     Serve {
-        /// Loopback bind address (never bind 0.0.0.0 without TLS + reverse proxy)
+        /// Address to listen on; keep it on loopback and put TLS in front
         #[arg(long, default_value = "127.0.0.1:7298")]
         bind: SocketAddr,
-        /// Public HTTPS base URL advertised in OAuth 2.1 metadata (auto-detected with --tailscale-serve/funnel)
+        /// Public HTTPS URL clients use to reach the server (set automatically with Tailscale)
         #[arg(long)]
         public_url: Option<String>,
-        /// Expose privately over your Tailscale tailnet via `tailscale serve` and tear down on exit
+        /// Publish on your tailnet with Tailscale Serve while the server runs
         #[arg(long, conflicts_with = "tailscale_funnel")]
         tailscale_serve: bool,
-        /// Expose publicly on the internet via `tailscale funnel` (for Dots, Muse, Claude Web) and tear down on exit
+        /// Publish on the public internet with Tailscale Funnel while the server runs
         #[arg(long, conflicts_with = "tailscale_serve")]
         tailscale_funnel: bool,
-        /// External HTTPS port for Tailscale Serve/Funnel (Funnel allows 443, 8443, or 10000)
+        /// HTTPS port for Tailscale (Funnel allows 443, 8443 or 10000)
         #[arg(long, default_value_t = 443)]
         tailscale_port: u16,
-        /// Comma-separated private webhook hosts. Use http://hostname to opt into plaintext.
+        /// Private hosts webhooks may reach, comma-separated; prefix with http:// to allow plain HTTP
         #[arg(long, value_delimiter = ',')]
         webhook_allow_hosts: Vec<String>,
+        /// codemode exposes rex_search, rex_describe and rex_execute; tools exposes every operation
         #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
         mode: ModeArg,
-        /// Explicit Rex server address
+        /// Rex server address (socket path or URL) [default: $REX_SERVER or the local socket]
         #[arg(long)]
         server: Option<String>,
-        /// Auth state file path (0600)
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
-        /// Optional append-only JSONL audit log path
+        /// Append every permission decision to this JSON Lines file
         #[arg(long)]
         audit_log: Option<PathBuf>,
     },
@@ -115,100 +151,104 @@ enum Command {
         port: u16,
         target: String,
     },
-    /// Generate or write MCP config snippets for local harnesses (dry-run by default; pass --write to apply)
+    /// Older form of `setup` for one agent (previews unless --write)
+    #[command(hide = true)]
     Install {
-        /// Harness config to target
+        /// Agent to configure
         #[arg(long, value_enum)]
         target: InstallTarget,
-        /// Tool exposure mode (`auto` picks `tools` for Codex/OpenCode/Pi and `codemode` for all others)
+        /// Tool mode; `auto` picks the right one for each agent
         #[arg(long, value_enum, default_value_t = InstallMode::Auto)]
         mode: InstallMode,
-        /// Local stdio permission preset (readonly, sandboxed, operator, full)
+        /// Permission preset: readonly, sandboxed, operator or full
         #[arg(long, default_value = "full")]
         preset: String,
-        /// Binary path written to harness config (defaults to `rex-mcp` on PATH)
-        #[arg(long, default_value = "rex-mcp")]
-        bin_path: String,
-        /// Atomically write merged config files instead of previewing
+        /// Command the agent runs to start rex-mcp [default: the rex-mcp on PATH]
+        #[arg(long)]
+        bin_path: Option<String>,
+        /// Write the configuration instead of printing it
         #[arg(long)]
         write: bool,
     },
-    /// Generate a 10-minute one-time pairing code for OAuth 2.1 browser consent (T3-style)
+    /// Create a one-time code that lets a remote agent connect
     Pair {
-        /// Maximum preset the paired client may receive (readonly, sandboxed, operator, full)
+        /// Most access the client can be granted: readonly, sandboxed, operator or full
         #[arg(long, default_value = "sandboxed")]
         preset: String,
-        /// Optional label for this pairing grant
+        /// Name shown for the client in `auth token list`
         #[arg(long)]
         label: Option<String>,
-        /// Comma-separated allowed Rex host labels, or "*" (defaults to preset's host rule)
+        /// Rex hosts the client may use, comma-separated, or "*" [default: the preset's]
         #[arg(long)]
         hosts: Option<String>,
-        /// Pairing code lifetime in seconds
+        /// Seconds until the code expires
         #[arg(long, default_value_t = 600)]
         ttl_secs: u64,
-        /// Let the paired client ask you to approve calls outside its grant
+        /// Ask for approval instead of denying calls outside the grant
         #[arg(long)]
         approvals: bool,
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
-    /// Manage scoped Bearer tokens and OAuth sessions
+    /// Manage bearer tokens and OAuth grants
     Auth {
         #[command(subcommand)]
         action: AuthCommand,
     },
-    /// One command for remote agents: serve over Tailscale, print the MCP URL (and a QR code of
-    /// it), and issue a pairing code
+    /// Serve over Tailscale and print the URL and a pairing code for a remote agent
     Connect {
-        /// Publish on the public internet with Tailscale Funnel instead of only your tailnet
+        /// Publish on the public internet with Tailscale Funnel, not just your tailnet
         #[arg(long)]
         funnel: bool,
-        /// Loopback bind address
+        /// Address to listen on
         #[arg(long, default_value = "127.0.0.1:7298")]
         bind: SocketAddr,
-        /// External HTTPS port for Tailscale Serve/Funnel (Funnel allows 443, 8443, or 10000)
+        /// HTTPS port for Tailscale (Funnel allows 443, 8443 or 10000)
         #[arg(long, default_value_t = 443)]
         tailscale_port: u16,
-        /// Maximum preset the paired client may receive (readonly, sandboxed, operator, full)
+        /// Most access the client can be granted: readonly, sandboxed, operator or full
         #[arg(long, default_value = "sandboxed")]
         preset: String,
-        /// Optional label for the pairing grant
+        /// Name shown for the client in `auth token list`
         #[arg(long)]
         label: Option<String>,
-        /// Comma-separated allowed Rex host labels, or "*" (defaults to preset's host rule)
+        /// Rex hosts the client may use, comma-separated, or "*" [default: the preset's]
         #[arg(long)]
         hosts: Option<String>,
-        /// Deny calls outside the grant outright instead of asking you to approve them
+        /// Deny calls outside the grant instead of asking for approval
         #[arg(long)]
         no_approvals: bool,
         /// Don't draw a QR code of the MCP URL
         #[arg(long)]
         no_qr: bool,
-        /// Comma-separated private webhook hosts. Use http://hostname to opt into plaintext.
+        /// Private hosts webhooks may reach, comma-separated; prefix with http:// to allow plain HTTP
         #[arg(long, value_delimiter = ',')]
         webhook_allow_hosts: Vec<String>,
+        /// codemode exposes rex_search, rex_describe and rex_execute; tools exposes every operation
         #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
         mode: ModeArg,
-        /// Explicit Rex server address
+        /// Rex server address (socket path or URL) [default: $REX_SERVER or the local socket]
         #[arg(long)]
         server: Option<String>,
-        /// Auth state file path (0600)
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
-        /// Optional append-only JSONL audit log path
+        /// Append every permission decision to this JSON Lines file
         #[arg(long)]
         audit_log: Option<PathBuf>,
     },
-    /// Review and decide calls that grants asked you to approve
+    /// Review calls that clients asked you to approve
     Approvals {
         #[command(subcommand)]
         action: ApprovalsCommand,
     },
-    /// Verify Rex socket connectivity, API revision negotiation, hosts, and ambient context
+    /// Check the connection to Rex and the auth store
     Doctor {
+        /// Rex server address (socket path or URL) [default: $REX_SERVER or the local socket]
         #[arg(long)]
         server: Option<String>,
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
@@ -216,25 +256,31 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ApprovalsCommand {
-    /// List pending approval requests (with --all, also decided ones from the last day)
+    /// List pending approval requests
     List {
+        /// Also show requests decided in the last day
         #[arg(long)]
         all: bool,
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
-    /// Approve a request: the waiting agent's call then runs exactly once
+    /// Approve a request; the agent's call runs once
     Approve {
+        /// Request ID from `approvals list`
         id: String,
-        /// Also let this grant use the call's session from now on (until the server restarts)
+        /// Also let the client use that session until the server restarts
         #[arg(long)]
         remember: bool,
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
     /// Deny a request
     Deny {
+        /// Request ID from `approvals list`
         id: String,
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
@@ -242,6 +288,7 @@ enum ApprovalsCommand {
 
 #[derive(Subcommand)]
 enum AuthCommand {
+    /// Create, list and revoke credentials
     Token {
         #[command(subcommand)]
         action: TokenCommand,
@@ -250,35 +297,41 @@ enum AuthCommand {
 
 #[derive(Subcommand)]
 enum TokenCommand {
-    /// Mint a scoped Bearer token (plaintext printed once)
+    /// Create a bearer token (printed once)
     Create {
+        /// Name shown for the token in `auth token list`
         #[arg(long)]
         label: String,
+        /// Permission preset: readonly, sandboxed, operator or full
         #[arg(long, default_value = "sandboxed")]
         preset: String,
-        /// Comma-separated allowed Rex host labels, or "*"
+        /// Rex hosts the token may use, comma-separated, or "*" [default: the preset's]
         #[arg(long)]
         hosts: Option<String>,
-        /// Optional RFC 8707 audience URL (e.g. https://box.tailnet.ts.net/mcp)
+        /// Only accept the token at this MCP URL
         #[arg(long)]
         audience: Option<String>,
-        /// Token lifetime in days (0 = no expiration)
+        /// Days until the token expires; 0 never expires
         #[arg(long, default_value_t = 30)]
         ttl_days: u64,
-        /// Let the token's holder ask you to approve calls outside its grant
+        /// Ask for approval instead of denying calls outside the grant
         #[arg(long)]
         approvals: bool,
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
-    /// List issued tokens and OAuth grants
+    /// List bearer tokens and OAuth grants
     List {
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
-    /// Revoke a token or OAuth session by ID
+    /// Revoke a token or OAuth grant
     Revoke {
+        /// Token or grant ID from `auth token list`
         id: String,
+        /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
     },
@@ -454,10 +507,8 @@ fn print_connect_guide(
         }
     }
     eprintln!();
-    eprintln!(
-        "  1. In your agent (ChatGPT, Claude, Dots, Muse...), add a custom MCP connector with the URL above."
-    );
-    eprintln!("  2. When the browser opens the Rex MCP consent page, enter the pairing code.");
+    eprintln!("  1. In your agent, add a custom MCP connector with the URL above.");
+    eprintln!("  2. When the consent page opens, enter the pairing code.");
     if approvals {
         eprintln!(
             "  3. Calls outside the grant wait for you: `rex-mcp approvals list`, then `rex-mcp approvals approve <id>`."
@@ -653,6 +704,26 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             tailscale::run_route_worker(exposure, port, &target).await?;
         }
+        Command::Setup {
+            targets,
+            yes,
+            dry_run,
+            remove,
+            mode,
+            preset,
+            bin_path,
+        } => {
+            let (preset_val, _) = parse_policy(&preset, None)?;
+            setup::run(setup::SetupArgs {
+                targets,
+                yes,
+                dry_run,
+                remove,
+                mode,
+                preset: preset_val.as_str().to_owned(),
+                bin_path,
+            })?;
+        }
         Command::Install {
             target,
             mode,
@@ -661,23 +732,14 @@ async fn run(cli: Cli) -> Result<()> {
             write,
         } => {
             let (preset_val, _) = parse_policy(&preset, None)?;
-            let home_dir = resolve_home_dir()?;
-            let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|dir| dir.is_absolute())
-                .unwrap_or_else(|| home_dir.join(".config"));
-            let codex_dir = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| home_dir.join(".codex"));
+            let env = InstallEnv::from_process()?;
+            let bin_path = bin_path.unwrap_or_else(|| resolve_bin_path(&env).0);
             let opts = InstallOptions {
                 target,
                 mode,
                 preset: preset_val.as_str().to_owned(),
                 bin_path,
-                home_dir,
-                config_dir,
-                codex_dir,
+                env,
             };
             let plans = plan_installs(&opts)?;
             if plans.is_empty() {

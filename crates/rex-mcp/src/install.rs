@@ -11,26 +11,265 @@ use jsonc_parser::cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+/// An agent whose MCP configuration rex-mcp can edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum InstallTarget {
     Claude,
+    ClaudeDesktop,
     Codex,
+    Cursor,
+    Copilot,
+    Gemini,
+    Agy,
     Opencode,
     Pi,
-    Agy,
     Fx,
-    Copilot,
     Zed,
+    Amp,
     Muse,
     All,
 }
 
+pub const SINGLE_TARGETS: [InstallTarget; 13] = [
+    InstallTarget::Claude,
+    InstallTarget::ClaudeDesktop,
+    InstallTarget::Codex,
+    InstallTarget::Cursor,
+    InstallTarget::Copilot,
+    InstallTarget::Gemini,
+    InstallTarget::Agy,
+    InstallTarget::Opencode,
+    InstallTarget::Pi,
+    InstallTarget::Fx,
+    InstallTarget::Zed,
+    InstallTarget::Amp,
+    InstallTarget::Muse,
+];
+
+impl InstallTarget {
+    /// The agent's name as people know it.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Codex => "Codex",
+            Self::Cursor => "Cursor",
+            Self::Copilot => "GitHub Copilot",
+            Self::Gemini => "Gemini CLI",
+            Self::Agy => "Antigravity",
+            Self::Opencode => "OpenCode",
+            Self::Pi => "Pi",
+            Self::Fx => "fx",
+            Self::Zed => "Zed",
+            Self::Amp => "Amp",
+            Self::Muse => "Muse Code",
+            Self::All => "all agents",
+        }
+    }
+
+    /// The `--target` value.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Copilot => "copilot",
+            Self::Gemini => "gemini",
+            Self::Agy => "agy",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+            Self::Fx => "fx",
+            Self::Zed => "zed",
+            Self::Amp => "amp",
+            Self::Muse => "muse",
+            Self::All => "all",
+        }
+    }
+
+    /// Apps usually opened from the Dock or a launcher, which never see a Rex pane's environment.
+    pub fn is_gui(self) -> bool {
+        matches!(self, Self::ClaudeDesktop | Self::Cursor | Self::Zed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum InstallMode {
-    /// Picks `tools` for harnesses with native Code Mode (Codex, OpenCode, Pi) and `codemode` for all others.
+    /// Picks `tools` for agents that run their own Code Mode and `codemode` for the rest.
     Auto,
     Codemode,
     Tools,
+}
+
+/// Where each agent keeps its configuration, resolved from the environment once.
+#[derive(Clone, Debug)]
+pub struct InstallEnv {
+    pub home: PathBuf,
+    /// `$XDG_CONFIG_HOME`, or `~/.config`.
+    pub config_dir: PathBuf,
+    pub macos: bool,
+    pub claude_dir: Option<PathBuf>,
+    pub codex_dir: PathBuf,
+    pub copilot_dir: PathBuf,
+    pub pi_dir: PathBuf,
+    /// Directories searched for agent executables.
+    pub path: Vec<PathBuf>,
+}
+
+impl InstallEnv {
+    pub fn from_process() -> Result<Self> {
+        let home = resolve_home_dir()?;
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+        };
+        let mut env = Self::for_home(&home);
+        if let Some(dir) = var("XDG_CONFIG_HOME") {
+            env.config_dir = dir;
+        }
+        env.claude_dir = var("CLAUDE_CONFIG_DIR");
+        if let Some(dir) = var("CODEX_HOME") {
+            env.codex_dir = dir;
+        }
+        if let Some(dir) = var("COPILOT_HOME") {
+            env.copilot_dir = dir;
+        }
+        if let Some(dir) = var("PI_CODING_AGENT_DIR") {
+            env.pi_dir = dir;
+        }
+        env.path = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        Ok(env)
+    }
+
+    /// Defaults for a home directory, ignoring the process environment.
+    pub fn for_home(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            config_dir: home.join(".config"),
+            macos: cfg!(target_os = "macos"),
+            claude_dir: None,
+            codex_dir: home.join(".codex"),
+            copilot_dir: home.join(".copilot"),
+            pi_dir: home.join(".pi/agent"),
+            path: Vec::new(),
+        }
+    }
+
+    fn on_path(&self, program: &str) -> bool {
+        self.path.iter().any(|dir| {
+            fs::metadata(dir.join(program))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    }
+
+    /// Whether the agent appears to be installed, from its executable or its config directory.
+    pub fn detects(&self, target: InstallTarget) -> bool {
+        let exists = |path: PathBuf| path.exists();
+        match target {
+            InstallTarget::Claude => {
+                self.on_path("claude")
+                    || exists(self.claude_json())
+                    || exists(self.home.join(".claude"))
+            }
+            InstallTarget::ClaudeDesktop => {
+                exists(self.claude_desktop_config().with_file_name(""))
+                    || (self.macos && exists(PathBuf::from("/Applications/Claude.app")))
+            }
+            InstallTarget::Codex => self.on_path("codex") || exists(self.codex_dir.clone()),
+            InstallTarget::Cursor => {
+                self.on_path("cursor")
+                    || self.on_path("cursor-agent")
+                    || exists(self.home.join(".cursor"))
+                    || (self.macos && exists(PathBuf::from("/Applications/Cursor.app")))
+            }
+            InstallTarget::Copilot => self.on_path("copilot") || exists(self.copilot_dir.clone()),
+            InstallTarget::Gemini => {
+                self.on_path("gemini") || exists(self.home.join(".gemini/settings.json"))
+            }
+            InstallTarget::Agy => {
+                self.on_path("agy")
+                    || exists(self.home.join(".gemini/config"))
+                    || exists(self.home.join(".gemini/antigravity"))
+            }
+            InstallTarget::Opencode => {
+                self.on_path("opencode") || exists(self.config_dir.join("opencode"))
+            }
+            // `pi` and `fx` are common names for unrelated programs, so only their
+            // config directories count.
+            InstallTarget::Pi => exists(self.pi_dir.clone()),
+            InstallTarget::Fx => exists(self.home.join(".fx")),
+            // On Linux, `zed` is also the ZFS event daemon and `amp` a text editor, so only
+            // macOS trusts those executables.
+            InstallTarget::Zed => {
+                (self.macos && self.on_path("zed"))
+                    || exists(self.zed_settings().with_file_name(""))
+                    || (self.macos && exists(PathBuf::from("/Applications/Zed.app")))
+            }
+            InstallTarget::Amp => {
+                (self.macos && self.on_path("amp")) || exists(self.config_dir.join("amp"))
+            }
+            InstallTarget::Muse => self.on_path("muse") || exists(self.config_dir.join("muse")),
+            InstallTarget::All => false,
+        }
+    }
+
+    fn claude_json(&self) -> PathBuf {
+        match &self.claude_dir {
+            Some(dir) => dir.join(".claude.json"),
+            None => self.home.join(".claude.json"),
+        }
+    }
+
+    fn claude_desktop_config(&self) -> PathBuf {
+        if self.macos {
+            self.home
+                .join("Library/Application Support/Claude/claude_desktop_config.json")
+        } else {
+            self.config_dir.join("Claude/claude_desktop_config.json")
+        }
+    }
+
+    fn zed_settings(&self) -> PathBuf {
+        // Zed ignores XDG_CONFIG_HOME on macOS.
+        if self.macos {
+            self.home.join(".config/zed/settings.json")
+        } else {
+            self.config_dir.join("zed/settings.json")
+        }
+    }
+
+    /// Picks `<dir>/<name>.json`, or the `.jsonc` file when that is the one that exists.
+    fn json_or_jsonc(dir: &Path, name: &str, prefer_jsonc: bool) -> Result<PathBuf> {
+        let json = dir.join(format!("{name}.json"));
+        let jsonc = dir.join(format!("{name}.jsonc"));
+        Ok(match (json.try_exists()?, jsonc.try_exists()?) {
+            (true, false) => json,
+            (false, true) => jsonc,
+            _ if prefer_jsonc => jsonc,
+            _ => json,
+        })
+    }
+
+    /// Whether Codex has its experimental Code Mode turned on.
+    fn codex_code_mode(&self) -> bool {
+        let Ok(text) = fs::read_to_string(self.codex_dir.join("config.toml")) else {
+            return false;
+        };
+        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+            return false;
+        };
+        let Some(feature) = doc.get("features").and_then(|f| f.get("code_mode")) else {
+            return false;
+        };
+        feature.as_bool().unwrap_or(false)
+            || feature
+                .get("enabled")
+                .and_then(|e| e.as_bool())
+                .unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -39,32 +278,29 @@ pub struct InstallOptions {
     pub mode: InstallMode,
     pub preset: String,
     pub bin_path: String,
-    pub home_dir: PathBuf,
-    pub config_dir: PathBuf,
-    pub codex_dir: PathBuf,
+    pub env: InstallEnv,
+}
+
+/// What applying a plan does to the agent's configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Add,
+    Update,
+    Remove,
+    Unchanged,
 }
 
 #[derive(Clone, Debug)]
 pub struct PlannedInstall {
+    pub target: InstallTarget,
     pub harness: &'static str,
     pub path: PathBuf,
     pub resolved_mode: &'static str,
     pub updated_content: String,
     pub snippet: String,
+    pub change: Change,
     original_digest: Option<[u8; 32]>,
 }
-
-const SINGLE_TARGETS: [InstallTarget; 9] = [
-    InstallTarget::Claude,
-    InstallTarget::Codex,
-    InstallTarget::Opencode,
-    InstallTarget::Pi,
-    InstallTarget::Agy,
-    InstallTarget::Fx,
-    InstallTarget::Copilot,
-    InstallTarget::Zed,
-    InstallTarget::Muse,
-];
 
 pub fn resolve_home_dir() -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
@@ -76,13 +312,80 @@ pub fn resolve_home_dir() -> Result<PathBuf> {
     bail!("could not determine home directory (HOME/USERPROFILE unset)")
 }
 
-pub fn resolve_mode_for(target: InstallTarget, requested: InstallMode) -> &'static str {
+/// The `rex-mcp` path to write into agent configs, and a warning when it is likely to move.
+///
+/// Apps opened from the Dock don't search the shell's `PATH`, so configs get an absolute
+/// path. The first `rex-mcp` on `PATH` is used without resolving symlinks, so Homebrew and
+/// Nix profile links survive upgrades. A versioned install directory is swapped for the
+/// package manager's stable link when one exists.
+pub fn resolve_bin_path(env: &InstallEnv) -> (String, Option<String>) {
+    let on_path = env
+        .path
+        .iter()
+        .map(|dir| dir.join("rex-mcp"))
+        .find(|path| is_executable(path));
+    let Some(path) = on_path.or_else(|| std::env::current_exe().ok()) else {
+        return ("rex-mcp".to_owned(), None);
+    };
+    let path = stable_link(&path, env).unwrap_or(path);
+    let text = path.to_string_lossy().into_owned();
+    let unstable = [
+        ("/nix/store/", "a Nix store path"),
+        ("/target/debug/", "a Cargo build directory"),
+        ("/target/release/", "a Cargo build directory"),
+        ("/mise/installs/", "a versioned mise install"),
+        ("/Cellar/", "a versioned Homebrew install"),
+    ];
+    let warning = unstable
+        .iter()
+        .find(|(part, _)| text.contains(part))
+        .map(|(_, what)| {
+            format!(
+                "{text} is {what} and may move when rex-mcp is upgraded. \
+                 Put rex-mcp on PATH, or pass --bin-path."
+            )
+        });
+    (text, warning)
+}
+
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// The link a package manager keeps pointing at its current version of `path`.
+fn stable_link(path: &Path, env: &InstallEnv) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let candidates: Vec<PathBuf> = if let Some((prefix, _)) = text.split_once("/mise/installs/") {
+        vec![PathBuf::from(format!("{prefix}/mise/shims/rex-mcp"))]
+    } else if let Some((prefix, _)) = text.split_once("/Cellar/") {
+        vec![PathBuf::from(format!("{prefix}/bin/rex-mcp"))]
+    } else if text.starts_with("/nix/store/") {
+        let user = std::env::var("USER").unwrap_or_default();
+        vec![
+            env.home.join(".nix-profile/bin/rex-mcp"),
+            env.home.join(".local/state/nix/profile/bin/rex-mcp"),
+            PathBuf::from(format!("/etc/profiles/per-user/{user}/bin/rex-mcp")),
+            PathBuf::from("/run/current-system/sw/bin/rex-mcp"),
+        ]
+    } else {
+        return None;
+    };
+    candidates.into_iter().find(|link| is_executable(link))
+}
+
+pub fn resolve_mode_for(
+    target: InstallTarget,
+    requested: InstallMode,
+    env: &InstallEnv,
+) -> &'static str {
     match requested {
         InstallMode::Codemode => "codemode",
         InstallMode::Tools => "tools",
         InstallMode::Auto => match target {
-            // Harnesses with native Code Mode / progressive tool execution benefit from direct tools.
-            InstallTarget::Codex | InstallTarget::Opencode | InstallTarget::Pi => "tools",
+            // These agents wrap MCP tools in their own Code Mode.
+            InstallTarget::Opencode | InstallTarget::Pi => "tools",
+            // Codex's Code Mode is experimental and off unless enabled.
+            InstallTarget::Codex if env.codex_code_mode() => "tools",
             _ => "codemode",
         },
     }
@@ -101,18 +404,250 @@ fn build_stdio_args(mode: &str, preset: &str) -> Vec<String> {
     args
 }
 
-pub fn plan_installs(opts: &InstallOptions) -> Result<Vec<PlannedInstall>> {
-    let targets: Vec<InstallTarget> = if opts.target == InstallTarget::All {
+fn expand(target: InstallTarget) -> Vec<InstallTarget> {
+    if target == InstallTarget::All {
         SINGLE_TARGETS.to_vec()
     } else {
-        vec![opts.target]
-    };
+        vec![target]
+    }
+}
 
-    let mut plans = Vec::with_capacity(targets.len());
-    for t in targets {
-        plans.push(plan_single(t, opts)?);
+pub fn plan_installs(opts: &InstallOptions) -> Result<Vec<PlannedInstall>> {
+    expand(opts.target)
+        .into_iter()
+        .map(|target| plan_single(target, opts))
+        .collect()
+}
+
+/// Plans removing rex-mcp from each target. Targets without an entry are left out.
+pub fn plan_removals(opts: &InstallOptions) -> Result<Vec<PlannedInstall>> {
+    let mut plans = Vec::new();
+    for target in expand(opts.target) {
+        if let Some(plan) = plan_remove(target, opts)? {
+            plans.push(plan);
+        }
     }
     Ok(plans)
+}
+
+/// `REX_*` passed through by name for agents that start servers with a cleared environment.
+fn env_passthrough(style: fn(&str) -> String) -> Value {
+    let mut env = serde_json::Map::new();
+    for name in ["REX_BLOCK", "REX_SESSION", "REX_SERVER"] {
+        env.insert(name.to_owned(), Value::String(style(name)));
+    }
+    Value::Object(env)
+}
+
+fn shell_default(name: &str) -> String {
+    format!("${{{name}:-}}")
+}
+
+fn braced(name: &str) -> String {
+    format!("${{{name}}}")
+}
+
+fn cursor_env(name: &str) -> String {
+    format!("${{env:{name}}}")
+}
+
+/// Where a target keeps the entry, as a JSON object path below the file's root.
+struct JsonTarget {
+    harness: &'static str,
+    path: PathBuf,
+    container: &'static [&'static str],
+}
+
+fn json_target(target: InstallTarget, env: &InstallEnv) -> Result<Option<JsonTarget>> {
+    let (harness, path, container): (_, _, &'static [&'static str]) = match target {
+        InstallTarget::Claude => ("claude", env.claude_json(), &["mcpServers"]),
+        InstallTarget::ClaudeDesktop => (
+            "claude-desktop",
+            env.claude_desktop_config(),
+            &["mcpServers"],
+        ),
+        InstallTarget::Cursor => ("cursor", env.home.join(".cursor/mcp.json"), &["mcpServers"]),
+        InstallTarget::Copilot => (
+            "copilot",
+            env.copilot_dir.join("mcp-config.json"),
+            &["mcpServers"],
+        ),
+        InstallTarget::Gemini => (
+            "gemini",
+            env.home.join(".gemini/settings.json"),
+            &["mcpServers"],
+        ),
+        InstallTarget::Agy => (
+            "agy",
+            env.home.join(".gemini/config/mcp_config.json"),
+            &["mcpServers"],
+        ),
+        InstallTarget::Opencode => (
+            "opencode",
+            InstallEnv::json_or_jsonc(&env.config_dir.join("opencode"), "opencode", true)?,
+            &["mcp", "servers"],
+        ),
+        InstallTarget::Pi => ("pi", env.pi_dir.join("mcp.json"), &["mcpServers"]),
+        InstallTarget::Fx => ("fx", env.home.join(".fx/mcp.json"), &["mcpServers"]),
+        InstallTarget::Zed => ("zed", env.zed_settings(), &["context_servers"]),
+        InstallTarget::Amp => (
+            "amp",
+            InstallEnv::json_or_jsonc(&env.config_dir.join("amp"), "settings", false)?,
+            &["amp.mcpServers"],
+        ),
+        InstallTarget::Muse => (
+            "muse",
+            env.config_dir.join("muse/settings.json"),
+            &["mcpServers"],
+        ),
+        InstallTarget::Codex => return Ok(None),
+        InstallTarget::All => unreachable!("All is expanded before planning"),
+    };
+    Ok(Some(JsonTarget {
+        harness,
+        path,
+        container,
+    }))
+}
+
+fn plan_single(target: InstallTarget, opts: &InstallOptions) -> Result<PlannedInstall> {
+    let env = &opts.env;
+    let mode = resolve_mode_for(target, opts.mode, env);
+    let args = build_stdio_args(mode, &opts.preset);
+    let command_array = || {
+        let mut cmd = Vec::with_capacity(args.len() + 1);
+        cmd.push(opts.bin_path.clone());
+        cmd.extend(args.iter().cloned());
+        cmd
+    };
+
+    let entry = match target {
+        InstallTarget::Codex => {
+            let mut plan = plan_codex_toml(
+                env.codex_dir.join("config.toml"),
+                mode,
+                &opts.bin_path,
+                &args,
+            )?;
+            plan.target = target;
+            return Ok(plan);
+        }
+        // Claude Code passes its whole environment to servers. Its timeout is in ms.
+        InstallTarget::Claude => json!({
+            "type": "stdio",
+            "command": opts.bin_path,
+            "args": args,
+            "timeout": 600_000,
+        }),
+        InstallTarget::ClaudeDesktop => json!({
+            "command": opts.bin_path,
+            "args": args,
+        }),
+        InstallTarget::Cursor => json!({
+            "type": "stdio",
+            "command": opts.bin_path,
+            "args": args,
+            "env": env_passthrough(cursor_env),
+        }),
+        // Copilot passes only PATH and a few platform variables. Its timeout is in ms.
+        InstallTarget::Copilot => json!({
+            "type": "stdio",
+            "command": opts.bin_path,
+            "args": args,
+            "tools": ["*"],
+            "timeout": 600_000,
+            "env": env_passthrough(shell_default),
+        }),
+        // Gemini CLI passes its environment, minus secrets. Its timeout is in ms.
+        InstallTarget::Gemini => json!({
+            "command": opts.bin_path,
+            "args": args,
+            "timeout": 600_000,
+        }),
+        InstallTarget::Agy => json!({
+            "command": opts.bin_path,
+            "args": args,
+            "timeoutSeconds": 600,
+        }),
+        InstallTarget::Opencode => json!({
+            "type": "local",
+            "command": command_array(),
+            // OpenCode's own Code Mode wraps rex's tools; avoid nesting it around rex_execute.
+            "codemode": mode == "tools",
+            "timeout": { "execution": 600_000 },
+        }),
+        InstallTarget::Pi => json!({
+            "command": opts.bin_path,
+            "args": args,
+            "exposure": if mode == "tools" { "codemode" } else { "direct" },
+            "timeout": 600,
+        }),
+        // fx passes only a few variables and ends a call after 10 minutes, or after
+        // operation_timeout_ms when that is longer.
+        InstallTarget::Fx => json!({
+            "type": "stdio",
+            "command": command_array(),
+            "shared": false,
+            "operation_timeout_ms": 660_000,
+            "env": env_passthrough(shell_default),
+        }),
+        // Zed's timeout is in seconds and capped at 600.
+        InstallTarget::Zed => json!({
+            "command": opts.bin_path,
+            "args": args,
+            "env": {},
+            "timeout": 600,
+        }),
+        InstallTarget::Amp => json!({
+            "command": opts.bin_path,
+            "args": args,
+            "env": env_passthrough(braced),
+        }),
+        // Muse clears the environment and defaults to a 300-second tool timeout.
+        InstallTarget::Muse => json!({
+            "command": opts.bin_path,
+            "args": args,
+            "env": env_passthrough(shell_default),
+            "tool_timeout_sec": 600,
+        }),
+        InstallTarget::All => unreachable!("All is expanded before planning"),
+    };
+    let spec = json_target(target, env)?.expect("JSON targets have a JSON config");
+    let mut plan = plan_json_merge(spec.harness, spec.path, mode, spec.container, "rex", entry)?;
+    plan.target = target;
+    Ok(plan)
+}
+
+fn plan_remove(target: InstallTarget, opts: &InstallOptions) -> Result<Option<PlannedInstall>> {
+    let env = &opts.env;
+    let mode = resolve_mode_for(target, opts.mode, env);
+    let (harness, path) = match json_target(target, env)? {
+        Some(spec) => (spec.harness, spec.path),
+        None => ("codex", env.codex_dir.join("config.toml")),
+    };
+    let Some(original) = read_config(&path)? else {
+        return Ok(None);
+    };
+    let updated = if target == InstallTarget::Codex {
+        remove_codex_toml(&original).with_context(|| format!("editing {}", path.display()))?
+    } else {
+        let spec = json_target(target, env)?.expect("JSON targets have a JSON config");
+        remove_json(&original, spec.harness, spec.container, "rex")
+            .with_context(|| format!("editing {}", path.display()))?
+    };
+    let Some(updated_content) = updated else {
+        return Ok(None);
+    };
+    Ok(Some(PlannedInstall {
+        target,
+        harness,
+        path,
+        resolved_mode: mode,
+        updated_content,
+        snippet: String::new(),
+        change: Change::Remove,
+        original_digest: content_digest(Some(&original)),
+    }))
 }
 
 pub fn apply_plans(plans: &[PlannedInstall]) -> Result<()> {
@@ -190,121 +725,6 @@ pub fn apply_plans(plans: &[PlannedInstall]) -> Result<()> {
             .with_context(|| format!("syncing {}", dir.display()))?;
     }
     Ok(())
-}
-
-fn plan_single(target: InstallTarget, opts: &InstallOptions) -> Result<PlannedInstall> {
-    let mode = resolve_mode_for(target, opts.mode);
-    let args = build_stdio_args(mode, &opts.preset);
-    let home = &opts.home_dir;
-
-    match target {
-        InstallTarget::Claude => {
-            let path = home.join(".claude.json");
-            let entry = json!({
-                "type": "stdio",
-                "command": opts.bin_path,
-                "args": args,
-                "timeout": 600_000,
-            });
-            plan_json_merge("claude", path, mode, &["mcpServers"], "rex", entry)
-        }
-        InstallTarget::Codex => {
-            let path = opts.codex_dir.join("config.toml");
-            plan_codex_toml(path, mode, &opts.bin_path, &args)
-        }
-        InstallTarget::Opencode => {
-            let dir = opts.config_dir.join("opencode");
-            let json = dir.join("opencode.json");
-            let jsonc = dir.join("opencode.jsonc");
-            let path = if json.try_exists()? && !jsonc.try_exists()? {
-                json
-            } else {
-                jsonc
-            };
-            let mut cmd = Vec::with_capacity(args.len() + 1);
-            cmd.push(opts.bin_path.clone());
-            cmd.extend(args);
-            let entry = json!({
-                "type": "local",
-                "command": cmd,
-                "codemode": mode == "tools",
-                "timeout": { "execution": 600_000 },
-            });
-            plan_json_merge("opencode", path, mode, &["mcp", "servers"], "rex", entry)
-        }
-        InstallTarget::Pi => {
-            let path = home.join(".pi/agent/mcp.json");
-            let entry = json!({
-                "command": opts.bin_path,
-                "args": args,
-                "exposure": if mode == "tools" { "codemode" } else { "direct" },
-                "timeout": 600,
-            });
-            plan_json_merge("pi", path, mode, &["mcpServers"], "rex", entry)
-        }
-        InstallTarget::Agy => {
-            let path = home.join(".gemini/config/mcp_config.json");
-            let entry = json!({
-                "command": opts.bin_path,
-                "args": args,
-                "timeoutSeconds": 600,
-            });
-            plan_json_merge("agy", path, mode, &["mcpServers"], "rex", entry)
-        }
-        InstallTarget::Fx => {
-            let path = home.join(".fx/mcp.json");
-            let mut cmd = Vec::with_capacity(args.len() + 1);
-            cmd.push(opts.bin_path.clone());
-            cmd.extend(args);
-            let entry = json!({
-                "type": "stdio",
-                "command": cmd,
-                "shared": false,
-                "operation_timeout_ms": 600_000,
-                "env": {
-                    "REX_BLOCK": "${REX_BLOCK:-}",
-                    "REX_SESSION": "${REX_SESSION:-}",
-                    "REX_SERVER": "${REX_SERVER:-}",
-                },
-            });
-            plan_json_merge("fx", path, mode, &["mcpServers"], "rex", entry)
-        }
-        InstallTarget::Copilot => {
-            let path = home.join(".copilot/mcp-config.json");
-            let entry = json!({
-                "type": "local",
-                "command": opts.bin_path,
-                "args": args,
-                "tools": ["*"],
-                "timeout": 600_000,
-            });
-            plan_json_merge("copilot", path, mode, &["mcpServers"], "rex", entry)
-        }
-        InstallTarget::Zed => {
-            let path = opts.config_dir.join("zed/settings.json");
-            let entry = json!({
-                "command": opts.bin_path,
-                "args": args,
-                "env": {},
-                "timeout": 600,
-            });
-            plan_json_merge("zed", path, mode, &["context_servers"], "rex", entry)
-        }
-        InstallTarget::Muse => {
-            let path = opts.config_dir.join("muse/settings.json");
-            let entry = json!({
-                "command": opts.bin_path,
-                "args": args,
-                "env": {
-                    "REX_BLOCK": "${REX_BLOCK:-}",
-                    "REX_SESSION": "${REX_SESSION:-}",
-                    "REX_SERVER": "${REX_SERVER:-}",
-                },
-            });
-            plan_json_merge("muse", path, mode, &["mcpServers"], "rex", entry)
-        }
-        InstallTarget::All => unreachable!("All expanded in plan_installs"),
-    }
 }
 
 fn content_digest(text: Option<&str>) -> Option<[u8; 32]> {
@@ -428,48 +848,36 @@ fn merge_fields(object: &CstObject, fields: &serde_json::Map<String, Value>) -> 
     Ok(())
 }
 
-fn render_json(
-    raw: &str,
+const JSON_OPTIONS: ParseOptions = ParseOptions {
+    allow_comments: true,
+    allow_trailing_commas: true,
+    allow_loose_object_property_names: false,
+    allow_missing_commas: false,
+    allow_single_quoted_strings: false,
+    allow_hexadecimal_numbers: false,
+    allow_unary_plus_numbers: false,
+    allow_bare_decimal_point_numbers: false,
+    allow_non_finite_numbers: false,
+    allow_extended_string_escapes: false,
+};
+
+/// Walks to the object that holds the server entries. Legacy layouts are followed when the
+/// file already uses them. Missing objects are created only when `create` is set.
+fn container_object(
+    mut object: CstObject,
     harness: &str,
     container_path: &[&str],
     server_key: &str,
-    entry: &Value,
-) -> Result<(String, Vec<String>)> {
+    create: bool,
+) -> Result<Option<(CstObject, Vec<String>)>> {
     let mut selected = Vec::new();
-    let jsonc = matches!(harness, "opencode" | "zed");
-    let options = ParseOptions {
-        allow_comments: jsonc,
-        allow_trailing_commas: jsonc,
-        allow_loose_object_property_names: false,
-        allow_missing_commas: false,
-        allow_single_quoted_strings: false,
-        allow_hexadecimal_numbers: false,
-        allow_unary_plus_numbers: false,
-        allow_bare_decimal_point_numbers: false,
-        allow_non_finite_numbers: false,
-        allow_extended_string_escapes: false,
-    };
-    let root = CstRootNode::parse(raw, &options)?;
-    let mut object = root
-        .object_value_or_create()
-        .context("expected a JSON object")?;
-    if harness == "muse" {
-        match property(&object, "schema_version") {
-            Some(prop) if prop.value().and_then(|n| n.to_serde_value()) != Some(json!(1)) => {
-                bail!("unsupported Muse schema_version");
-            }
-            None => {
-                object.append("schema_version", 1.into());
-            }
-            _ => {}
-        }
-    }
     let legacy_key = match harness {
         "muse" => Some("mcp_servers"),
         "fx" => Some("mcp"),
         _ => None,
     };
     for &key in container_path {
+        // OpenCode's deprecated layout keeps servers directly under `mcp`.
         if harness == "opencode"
             && key == "servers"
             && object.get("servers").is_none()
@@ -493,8 +901,54 @@ fn render_json(
             field = legacy;
         }
         selected.push(field.to_owned());
-        object = child_object(&object, field)?;
+        object = if create {
+            child_object(&object, field)?
+        } else {
+            match property(&object, field)
+                .and_then(|p| p.value())
+                .and_then(|v| v.as_object())
+            {
+                Some(child) => child,
+                None => return Ok(None),
+            }
+        };
     }
+    Ok(Some((object, selected)))
+}
+
+fn render_json(
+    raw: &str,
+    harness: &str,
+    container_path: &[&str],
+    server_key: &str,
+    entry: &Value,
+) -> Result<(String, Vec<String>, bool)> {
+    let root = CstRootNode::parse(raw, &JSON_OPTIONS)?;
+    let object = root
+        .object_value_or_create()
+        .context("expected a JSON object")?;
+    if harness == "muse" {
+        match property(&object, "schema_version") {
+            Some(prop) if prop.value().and_then(|n| n.to_serde_value()) != Some(json!(1)) => {
+                bail!("unsupported Muse schema_version");
+            }
+            None => {
+                object.append("schema_version", 1.into());
+            }
+            _ => {}
+        }
+    }
+    let (object, selected) = container_object(object, harness, container_path, server_key, true)?
+        .context("missing server container")?;
+    let mut entry = entry.clone();
+    if harness == "opencode" && !selected.iter().any(|key| key == "servers") {
+        // The deprecated `mcp.<name>` entry rejects `codemode` and takes a timeout in ms.
+        if let Some(fields) = entry.as_object_mut() {
+            fields.remove("codemode");
+            fields.insert("timeout".to_owned(), json!(600_000));
+        }
+    }
+    let existed = property(&object, server_key).is_some();
     let rex = child_object(&object, server_key)?;
     for key in ["url", "serverUrl", "httpUrl"] {
         if rex.get(key).is_some() {
@@ -508,7 +962,38 @@ fn render_json(
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    Ok((text, selected))
+    Ok((text, selected, existed))
+}
+
+/// Removes the server entry, returning `None` when there is none.
+fn remove_json(
+    raw: &str,
+    harness: &str,
+    container_path: &[&str],
+    server_key: &str,
+) -> Result<Option<String>> {
+    let root = CstRootNode::parse(raw, &JSON_OPTIONS)?;
+    let Some(object) = root.object_value() else {
+        return Ok(None);
+    };
+    let Some((object, _)) = container_object(object, harness, container_path, server_key, false)?
+    else {
+        return Ok(None);
+    };
+    let mut removed = false;
+    // Remove every occurrence, since JSON readers use the last one.
+    while let Some(prop) = property(&object, server_key) {
+        prop.remove();
+        removed = true;
+    }
+    if !removed {
+        return Ok(None);
+    }
+    let mut text = root.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(Some(text))
 }
 
 fn plan_json_merge(
@@ -520,7 +1005,7 @@ fn plan_json_merge(
     entry: Value,
 ) -> Result<PlannedInstall> {
     let original = read_config(&path)?;
-    let (updated_content, selected) = render_json(
+    let (updated_content, selected, existed) = render_json(
         original.as_deref().unwrap_or(""),
         harness,
         container_path,
@@ -531,12 +1016,21 @@ fn plan_json_merge(
     // Render previews independently so unrelated credentials never reach stdout.
     let keys: Vec<_> = selected.iter().map(String::as_str).collect();
     let snippet = render_json("", harness, &keys, server_key, &entry)?.0;
+    let change = if original.as_deref() == Some(updated_content.as_str()) {
+        Change::Unchanged
+    } else if existed {
+        Change::Update
+    } else {
+        Change::Add
+    };
     Ok(PlannedInstall {
+        target: InstallTarget::All,
         harness,
         path,
         resolved_mode: mode,
         updated_content,
         snippet,
+        change,
         original_digest: content_digest(original.as_deref()),
     })
 }
@@ -579,6 +1073,7 @@ fn plan_codex_toml(
     rex["env_vars"] = toml_edit::value(env_vars);
     rex["tool_timeout_sec"] = toml_edit::value(600_i64);
 
+    let existed = servers_table.get("rex").is_some();
     if let Some(item) = servers_table.get_mut("rex") {
         let table = item
             .as_table_like_mut()
@@ -622,14 +1117,42 @@ fn plan_codex_toml(
     preview_servers.insert("rex", toml_edit::Item::Table(rex));
     preview_doc["mcp_servers"] = toml_edit::Item::Table(preview_servers);
 
+    let change = if original.as_deref() == Some(updated_content.as_str()) {
+        Change::Unchanged
+    } else if existed {
+        Change::Update
+    } else {
+        Change::Add
+    };
     Ok(PlannedInstall {
+        target: InstallTarget::Codex,
         harness: "codex",
         path,
         resolved_mode: mode,
         updated_content,
         snippet: preview_doc.to_string().trim_end().to_owned(),
+        change,
         original_digest: content_digest(original.as_deref()),
     })
+}
+
+/// Removes `[mcp_servers.rex]`, returning `None` when there is none.
+fn remove_codex_toml(raw: &str) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = raw.parse().context("failed parsing TOML")?;
+    let Some(servers) = doc
+        .get_mut("mcp_servers")
+        .and_then(|item| item.as_table_like_mut())
+    else {
+        return Ok(None);
+    };
+    if servers.remove("rex").is_none() {
+        return Ok(None);
+    }
+    let mut text = doc.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(Some(text))
 }
 
 #[cfg(test)]
@@ -656,30 +1179,29 @@ mod tests {
 
     #[test]
     fn auto_mode_picks_tools_for_native_codemode_harnesses() {
-        assert_eq!(
-            resolve_mode_for(InstallTarget::Codex, InstallMode::Auto),
-            "tools"
-        );
-        assert_eq!(
-            resolve_mode_for(InstallTarget::Opencode, InstallMode::Auto),
-            "tools"
-        );
-        assert_eq!(
-            resolve_mode_for(InstallTarget::Pi, InstallMode::Auto),
-            "tools"
-        );
-        assert_eq!(
-            resolve_mode_for(InstallTarget::Claude, InstallMode::Auto),
-            "codemode"
-        );
-        assert_eq!(
-            resolve_mode_for(InstallTarget::Agy, InstallMode::Auto),
-            "codemode"
-        );
-        assert_eq!(
-            resolve_mode_for(InstallTarget::Fx, InstallMode::Auto),
-            "codemode"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let env = InstallEnv::for_home(dir.path());
+        let mode = |target| resolve_mode_for(target, InstallMode::Auto, &env);
+        assert_eq!(mode(InstallTarget::Opencode), "tools");
+        assert_eq!(mode(InstallTarget::Pi), "tools");
+        assert_eq!(mode(InstallTarget::Claude), "codemode");
+        assert_eq!(mode(InstallTarget::Agy), "codemode");
+        assert_eq!(mode(InstallTarget::Fx), "codemode");
+        // Codex's Code Mode is off unless the config turns it on.
+        assert_eq!(mode(InstallTarget::Codex), "codemode");
+        fs::create_dir_all(&env.codex_dir).unwrap();
+        fs::write(
+            env.codex_dir.join("config.toml"),
+            "[features.code_mode]\nenabled = true\n",
+        )
+        .unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "tools");
+        fs::write(
+            env.codex_dir.join("config.toml"),
+            "[features]\ncode_mode = true\n",
+        )
+        .unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "tools");
     }
 
     #[test]
@@ -708,9 +1230,7 @@ mod tests {
             mode: InstallMode::Auto,
             preset: "full".to_owned(),
             bin_path: "/usr/local/bin/rex-mcp".to_owned(),
-            home_dir: dir.path().to_path_buf(),
-            config_dir: dir.path().join(".config"),
-            codex_dir: dir.path().join(".codex"),
+            env: InstallEnv::for_home(dir.path()),
         };
         let plans = plan_installs(&opts).unwrap();
         assert_eq!(plans.len(), 1);
@@ -757,9 +1277,7 @@ mod tests {
             mode: InstallMode::Auto,
             preset: "full".to_owned(),
             bin_path: "rex-mcp".to_owned(),
-            home_dir: dir.path().to_path_buf(),
-            config_dir: dir.path().join(".config"),
-            codex_dir: dir.path().join(".codex"),
+            env: InstallEnv::for_home(dir.path()),
         };
         let plans = plan_installs(&opts).unwrap();
         apply_plans(&plans).unwrap();
@@ -773,7 +1291,7 @@ mod tests {
         assert!(rendered.contains("REX_SESSION"));
         assert!(rendered.contains("REX_SERVER"));
         assert!(rendered.contains("tool_timeout_sec = 600"));
-        assert!(rendered.contains("\"--mode\", \"tools\""));
+        assert!(rendered.contains("args = [\"stdio\"]"));
     }
 
     #[test]
@@ -784,9 +1302,7 @@ mod tests {
             mode: InstallMode::Auto,
             preset: "sandboxed".to_owned(),
             bin_path: "rex-mcp".to_owned(),
-            home_dir: dir.path().to_path_buf(),
-            config_dir: dir.path().join(".config"),
-            codex_dir: dir.path().join(".codex"),
+            env: InstallEnv::for_home(dir.path()),
         };
         let plans = plan_installs(&opts).unwrap();
         let parsed: Value = serde_json::from_str(&plans[0].updated_content).unwrap();
@@ -804,9 +1320,7 @@ mod tests {
             mode: InstallMode::Auto,
             preset: "full".into(),
             bin_path: "rex-mcp".into(),
-            home_dir: home.into(),
-            config_dir: home.join(".config"),
-            codex_dir: home.join(".codex"),
+            env: InstallEnv::for_home(home),
         }
     }
 
@@ -840,7 +1354,7 @@ mod tests {
     fn installer_edits_the_effective_server_in_legacy_opencode_json() {
         let dir = tempfile::tempdir().unwrap();
         let opts = options(dir.path(), InstallTarget::Opencode);
-        let path = opts.config_dir.join("opencode/opencode.json");
+        let path = opts.env.config_dir.join("opencode/opencode.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, r#"{"mcp":{"rex":{"type":"local","command":["first"]}, "rex":{"type":"local","command":["second"],"timeout":42}}}"#).unwrap();
         apply_plans(&plan_installs(&opts).unwrap()).unwrap();
@@ -849,6 +1363,7 @@ mod tests {
         assert!(raw.contains(r#"["first"]"#));
         assert_eq!(config["mcp"]["rex"]["command"][0], "rex-mcp");
         assert_eq!(config["mcp"]["rex"]["timeout"], 42);
+        assert!(config["mcp"]["rex"].get("codemode").is_none());
         assert!(config["mcp"].get("servers").is_none());
     }
 
@@ -904,5 +1419,203 @@ tool_timeout_sec = 17
         assert_eq!(rex["disabled_tools"].as_array().unwrap().len(), 1);
         assert_eq!(rex["env_vars"].as_array().unwrap().len(), 4);
         assert_eq!(rex["tool_timeout_sec"].as_integer(), Some(17));
+    }
+
+    fn entry(target: InstallTarget, home: &Path) -> Value {
+        let plan = plan_installs(&options(home, target))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let root: Value = CstRootNode::parse(&plan.updated_content, &JSON_OPTIONS)
+            .unwrap()
+            .to_serde_value()
+            .unwrap();
+        let key = match target {
+            InstallTarget::Zed => "context_servers",
+            InstallTarget::Amp => "amp.mcpServers",
+            _ => "mcpServers",
+        };
+        root[key]["rex"].clone()
+    }
+
+    #[test]
+    fn agents_that_clear_the_environment_get_rex_variables_passed_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(
+            entry(InstallTarget::Copilot, home)["env"]["REX_BLOCK"],
+            "${REX_BLOCK:-}"
+        );
+        assert_eq!(entry(InstallTarget::Copilot, home)["type"], "stdio");
+        assert_eq!(
+            entry(InstallTarget::Cursor, home)["env"]["REX_SESSION"],
+            "${env:REX_SESSION}"
+        );
+        assert_eq!(
+            entry(InstallTarget::Amp, home)["env"]["REX_SERVER"],
+            "${REX_SERVER}"
+        );
+        assert_eq!(
+            entry(InstallTarget::Muse, home)["env"]["REX_SERVER"],
+            "${REX_SERVER:-}"
+        );
+        // These pass their own environment through.
+        for target in [
+            InstallTarget::Claude,
+            InstallTarget::Gemini,
+            InstallTarget::Pi,
+        ] {
+            assert!(entry(target, home).get("env").is_none(), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn long_calls_fit_each_agents_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(entry(InstallTarget::Claude, home)["timeout"], 600_000);
+        assert_eq!(entry(InstallTarget::Copilot, home)["timeout"], 600_000);
+        assert_eq!(entry(InstallTarget::Gemini, home)["timeout"], 600_000);
+        assert_eq!(entry(InstallTarget::Agy, home)["timeoutSeconds"], 600);
+        assert_eq!(entry(InstallTarget::Zed, home)["timeout"], 600);
+        assert_eq!(entry(InstallTarget::Muse, home)["tool_timeout_sec"], 600);
+        assert_eq!(
+            entry(InstallTarget::Fx, home)["operation_timeout_ms"],
+            660_000
+        );
+    }
+
+    #[test]
+    fn config_locations_follow_each_agents_environment_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = InstallEnv::for_home(dir.path());
+        env.copilot_dir = dir.path().join("copilot-home");
+        env.pi_dir = dir.path().join("pi-home");
+        env.claude_dir = Some(dir.path().join("claude-home"));
+        env.config_dir = dir.path().join("xdg");
+        env.macos = true;
+        let path_in = |env: &InstallEnv, target| {
+            let opts = InstallOptions {
+                env: env.clone(),
+                ..options(dir.path(), target)
+            };
+            plan_installs(&opts).unwrap().pop().unwrap().path
+        };
+        let path = |target| path_in(&env, target);
+        assert_eq!(
+            path(InstallTarget::Copilot),
+            dir.path().join("copilot-home/mcp-config.json")
+        );
+        assert_eq!(path(InstallTarget::Pi), dir.path().join("pi-home/mcp.json"));
+        assert_eq!(
+            path(InstallTarget::Claude),
+            dir.path().join("claude-home/.claude.json")
+        );
+        // Zed ignores XDG_CONFIG_HOME on macOS.
+        assert_eq!(
+            path(InstallTarget::Zed),
+            dir.path().join(".config/zed/settings.json")
+        );
+        assert_eq!(
+            path(InstallTarget::ClaudeDesktop),
+            dir.path()
+                .join("Library/Application Support/Claude/claude_desktop_config.json")
+        );
+        env.macos = false;
+        assert_eq!(
+            path_in(&env, InstallTarget::Zed),
+            dir.path().join("xdg/zed/settings.json")
+        );
+    }
+
+    #[test]
+    fn plans_report_what_they_change_and_removal_undoes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for target in SINGLE_TARGETS {
+            let opts = options(dir.path(), target);
+            let first = plan_installs(&opts).unwrap();
+            assert_eq!(first[0].change, Change::Add, "{target:?}");
+            apply_plans(&first).unwrap();
+            let again = plan_installs(&opts).unwrap();
+            assert_eq!(again[0].change, Change::Unchanged, "{target:?}");
+            let removal = plan_removals(&opts).unwrap();
+            assert_eq!(removal.len(), 1, "{target:?}");
+            apply_plans(&removal).unwrap();
+            assert!(plan_removals(&opts).unwrap().is_empty(), "{target:?}");
+            assert_eq!(plan_installs(&opts).unwrap()[0].change, Change::Add);
+        }
+    }
+
+    #[test]
+    fn removal_keeps_other_servers_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path(), InstallTarget::Cursor);
+        let path = dir.path().join(".cursor/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "{\n  // mine\n  \"mcpServers\": {\n    \"other\": { \"command\": \"x\" },\n    \"rex\": { \"command\": \"rex-mcp\" }\n  }\n}\n",
+        )
+        .unwrap();
+        apply_plans(&plan_removals(&opts).unwrap()).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("// mine"));
+        assert!(raw.contains("\"other\""));
+        assert!(!raw.contains("\"rex\""));
+    }
+
+    #[test]
+    fn detection_uses_config_directories_and_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = InstallEnv::for_home(dir.path());
+        env.macos = false;
+        assert!(SINGLE_TARGETS.iter().all(|&target| !env.detects(target)));
+        fs::create_dir_all(dir.path().join(".codex")).unwrap();
+        assert!(env.detects(InstallTarget::Codex));
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("gemini"), "").unwrap();
+        env.path = vec![bin.clone()];
+        assert!(!env.detects(InstallTarget::Gemini), "not executable");
+        fs::set_permissions(bin.join("gemini"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(env.detects(InstallTarget::Gemini));
+        // `pi` and `fx` name unrelated programs too, so only their config counts.
+        fs::write(bin.join("fx"), "").unwrap();
+        fs::set_permissions(bin.join("fx"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!env.detects(InstallTarget::Fx));
+    }
+
+    #[test]
+    fn versioned_installs_are_replaced_by_the_package_managers_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = InstallEnv::for_home(dir.path());
+        let executable = |path: &Path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let mise = dir
+            .path()
+            .join("mise/installs/github-phongndo-rex-mcp/0.1.0");
+        executable(&mise.join("rex-mcp"));
+        env.path = vec![mise];
+        // Without a shim the versioned path is kept, with a warning.
+        let (path, warning) = resolve_bin_path(&env);
+        assert!(path.contains("/0.1.0/") && warning.is_some());
+        let shim = dir.path().join("mise/shims/rex-mcp");
+        executable(&shim);
+        assert_eq!(resolve_bin_path(&env), (shim.display().to_string(), None));
+
+        let cellar = dir.path().join("brew/Cellar/rex-mcp/0.1.0/bin");
+        executable(&cellar.join("rex-mcp"));
+        executable(&dir.path().join("brew/bin/rex-mcp"));
+        env.path = vec![cellar];
+        assert_eq!(
+            resolve_bin_path(&env),
+            (
+                dir.path().join("brew/bin/rex-mcp").display().to_string(),
+                None
+            )
+        );
     }
 }
