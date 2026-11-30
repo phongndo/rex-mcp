@@ -127,7 +127,6 @@ See [Permissions](docs/permissions.md) for scopes, approvals and the audit log.
 - [Tools](docs/tools.md): Code Mode, waiting for output, following terminals, files, tunnels and webhooks
 - [Remote access](docs/remote-access.md): serving over HTTPS, pairing, tokens and revocation
 - [Permissions](docs/permissions.md): scopes, presets, approvals and auditing
-- [Architecture](ARCHITECTURE.md): how the crates fit together
 - [Releasing](docs/releasing.md): how a release is built, staged, published and checked
 
 ## Development
