@@ -2,11 +2,10 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -18,55 +17,91 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+          # Static musl builds run on every Linux distribution, including NixOS.
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-
+            target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p rex-mcp
+      - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+      - if: runner.os == 'Linux'
+        uses: taiki-e/install-action@cargo-zigbuild
 
-      - name: Package tarball
+      - name: Build
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo zigbuild --release --locked --target ${{ matrix.target }} -p rex-mcp
+          else
+            cargo build --release --locked --target ${{ matrix.target }} -p rex-mcp
+          fi
+
+      - name: Package
         shell: bash
         run: |
           set -euo pipefail
-          NAME="rex-mcp-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/${NAME}"
-          cp "target/${{ matrix.target }}/release/rex-mcp" "dist/${NAME}/"
-          cp LICENSE README.md "dist/${NAME}/"
-          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          name="rex-mcp-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/rex-mcp" LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish:
-    name: Create GitHub Release
+    name: Publish
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Checksums and Homebrew formula
         run: |
-          cd artifacts
-          sha256sum *.tar.gz > SHA256SUMS
+          set -euo pipefail
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          scripts/formula.sh "$GITHUB_REF_NAME" dist/SHA256SUMS > dist/rex-mcp.rb
+          ruby -c dist/rex-mcp.rb
 
-      - name: Publish Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/attest-build-provenance@v4
         with:
-          generate_release_notes: true
-          files: |
-            artifacts/*.tar.gz
-            artifacts/SHA256SUMS
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            dist/*.tar.gz dist/SHA256SUMS dist/rex-mcp.rb
+
+      - name: Tell the Homebrew tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::notice::No HOMEBREW_TAP_TOKEN; the tap picks up $GITHUB_REF_NAME on its next hourly update."
+            exit 0
+          fi
+          gh api --method POST repos/phongndo/homebrew-tap/dispatches \
+            -f event_type=rex-mcp-release -f "client_payload[release_tag]=$GITHUB_REF_NAME"
