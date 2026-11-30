@@ -127,6 +127,66 @@ async fn follow_until(
 
 #[tokio::test]
 #[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn wait_for_exit_reports_exit_codes_and_timeouts_as_results() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, shell| async move {
+        // The scratch shell keeps running: the wait times out, which is a result.
+        let running = live
+            .full
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "sessionId": session, "blockId": shell, "timeoutMs": 300 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(running, json!({ "timedOut": true }));
+
+        let split = live
+            .full
+            .dispatch(
+                "blocks_splitBeside",
+                json!({
+                    "sessionId": session, "anchorId": shell, "placement": "right",
+                    "command": ["sh", "-c", "sleep 0.5; exit 1"],
+                }),
+            )
+            .await
+            .unwrap();
+        let failing = split["block_ids"][0].as_str().expect("new block").to_owned();
+        let exited = live
+            .full
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "sessionId": session, "blockId": failing, "timeoutMs": 10000 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            exited,
+            json!({ "timedOut": false, "exit": { "exitCode": 1, "error": null } })
+        );
+
+        let missing = live
+            .full
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "sessionId": session, "blockId": "block:00000000-0000-0000-0000-000000000000", "timeoutMs": 300 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                missing.code,
+                rex_mcp_server::ErrorCode::RexNotFound | rex_mcp_server::ErrorCode::RexBadRequest
+            ),
+            "{missing}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
 async fn follow_streams_new_lines_once_and_shares_the_data_connection() {
     let Some(live) = live() else { return };
     with_session(live, |live, session, block| async move {

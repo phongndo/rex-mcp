@@ -1,0 +1,163 @@
+//! The generated tool schemas keep every argument the hand-written schemas had, and describe
+//! results and errors for every tool.
+
+use std::collections::BTreeSet;
+
+use rex_mcp_server::{ErrorCode, build_catalog};
+use serde_json::Value;
+
+fn keys(v: &Value) -> BTreeSet<String> {
+    v.as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn strings(v: &Value) -> BTreeSet<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn accepts_null(schema: &Value) -> bool {
+    let has_null = |v: &Value| v.as_array().is_some_and(|a| a.iter().any(|t| t == "null"));
+    schema["type"] == "null"
+        || has_null(&schema["type"])
+        || ["anyOf", "oneOf"].iter().any(|k| {
+            schema[*k]
+                .as_array()
+                .is_some_and(|opts| opts.iter().any(accepts_null))
+        })
+}
+
+/// Every field the old schema let be `null`, at any depth, still accepts `null`.
+fn assert_nulls_kept(name: &str, path: &str, old: &Value, new: &Value) {
+    if accepts_null(old) {
+        assert!(
+            accepts_null(new),
+            "{name}{path}: null is no longer accepted: {new}"
+        );
+    }
+    if let Some(props) = old["properties"].as_object() {
+        for (key, old_prop) in props {
+            assert_nulls_kept(
+                name,
+                &format!("{path}.{key}"),
+                old_prop,
+                &new["properties"][key],
+            );
+        }
+    }
+    if old.get("items").is_some() {
+        assert_nulls_kept(name, &format!("{path}[]"), &old["items"], &new["items"]);
+    }
+}
+
+#[test]
+fn generated_input_schemas_keep_nullable_fields() {
+    let before: serde_json::Map<String, Value> =
+        serde_json::from_str(include_str!("fixtures/input_schemas_v0.json")).unwrap();
+    let mut checked = 0;
+    for op in build_catalog() {
+        let name = op.tool_name();
+        assert_nulls_kept(&name, "", &before[&name], &op.input_schema);
+        checked += before[&name].to_string().matches("\"null\"").count();
+    }
+    assert!(
+        checked >= 9,
+        "the fixture has nullable readFile and pasteFiles fields"
+    );
+}
+
+#[test]
+fn generated_input_schemas_keep_the_original_arguments() {
+    let before: serde_json::Map<String, Value> =
+        serde_json::from_str(include_str!("fixtures/input_schemas_v0.json")).unwrap();
+    let catalog = build_catalog();
+    assert_eq!(
+        catalog
+            .iter()
+            .map(|op| op.tool_name())
+            .collect::<BTreeSet<_>>(),
+        before.keys().cloned().collect::<BTreeSet<_>>(),
+        "tool names changed"
+    );
+    for op in &catalog {
+        let name = op.tool_name();
+        let old = &before[&name];
+        let new = &op.input_schema;
+        assert_eq!(new["type"], "object", "{name}");
+        assert_eq!(
+            keys(&new["properties"]),
+            keys(&old["properties"]),
+            "{name}: properties"
+        );
+        assert_eq!(
+            strings(&new["required"]),
+            strings(&old["required"]),
+            "{name}: required"
+        );
+        for (prop, old_prop) in old["properties"].as_object().unwrap() {
+            let new_prop = &new["properties"][prop];
+            if old_prop.get("enum").is_some() {
+                assert_eq!(
+                    strings(&new_prop["enum"]),
+                    strings(&old_prop["enum"]),
+                    "{name}.{prop}: enum"
+                );
+            }
+            if let Some(desc) = old_prop.get("description") {
+                assert_eq!(new_prop.get("description"), Some(desc), "{name}.{prop}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_tool_documents_its_result_and_errors() {
+    for op in build_catalog() {
+        let name = op.tool_name();
+        let text = op.output_schema.to_string() + &op.input_schema.to_string();
+        assert!(
+            !text.contains("$ref") && !text.contains("$defs") && !text.contains("$schema"),
+            "{name}: schemas must be self-contained"
+        );
+        assert!(op.output_schema.is_object(), "{name}");
+        if op.structured {
+            assert_eq!(op.output_schema["type"], "object", "{name}");
+        }
+        for code in [
+            ErrorCode::PolicyDenied,
+            ErrorCode::RexInvalidInput,
+            ErrorCode::RexConnectionLost,
+        ] {
+            assert!(op.errors.contains(&code), "{name}: {code}");
+        }
+    }
+}
+
+#[test]
+fn wait_for_exit_distinguishes_exit_timeout_and_errors() {
+    let catalog = build_catalog();
+    let op = catalog
+        .iter()
+        .find(|op| op.name == "terminals_waitForExit")
+        .unwrap();
+    assert!(op.structured);
+    let variants = op.output_schema["anyOf"].as_array().expect("a union");
+    let timed_out: Vec<_> = variants
+        .iter()
+        .map(|v| v["properties"]["timedOut"]["const"].clone())
+        .collect();
+    assert_eq!(timed_out, [Value::Bool(false), Value::Bool(true)]);
+    let exited = &variants[0];
+    assert_eq!(
+        exited["properties"]["exit"]["properties"]["exitCode"]["type"],
+        "integer"
+    );
+    for code in [ErrorCode::RexBlockClosed, ErrorCode::RexSessionNotFound] {
+        assert!(op.errors.contains(&code), "{code}");
+    }
+}

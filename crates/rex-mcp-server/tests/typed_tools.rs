@@ -1,0 +1,389 @@
+//! Code Mode and Tools mode expose the same typed tools: the same schemas, the same results and
+//! the same error codes, because both run through one dispatcher.
+//!
+//! A scripted fake Rex server stands in for Rex, so `waitForExit` can be driven to each outcome:
+//! the program exits with code 1, the wait times out, or the connection to Rex drops.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use rex_client::{AmbientContext, CONTROL_SUBPROTOCOL, RexConfig, RexRuntimePool};
+use rex_mcp_server::handler::{META_ERROR, META_ERRORS};
+use rex_mcp_server::{ExposureMode, RexMcpHandler};
+use rex_policy::{AuditLogger, OwnershipRegistry, PolicyEngine, Preset, Principal};
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::{RoleClient, RunningService};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::{Message, handshake::server::Response};
+
+const SESSION: &str = "session:test";
+const BLOCK: &str = "block:test";
+
+#[derive(Clone, Copy, Debug)]
+enum Script {
+    /// The program is running; `child_exited` with code 1 arrives right after the wait starts.
+    ExitsWithOne,
+    /// The program keeps running.
+    KeepsRunning,
+    /// Rex closes the control connection once the wait has started.
+    DropsConnection,
+}
+
+/// A fake Rex control server that serves every connection with `script`.
+async fn fake_rex(script: Script) -> RexConfig {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config =
+        RexConfig::with_address(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(serve_connection(socket, script));
+        }
+    });
+    config
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite fixes the callback error type"
+)]
+async fn serve_connection(socket: tokio::net::TcpStream, script: Script) {
+    let mut ws = accept_hdr_async(socket, |_: &_, mut response: Response| {
+        response.headers_mut().insert(
+            "sec-websocket-protocol",
+            CONTROL_SUBPROTOCOL.parse().unwrap(),
+        );
+        Ok(response)
+    })
+    .await
+    .unwrap();
+    ws.next().await.unwrap().unwrap();
+    ws.send(Message::text(
+        json!({"type":"welcome","protocol":CONTROL_SUBPROTOCOL,"api_revision":18}).to_string(),
+    ))
+    .await
+    .unwrap();
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let req: Value = serde_json::from_str(&text).unwrap();
+        let method = req["method"].as_str().unwrap();
+        let payload = match method {
+            "session.attach" => json!({}),
+            "block.method" => {
+                assert_eq!(req["payload"]["method"], "process");
+                json!({ "foreground": "sleep" })
+            }
+            other => panic!("unexpected Rex method {other}"),
+        };
+        ws.send(Message::text(
+            json!({"type":"response","id":req["id"],"payload":payload}).to_string(),
+        ))
+        .await
+        .unwrap();
+        // The wait has subscribed and checked the last exit; now play the script.
+        if method == "block.method" {
+            match script {
+                Script::ExitsWithOne => {
+                    let event = json!({"type":"session_event","payload":{
+                        "session_id": SESSION,
+                        "event": {"type":"block_event","payload":{
+                            "name":"child_exited","block_id": BLOCK,"payload":{"exit_code":1}
+                        }}
+                    }});
+                    ws.send(Message::text(
+                        json!({"type":"event","seq":1,"payload":event}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                Script::KeepsRunning => {}
+                Script::DropsConnection => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = ws.close(None).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn connect(
+    mode: ExposureMode,
+    config: RexConfig,
+    preset: Preset,
+) -> RunningService<RoleClient, ()> {
+    let handler = RexMcpHandler::new(
+        mode,
+        Arc::new(RexRuntimePool::new(config)),
+        PolicyEngine::new(OwnershipRegistry::new(), AuditLogger::noop()),
+        Principal::local_stdio(preset),
+        AmbientContext::default(),
+    );
+    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        if let Ok(service) = handler.serve(server_io).await {
+            let _ = service.waiting().await;
+        }
+    });
+    ().serve(client_io).await.unwrap()
+}
+
+async fn call(client: &RunningService<RoleClient, ()>, name: &str, args: Value) -> CallToolResult {
+    client
+        .call_tool(
+            CallToolRequestParams::new(name.to_owned())
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap()
+}
+
+/// What one call produced, in a form both modes can be compared by.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Ok(Value),
+    Err(Value),
+}
+
+/// Calls a tool directly, as a Tools-mode MCP client does.
+async fn direct(config: RexConfig, preset: Preset, tool: &str, args: Value) -> Outcome {
+    let client = connect(ExposureMode::Tools, config, preset).await;
+    let result = call(&client, tool, args).await;
+    let text = result.content[0].as_text().unwrap().text.clone();
+    let outcome = if result.is_error == Some(true) {
+        let error = result.meta.as_ref().unwrap().0[META_ERROR].clone();
+        assert_eq!(
+            error["message"], text,
+            "the text is the tagged error's message"
+        );
+        assert!(text.starts_with(&format!("{}: ", error["code"].as_str().unwrap())));
+        Outcome::Err(error)
+    } else {
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result.structured_content.as_ref(), Some(&value));
+        Outcome::Ok(value)
+    };
+    client.cancel().await.unwrap();
+    outcome
+}
+
+/// Calls the same tool from a `rex_execute` script, catching what it throws.
+async fn scripted(config: RexConfig, preset: Preset, tool: &str, args: Value) -> Outcome {
+    let client = connect(ExposureMode::CodeMode, config, preset).await;
+    let code = format!(
+        r#"
+        try {{
+            return {{ ok: await tools.{tool}({args}) }};
+        }} catch (e) {{
+            if (!(e instanceof RexToolError) || !(e instanceof Error)) throw e;
+            return {{ err: {{ ...e, message: e.message }} }};
+        }}
+        "#
+    );
+    let result = call(&client, "rex_execute", json!({ "code": code })).await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let out = result.structured_content.unwrap();
+    client.cancel().await.unwrap();
+    match out["value"].get("ok") {
+        Some(value) => Outcome::Ok(value.clone()),
+        None => Outcome::Err(out["value"]["err"].clone()),
+    }
+}
+
+async fn both(script: Script, preset: Preset, tool: &str, args: Value) -> Outcome {
+    let direct = direct(fake_rex(script).await, preset, tool, args.clone()).await;
+    let scripted = scripted(fake_rex(script).await, preset, tool, args).await;
+    assert_eq!(direct, scripted, "Tools mode and Code Mode disagree");
+    direct
+}
+
+fn wait_args(timeout_ms: u64) -> Value {
+    json!({ "sessionId": SESSION, "blockId": BLOCK, "timeoutMs": timeout_ms })
+}
+
+#[tokio::test]
+async fn wait_for_exit_reports_a_failing_exit_code_as_a_result() {
+    let outcome = both(
+        Script::ExitsWithOne,
+        Preset::Full,
+        "rex_terminals_waitForExit",
+        wait_args(5_000),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        Outcome::Ok(json!({ "timedOut": false, "exit": { "exitCode": 1, "error": null } }))
+    );
+}
+
+#[tokio::test]
+async fn wait_for_exit_reports_a_timeout_as_a_result() {
+    let outcome = both(
+        Script::KeepsRunning,
+        Preset::Full,
+        "rex_terminals_waitForExit",
+        wait_args(200),
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Ok(json!({ "timedOut": true })));
+}
+
+#[tokio::test]
+async fn wait_for_exit_fails_with_connection_lost_when_rex_drops() {
+    let Outcome::Err(error) = both(
+        Script::DropsConnection,
+        Preset::Full,
+        "rex_terminals_waitForExit",
+        wait_args(5_000),
+    )
+    .await
+    else {
+        panic!("a dropped connection must not look like a result");
+    };
+    assert_eq!(error["code"], "RexConnectionLost");
+    assert_eq!(error["_tag"], "RexConnectionLost");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("RexConnectionLost: ")
+    );
+}
+
+#[tokio::test]
+async fn invalid_arguments_and_denials_carry_the_same_codes() {
+    let Outcome::Err(error) = both(
+        Script::KeepsRunning,
+        Preset::Full,
+        "rex_terminals_waitForExit",
+        json!({ "sessionId": SESSION, "blockId": BLOCK }),
+    )
+    .await
+    else {
+        panic!("missing timeoutMs must fail");
+    };
+    assert_eq!(error["code"], "RexInvalidInput");
+    assert!(error["message"].as_str().unwrap().contains("timeoutMs"));
+
+    let Outcome::Err(error) = both(
+        Script::KeepsRunning,
+        Preset::ReadOnly,
+        "rex_terminals_writeLine",
+        json!({ "sessionId": SESSION, "blockId": BLOCK, "text": "rm -rf /" }),
+    )
+    .await
+    else {
+        panic!("a read-only grant must not type");
+    };
+    assert_eq!(error["code"], "PolicyDenied");
+}
+
+#[tokio::test]
+async fn tools_list_and_rex_describe_expose_the_same_schemas_and_errors() {
+    let config = fake_rex(Script::KeepsRunning).await;
+    let tools_client = connect(ExposureMode::Tools, config.clone(), Preset::Full).await;
+    let listed = tools_client.list_all_tools().await.unwrap();
+    let code_client = connect(ExposureMode::CodeMode, config, Preset::Full).await;
+    let code_tools = code_client.list_all_tools().await.unwrap();
+    assert_eq!(
+        code_tools
+            .iter()
+            .map(|t| t.name.as_ref())
+            .collect::<Vec<_>>(),
+        ["rex_search", "rex_describe", "rex_execute"],
+        "Code Mode stays the three meta tools"
+    );
+
+    let names: Vec<String> = listed
+        .iter()
+        .map(|t| t.name.to_string())
+        .filter(|n| n != "rex_search")
+        .collect();
+    // Describing every tool is larger than the structuredContent budget, so read the text.
+    let described: Value = serde_json::from_str(
+        &call(&code_client, "rex_describe", json!({ "names": names }))
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    let described = described["tools"].as_array().unwrap();
+    assert_eq!(described.len(), names.len());
+    for (tool, desc) in listed
+        .iter()
+        .filter(|t| t.name != "rex_search")
+        .zip(described)
+    {
+        assert_eq!(desc["name"], tool.name.as_ref());
+        assert_eq!(
+            desc["inputSchema"],
+            Value::Object((*tool.input_schema).clone()),
+            "{}",
+            tool.name
+        );
+        let meta = &tool.meta.as_ref().unwrap().0;
+        let codes: Vec<&Value> = desc["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["code"])
+            .collect();
+        assert_eq!(
+            meta[META_ERRORS]
+                .as_array()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            codes,
+            "{}",
+            tool.name
+        );
+        match &tool.output_schema {
+            Some(schema) => assert_eq!(desc["outputSchema"], Value::Object((**schema).clone())),
+            None => assert_eq!(desc["outputSchema"], meta["rex-mcp/resultSchema"]),
+        }
+    }
+    let wait = listed
+        .iter()
+        .find(|t| t.name == "rex_terminals_waitForExit")
+        .unwrap();
+    assert!(
+        wait.output_schema.is_some(),
+        "waitForExit advertises outputSchema"
+    );
+    tools_client.cancel().await.unwrap();
+    code_client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_uncaught_tool_failure_fails_the_script_with_its_code_in_the_text() {
+    let client = connect(
+        ExposureMode::CodeMode,
+        fake_rex(Script::KeepsRunning).await,
+        Preset::ReadOnly,
+    )
+    .await;
+    let code = format!(
+        "const before = 1;\nawait tools.rex_terminals_writeLine({});\nreturn before;",
+        json!({ "sessionId": SESSION, "blockId": BLOCK, "text": "ls" })
+    );
+    let result = call(&client, "rex_execute", json!({ "code": code })).await;
+    assert_eq!(result.is_error, Some(true));
+    let text = &result.content[0].as_text().unwrap().text;
+    assert!(text.starts_with("ScriptError: PolicyDenied: "), "{text}");
+    assert!(
+        text.contains("script.ts"),
+        "the stack names the script: {text}"
+    );
+    let error = &result.meta.as_ref().unwrap().0[META_ERROR];
+    assert_eq!(error["code"], "ScriptError");
+    assert_eq!(error["causeCode"], "PolicyDenied");
+    client.cancel().await.unwrap();
+}
