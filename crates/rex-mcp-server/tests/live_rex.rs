@@ -448,6 +448,17 @@ async fn run_returns_exit_codes_and_output_for_quick_and_slow_programs() {
                 assert_eq!(r["output"], "a\nb", "{r}");
             }
         }
+        // Long output: the tail reaches the real last line.
+        let long = run(json!({
+            "sessionId": session, "anchorId": block, "script": "seq 1 20000",
+            "maxBytes": 200, "timeoutMs": 20000,
+        }))
+        .await;
+        assert!(
+            long["output"].as_str().unwrap().ends_with("20000"),
+            "{long}"
+        );
+        assert_eq!(long["truncated"], true);
         // `command` runs without a shell line, and keepOpen leaves the pane to read.
         let kept = run(json!({
             "sessionId": session, "anchorId": block, "command": ["echo", "kept"],

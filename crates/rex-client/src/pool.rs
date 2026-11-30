@@ -268,28 +268,40 @@ impl RexHostClient {
             .map(|n| n as usize)
             .unwrap_or(first_content.len());
         let blob_id = first.get("id").and_then(Value::as_u64);
-        if blob_id.is_none() || total <= limit {
+        // Without an id, the reply holds the whole output.
+        if blob_id.is_none() {
             return Ok(RexTerminalText::from_tail(&first_content, total, false));
         }
 
-        // Read just the trailing `limit` bytes via `blob_read`.
+        // Read the trailing `limit` bytes through to the end with `blob_read`. A page can be
+        // shorter than asked, since Rex budgets its JSON-encoded size.
         let id = blob_id.unwrap();
-        let offset = total.saturating_sub(limit);
-        let chunk = self
-            .call_block_method(
-                session_id,
-                block_id,
-                "blob_read",
-                Some(json!({ "id": id, "offset": offset, "max_bytes": limit })),
-                timeout,
-            )
-            .await?;
-        let content = chunk
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        Ok(RexTerminalText::from_tail(&content, total, offset > 0))
+        let start = total.saturating_sub(limit);
+        let (mut content, mut offset) = if start == 0 {
+            let read = first_content.len();
+            (first_content, read)
+        } else {
+            (String::new(), start)
+        };
+        loop {
+            let page = self
+                .call_block_method(
+                    session_id,
+                    block_id,
+                    "blob_read",
+                    Some(json!({ "id": id, "offset": offset, "max_bytes": limit })),
+                    timeout,
+                )
+                .await?;
+            let piece = page_text(&page);
+            content.push_str(piece);
+            offset += piece.len();
+            let eof = page.get("eof").and_then(Value::as_bool).unwrap_or(false);
+            if eof || piece.is_empty() || offset >= total {
+                break;
+            }
+        }
+        Ok(RexTerminalText::from_tail(&content, total, start > 0))
     }
 
     /// Reads a terminal's entire screen and scrollback, paging through `blob_read` when needed.
@@ -329,7 +341,7 @@ impl RexHostClient {
                         timeout,
                     )
                     .await?;
-                let piece = page.get("content").and_then(Value::as_str).unwrap_or("");
+                let piece = page_text(&page);
                 if piece.len() > MAX_TERMINAL_BYTES - content.len() {
                     return Err(RexError::TransferTooLarge {
                         max_bytes: MAX_TERMINAL_BYTES,
@@ -1001,6 +1013,14 @@ fn event_matches(
         .is_none_or(|name| [event.name, event.event_type, event.envelope_type].contains(&name))
         && session_id.is_none_or(|sid| event.session_id == Some(sid))
         && block_id.is_none_or(|bid| event.block_id == Some(bid))
+}
+
+/// The text of a `blob_read` page (`data`), or of a `format` reply (`content`).
+fn page_text(page: &Value) -> &str {
+    page.get("data")
+        .or_else(|| page.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
 }
 
 /// Multi-host runtime pool caching one persistent [`RexHostClient`] per host label/address.
