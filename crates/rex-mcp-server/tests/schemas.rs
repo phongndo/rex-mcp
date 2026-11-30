@@ -161,3 +161,39 @@ fn wait_for_exit_distinguishes_exit_timeout_and_errors() {
         assert!(op.errors.contains(&code), "{code}");
     }
 }
+
+/// `rex_describe` lists each tool's own error codes and the shared groups once, so describing
+/// every tool costs far less than repeating the shared codes in each one.
+#[test]
+fn compact_descriptions_list_shared_errors_once() {
+    use rex_mcp_server::describe_operation;
+    use rex_policy::{Preset, Principal};
+
+    let ops = build_catalog();
+    let principal = Principal::local_stdio(Preset::Full);
+    let size = |compact: bool| -> usize {
+        ops.iter()
+            .map(|op| {
+                describe_operation(&ops, &principal, op.name, compact)
+                    .to_string()
+                    .len()
+            })
+            .sum()
+    };
+    let (full, compact) = (size(false), size(true));
+    assert!(
+        compact * 2 < full,
+        "compact descriptions ({compact} bytes) should be under half the full ones ({full} bytes)"
+    );
+    for op in &ops {
+        let desc = describe_operation(&ops, &principal, op.name, true);
+        let groups = desc["sharedErrors"].as_array().unwrap();
+        assert!(groups.iter().any(|g| g == "common"), "{}", op.name);
+        assert_eq!(
+            groups.iter().any(|g| g == "rexApi"),
+            op.rex_api,
+            "{}",
+            op.name
+        );
+    }
+}

@@ -1365,7 +1365,7 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     TargetsSessionForBlock = "targets_sessionForBlock" {
-        "Resolve a block ID (such as REX_BLOCK on Rex preview.23+) to its owning session ID.",
+        "Find the session that holds a block. Use it when only REX_BLOCK is set: Rex 0.1.0-preview.23 and later no longer set REX_SESSION.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
         input: SessionForBlockArgs, output: SessionForBlockResult,

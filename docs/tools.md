@@ -14,6 +14,7 @@ Each client sees only the operations its preset allows. `rex_search` and `rex_de
 Every operation is defined once in Rust (`crates/rex-mcp-server/src/tools.rs`): an input type, an output type, and the error codes it can fail with. Both modes run on that one definition and use the same handlers and permission checks.
 
 - `rex_describe` and `describeTool(name)` return each operation's `inputSchema`, `outputSchema` and `errors`, a list of `{ code, description }`.
+- `describeTool(name)` lists every code the operation can fail with. To keep `rex_describe` small, each of its tools lists only its own codes, and its `sharedErrors` names the groups of codes it shares with other tools: `rexApi` for operations that call Rex, and `common` for all of them. The response lists each group's codes once, in its top-level `sharedErrors`.
 - In `tools` mode, `tools/list` carries the input schema, and also `outputSchema` for operations whose results are always small objects, such as the waits. Every tool's `_meta["rex-mcp/errors"]` lists its error codes, and `_meta["rex-mcp/resultSchema"]` holds the result schema when `outputSchema` is left out.
 - Operations that wrap one Rex API call return Rex's response unchanged. Their output schema says so, and `rexMethod` (or `rexBlockMethod` for terminal methods) names the Rex method whose output schema `server_help` reports.
 

@@ -217,9 +217,14 @@ impl RexMcpHandler {
                     .names
                     .or(args.name.map(|n| vec![n]))
                     .unwrap_or_default();
-                let descriptions: Vec<Value> =
-                    names.iter().map(|n| dispatcher.run_describe(n)).collect();
-                Ok(json!({ "tools": descriptions }))
+                let descriptions: Vec<Value> = names
+                    .iter()
+                    .map(|n| dispatcher.run_describe_compact(n))
+                    .collect();
+                Ok(json!({
+                    "tools": descriptions,
+                    "sharedErrors": crate::catalog::shared_error_docs(),
+                }))
             }
             "rex_execute" if self.mode == ExposureMode::CodeMode => {
                 let args: ExecuteArgs = serde_json::from_value(args).map_err(invalid)?;
@@ -426,7 +431,7 @@ fn rex_search_tool() -> Tool {
 fn rex_describe_tool() -> Tool {
     let mut tool = Tool::new(
         "rex_describe",
-        "Return input and output schemas, error codes, and scope metadata for one or more rex_* tools.",
+        "Return input and output schemas, error codes, and scope metadata for one or more rex_* tools. Each tool's `errors` lists its own codes; the codes it shares with other tools are in the response's top-level `sharedErrors`, under the group names its `sharedErrors` lists.",
         json_object(schema::input_schema::<DescribeArgs>()),
     );
     tool.meta = Some(tool_meta(&[ErrorCode::RexInvalidInput], None));

@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use djs_embed::{CallId, Data, HostFn, Image, Limits, Source, Step, Throw, Value};
 use futures_util::StreamExt;
@@ -222,6 +222,9 @@ async fn run_djs(
     let mut in_flight: FuturesUnordered<PendingFut> = FuturesUnordered::new();
 
     loop {
+        // The VM never reads a system clock: refresh `Date.now()` before every resume so time
+        // passes inside the script, such as across an awaited tool call.
+        vm.set_now(epoch_ms()).map_err(map_djs_error)?;
         match vm.step().map_err(map_djs_error)? {
             Step::Done => {
                 let data = vm
@@ -448,6 +451,13 @@ fn map_djs_error(err: djs_embed::Error) -> CodeModeError {
     }
 }
 
+/// Milliseconds since the Unix epoch, for the script's `Date.now()` and `new Date()`.
+fn epoch_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -470,6 +480,10 @@ mod tests {
                     "rex_terminals_waitForOutput" => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         Ok(json!({ "timedOut": false, "match": { "line": "ok", "groups": [] } }))
+                    }
+                    "rex_sleep" => {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Ok(json!({}))
                     }
                     "rex_fail" => Err(ToolFailure {
                         message: "RexSessionNotFound: no such session".to_owned(),
@@ -568,6 +582,33 @@ mod tests {
                 "name": "RexToolError",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn date_now_follows_the_wall_clock() {
+        let engine = DjsCodeModeEngine::new();
+        let code = r#"
+            const a = Date.now();
+            await tools.rex_sleep({});
+            const b = Date.now();
+            return { a, elapsed: b - a, year: new Date().getUTCFullYear() };
+        "#;
+        let out = engine
+            .execute(
+                code,
+                json!({}),
+                CodeModeLimits::default(),
+                Arc::new(MockDispatcher),
+            )
+            .await
+            .unwrap();
+        assert!(out.value["a"].as_f64().unwrap() > 1.6e12, "{}", out.value);
+        assert!(
+            out.value["elapsed"].as_f64().unwrap() >= 50.0,
+            "{}",
+            out.value
+        );
+        assert!(out.value["year"].as_u64().unwrap() >= 2025, "{}", out.value);
     }
 
     #[tokio::test]

@@ -193,8 +193,15 @@ impl RexDispatcher {
         ))
     }
 
+    /// The full description, with every error code, as `describeTool(name)` returns it.
     pub fn run_describe(&self, name: &str) -> Value {
-        describe_operation(&self.catalog, &self.principal, name)
+        describe_operation(&self.catalog, &self.principal, name, false)
+    }
+
+    /// The description `rex_describe` returns: the shared error codes are listed once per
+    /// response rather than in every tool.
+    pub fn run_describe_compact(&self, name: &str) -> Value {
+        describe_operation(&self.catalog, &self.principal, name, true)
     }
 
     /// Authorizes and executes a single Rex operation by name (`rex_<op>` or `<op>`).

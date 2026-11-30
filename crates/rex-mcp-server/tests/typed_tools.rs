@@ -314,6 +314,7 @@ async fn tools_list_and_rex_describe_expose_the_same_schemas_and_errors() {
             .text,
     )
     .unwrap();
+    let shared = &described["sharedErrors"];
     let described = described["tools"].as_array().unwrap();
     assert_eq!(described.len(), names.len());
     for (tool, desc) in listed
@@ -329,12 +330,20 @@ async fn tools_list_and_rex_describe_expose_the_same_schemas_and_errors() {
             tool.name
         );
         let meta = &tool.meta.as_ref().unwrap().0;
-        let codes: Vec<&Value> = desc["errors"]
+        // `errors` holds the tool's own codes; the shared groups are listed once per response.
+        let mut codes: Vec<&Value> = desc["errors"]
             .as_array()
             .unwrap()
             .iter()
             .map(|e| &e["code"])
             .collect();
+        for group in desc["sharedErrors"].as_array().unwrap() {
+            for shared in shared[group.as_str().unwrap()].as_array().unwrap() {
+                if !codes.contains(&&shared["code"]) {
+                    codes.push(&shared["code"]);
+                }
+            }
+        }
         assert_eq!(
             meta[META_ERRORS]
                 .as_array()

@@ -50,6 +50,10 @@ pub struct OperationSpec {
     pub output_schema: Value,
     /// Every code this tool can fail with.
     pub errors: Vec<ErrorCode>,
+    /// The codes particular to this tool, without the shared groups.
+    pub specific_errors: Vec<ErrorCode>,
+    /// Calls Rex's API, so it can also fail with every code in [`REX_API_ERRORS`].
+    pub rex_api: bool,
     /// Results are small objects that always travel as `structuredContent`, so `tools/list`
     /// can advertise `output_schema`.
     pub structured: bool,
@@ -82,6 +86,8 @@ impl OperationSpec {
             input_schema: schema::input_schema::<T::Input>(),
             output_schema,
             errors,
+            specific_errors: T::ERRORS.to_vec(),
+            rex_api: T::REX_API,
             structured: T::STRUCTURED,
             validate: |args| crate::tools::parse_input::<T>(args).map(drop),
         }
@@ -136,6 +142,37 @@ impl OperationSpec {
             .map(|c| json!({ "code": c.as_str(), "description": c.description() }))
             .collect()
     }
+
+    /// The error groups this tool shares with others, by name: see [`shared_error_docs`].
+    pub fn shared_error_groups(&self) -> Vec<&'static str> {
+        let mut groups = Vec::with_capacity(2);
+        if self.rex_api {
+            groups.push(REX_API_GROUP);
+        }
+        groups.push(COMMON_GROUP);
+        groups
+    }
+}
+
+/// Codes every Rex API tool can fail with.
+pub const REX_API_GROUP: &str = "rexApi";
+/// Codes every tool can fail with: policy, approvals, input and connection failures.
+pub const COMMON_GROUP: &str = "common";
+
+fn error_list(codes: &[ErrorCode]) -> Vec<Value> {
+    codes
+        .iter()
+        .map(|c| json!({ "code": c.as_str(), "description": c.description() }))
+        .collect()
+}
+
+/// `{ group: [{ code, description }] }` for the error groups named by
+/// [`OperationSpec::shared_error_groups`], listed once per `rex_describe` response.
+pub fn shared_error_docs() -> Value {
+    json!({
+        REX_API_GROUP: error_list(REX_API_ERRORS),
+        COMMON_GROUP: error_list(COMMON_ERRORS),
+    })
 }
 
 static CATALOG: LazyLock<Vec<OperationSpec>> = LazyLock::new(crate::tools::catalog_specs);
@@ -243,7 +280,15 @@ pub fn search_operations(
     json!({ "tools": tools, "total": total })
 }
 
-pub fn describe_operation(ops: &[OperationSpec], principal: &Principal, name: &str) -> Value {
+/// Describes one tool. `errors` lists every code it can fail with. With `compact`, it lists only
+/// the tool's own codes and `sharedErrors` names the groups whose codes it also shares, which
+/// the caller lists once (see [`shared_error_docs`]).
+pub fn describe_operation(
+    ops: &[OperationSpec],
+    principal: &Principal,
+    name: &str,
+    compact: bool,
+) -> Value {
     let bare = name.strip_prefix("rex_").unwrap_or(name);
     let Some(op) = ops.iter().find(|o| o.name == bare) else {
         return json!({ "error": format!("unknown tool `{name}`") });
@@ -263,8 +308,11 @@ pub fn describe_operation(ops: &[OperationSpec], principal: &Principal, name: &s
         "destructive": op.destructive,
         "inputSchema": op.input_schema,
         "outputSchema": op.output_schema,
-        "errors": op.error_docs(),
+        "errors": if compact { error_list(&op.specific_errors) } else { op.error_docs() },
     });
+    if compact {
+        desc["sharedErrors"] = json!(op.shared_error_groups());
+    }
     // Passthrough results are Rex's own; point at the schema `rex_server_help` reports.
     match op.kind {
         OperationKind::ControlMethod(method) => desc["rexMethod"] = json!(method),
