@@ -643,6 +643,9 @@ pub struct CreateWindowArgs {
     pub session_id: Id,
     /// The window's label.
     pub label: Option<String>,
+    /// The label under Rex's own name, accepted as before windows_create built its request.
+    #[schemars(skip)]
+    pub window_label: Option<String>,
     pub focus: Option<bool>,
     /// How the window's terminal starts, unless `layout` is given.
     #[serde(flatten)]

@@ -352,6 +352,62 @@ async fn host_list_tools_send_the_entry_and_the_id() {
     assert_eq!(error_code(&denied), "PolicyDenied");
 }
 
+#[tokio::test]
+async fn run_ratio_is_the_new_panes_share() {
+    let (config, log) = fake_rex(Some(0)).await;
+    for (placement, wire) in [
+        ("below", 0.75),
+        ("right", 0.75),
+        ("above", 0.25),
+        ("left", 0.25),
+    ] {
+        ok(&call(
+            config.clone(),
+            Preset::Full,
+            "rex_terminals_run",
+            json!({
+                "sessionId": SESSION, "script": "true", "placement": placement, "ratio": 0.25,
+                "timeoutMs": 5000,
+            }),
+        )
+        .await);
+        let sent = requests(&log, "session.new_split").pop().unwrap();
+        assert_eq!(sent["ratio"], json!(wire), "{placement}");
+    }
+}
+
+#[tokio::test]
+async fn send_keys_takes_one_to_256_keys() {
+    let (config, log) = fake_rex(None).await;
+    for keys in [json!([]), json!(vec!["a"; 257])] {
+        let result = call(
+            config.clone(),
+            Preset::Full,
+            "rex_terminals_sendKeys",
+            json!({ "sessionId": SESSION, "blockId": NEW_BLOCK, "keys": keys }),
+        )
+        .await;
+        assert_eq!(error_code(&result), "RexInvalidInput");
+    }
+    assert!(requests(&log, "block.event").is_empty());
+}
+
+#[tokio::test]
+async fn windows_create_still_takes_rexs_window_label() {
+    let (config, log) = fake_rex(None).await;
+    ok(&call(
+        config,
+        Preset::Full,
+        "rex_windows_create",
+        json!({ "sessionId": SESSION, "window_label": "old-style" }),
+    )
+    .await);
+    assert_eq!(
+        requests(&log, "session.new_window")[0]["window_label"],
+        "old-style"
+    );
+}
+
 /// A grant that may arrange panes but not write to terminals.
 fn layout_only() -> Principal {
     let mut principal = Principal::local_stdio(Preset::Sandboxed);

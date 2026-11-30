@@ -373,9 +373,10 @@ fn known_code(code: &str) -> bool {
     if CODES.contains(&code) {
         return true;
     }
+    // Only the canonical spelling: `f5`, not `f05` or `f+5`, since Rex gets the code as given.
     let numbered = |prefix: &str, max: u32| {
         code.strip_prefix(prefix)
-            .and_then(|n| n.parse::<u32>().ok())
+            .and_then(|n| n.parse::<u32>().ok().filter(|v| v.to_string() == n))
             .is_some_and(|n| n <= max)
     };
     (code.len() == 5 && code.starts_with("key_") && code.as_bytes()[4].is_ascii_lowercase())
@@ -426,7 +427,11 @@ mod tests {
     #[test]
     fn rejects_what_is_not_a_key() {
         for bad in [
-            "",
+            "f05",
+            "f00",
+            "digit_01",
+            "numpad_007",
+            "[F05]",
             "ctrl+",
             "hyper+a",
             "notakey",

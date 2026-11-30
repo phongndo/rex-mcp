@@ -356,6 +356,7 @@ fn is_long_running_tool(name: &str) -> bool {
             | "terminals_waitForOutput"
             | "terminals_waitForQuiet"
             | "terminals_waitForExit"
+            | "terminals_run"
             | "events_waitFor"
     )
 }

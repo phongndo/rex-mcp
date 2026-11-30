@@ -1092,8 +1092,9 @@ impl RexDispatcher {
             if let Some(anchor) = anchor {
                 payload["anchor_id"] = Value::String(anchor);
             }
+            // `ratio` is the new pane's share; Rex's is the share of the left or top side.
             if let Some(ratio) = args.ratio {
-                payload["ratio"] = json!(ratio);
+                payload["ratio"] = json!(if side == "after" { 1.0 - ratio } else { ratio });
             }
             client
                 .call("session.new_split", Some(payload), timeout)
@@ -1109,9 +1110,17 @@ impl RexDispatcher {
             })?
             .to_owned();
 
+        // From here the program may have run: an error names its pane, so the caller can look
+        // at it or close it rather than run the command again.
+        let in_pane = |e: rex_client::RexError| {
+            let e = ToolError::from(e);
+            let message = format!("{} (the command's pane is {block_id})", e.message);
+            ToolError::new(e.code, message).with("blockId", block_id.clone())
+        };
         let exit_code = client
             .wait_for_exit(&session_id, &block_id, args.timeout_ms.duration())
-            .await?;
+            .await
+            .map_err(in_pane)?;
         let tail = client
             .read_tail(
                 &session_id,
@@ -1119,21 +1128,23 @@ impl RexDispatcher {
                 Some(args.max_bytes.unwrap_or(RUN_TAIL_BYTES)),
                 timeout,
             )
-            .await?;
+            .await
+            .map_err(in_pane)?;
         let mut lines = tail.line_strings();
         while lines.last().is_some_and(|l| l.trim().is_empty()) {
             lines.pop();
         }
-        let closed = exit_code.is_some() && !keep_open;
-        if closed {
-            client
+        // Closing is tidying up: if it fails, the exit code and output still stand.
+        let closed = exit_code.is_some()
+            && !keep_open
+            && client
                 .call(
                     "block.close",
                     Some(json!({ "session_id": session_id, "block_id": block_id })),
                     timeout,
                 )
-                .await?;
-        }
+                .await
+                .is_ok();
         Ok(t::RunResult {
             timed_out: exit_code.is_none(),
             exit_code,
@@ -1211,7 +1222,7 @@ impl RexDispatcher {
                     None => args.terminal.layout(None),
                 };
                 let mut payload = json!({ "session_id": args.session_id, "layout": layout });
-                if let Some(label) = args.label {
+                if let Some(label) = args.label.or(args.window_label) {
                     payload["window_label"] = Value::String(label);
                 }
                 if let Some(focus) = args.focus {
@@ -1274,6 +1285,12 @@ impl RexDispatcher {
             }
             t::TerminalsSendKeys::NAME => {
                 let args = parse_input::<t::TerminalsSendKeys>(obj)?;
+                if !(1..=MAX_KEYS).contains(&args.keys.len()) {
+                    return Err(ToolError::invalid_input(format!(
+                        "rex_terminals_sendKeys: `keys` takes 1 to {MAX_KEYS} keys, got {}",
+                        args.keys.len()
+                    )));
+                }
                 // Parse every key first, so a typo sends nothing rather than half the keys.
                 let presses = args
                     .keys
@@ -1559,6 +1576,9 @@ fn withhold_copied_text(value: &mut Value) {
         _ => {}
     }
 }
+
+/// Most keys one rex_terminals_sendKeys call presses.
+const MAX_KEYS: usize = 256;
 
 /// `label (id), …` for an ambiguity error.
 fn describe_candidates(candidates: &[Value], id_field: &str) -> String {
