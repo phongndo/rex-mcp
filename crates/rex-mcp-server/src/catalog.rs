@@ -16,12 +16,13 @@ pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces)
 Workflow:
 1. Call rex_search({}) first to get `here` ({ sessionId, blockId }) and available namespaces/tools allowed by your grant.
 2. In Code Mode, use rex_execute to combine search, split, writeLine, waitForOutput, and readTail in one script — returning only the summary you need.
-3. Pass `host` (e.g. "z" or a server URL) on any operation to target another Rex host when your grant allows it; omit `host` for the local Rex server.
-4. To run a command and get its exit code and output, call rex_terminals_run: one call opens a pane, waits for the exit, reads the output and closes the pane. For an interactive program or a terminal that's already open: rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
-5. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
-6. Failures carry a stable error code. In Code Mode they throw a RexToolError: switch on `e.code` (also `e._tag`), e.g. RexSessionNotFound, RexTerminalExited, RexConnectionLost, PolicyDenied; `e.message` starts with "<code>: ". In tools mode the error text starts with the same prefix. rex_describe lists each tool's outputSchema and error codes.
-7. ApprovalRequired: {approvalId, ...} means your grant may ask the user. Tell the user the approvalId, then call rex_approvals_wait({ approvalId, timeoutMs }); it runs the original call once if approved. Never retry the original call.
-8. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal."#;
+3. sessionId, blockId, anchorId and windowId take a full ID, a label, or the end of an ID (a window also takes its position, such as 2); blocks and windows are looked up in the call's session.
+4. Pass `host` (e.g. "z" or a server URL) on any operation to target another Rex host when your grant allows it; omit `host` for the local Rex server.
+5. To run a command and get its exit code and output, call rex_terminals_run: one call opens a pane, waits for the exit, reads the output and closes the pane. For an interactive program or a terminal that's already open: rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
+6. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
+7. Failures carry a stable error code. In Code Mode they throw a RexToolError: switch on `e.code` (also `e._tag`), e.g. RexSessionNotFound, RexTerminalExited, RexConnectionLost, PolicyDenied; `e.message` starts with "<code>: ". In tools mode the error text starts with the same prefix. rex_describe lists each tool's outputSchema and error codes.
+8. ApprovalRequired: {approvalId, ...} means your grant may ask the user. Tell the user the approvalId, then call rex_approvals_wait({ approvalId, timeoutMs }); it runs the original call once if approved. Never retry the original call.
+9. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal."#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {

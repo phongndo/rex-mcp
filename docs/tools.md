@@ -49,6 +49,15 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 | `RexTerminalExited` | The program exited before `waitForOutput` matched. Details carry `exitCode`. |
 | `RexBlockClosed` | The pane closed. |
 
+## Naming targets
+
+`sessionId`, `blockId`, `anchorId` and `windowId` take a full ID (`session:…`, `block:…`, `window:…`), a label, the end of an ID (4 to 32 hex digits), or, for a window, its position such as `2`. Blocks and windows are looked up in the call's session.
+
+- **Before any check:** rex-mcp resolves the name to a full ID before it checks permissions, so the audit log and any approval request record the ID.
+- **No match:** fails with `RexSessionNotFound` for a session, or `RexNotFound` for a block or window.
+- **Several matches:** fails with `RexInvalidInput`, and the message lists the candidates' IDs.
+- **Limited grants:** a grant limited to some sessions matches only the sessions it may use. A label of any other session reads as not found.
+
 ## Code Mode
 
 `rex_execute` runs a JavaScript or TypeScript function body. Use `await` at the top level and `return` the result. Inside the script:

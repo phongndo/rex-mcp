@@ -42,17 +42,17 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
             let req: Value = serde_json::from_str(&text).unwrap();
             let result = match req["method"].as_str().unwrap() {
                 "session.list" => json!({"sessions":[
-                    {"session_id":"mine","label":"work-build"},
-                    {"session_id":"mine-personal","label":"personal"},
-                    {"session_id":"other","label":"work-test"}]}),
+                    {"session_id":"session:mine","label":"work-build"},
+                    {"session_id":"session:mine-personal","label":"personal"},
+                    {"session_id":"session:other","label":"work-test"}]}),
                 "target.resolve" => {
                     json!({"results":[{"query":"test","status":"ambiguous","candidates":[
-                        {"session_id":"other","label":"private"}, {"session_id":"mine","label":"visible"}
+                        {"session_id":"session:other","label":"private"}, {"session_id":"session:mine","label":"visible"}
                     ]}]})
                 }
                 "session.attach" => json!({}),
                 "session.view" => {
-                    assert_eq!(req["payload"]["session_id"], "mine");
+                    assert_eq!(req["payload"]["session_id"], "session:mine");
                     views += 1;
                     json!({"label":"work-build"})
                 }
@@ -81,8 +81,8 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
         .scopes
         .insert(rex_policy::Scope::RexServerAdmin);
     let ownership = OwnershipRegistry::new();
-    ownership.record_session(&principal.id, "local", "mine");
-    ownership.record_session(&principal.id, "local", "mine-personal");
+    ownership.record_session(&principal.id, "local", "session:mine");
+    ownership.record_session(&principal.id, "local", "session:mine-personal");
     let disp = RexDispatcher::new(
         Arc::new(RexRuntimePool::new(config)),
         Arc::new(build_catalog()),
@@ -92,14 +92,14 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
         WebhookBroker::default(),
     );
     let ok = disp
-        .dispatch("sessions_view", json!({"sessionId":"mine"}))
+        .dispatch("sessions_view", json!({"sessionId":"session:mine"}))
         .await
         .unwrap();
     assert_eq!(ok["label"], "work-build");
     for args in [
-        json!({"sessionId":"mine-personal","label":"work-build"}),
-        json!({"sessionId":"other","label":"work-build"}),
-        json!({"sessionId":"absent","label":"work-build"}),
+        json!({"sessionId":"session:mine-personal","label":"work-build"}),
+        json!({"sessionId":"session:other","label":"work-build"}),
+        json!({"sessionId":"session:absent","label":"work-build"}),
     ] {
         assert!(
             disp.dispatch("sessions_view", args)
@@ -112,7 +112,7 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
     let ambiguous = disp
         .dispatch(
             "sessions_view",
-            json!({"sessionId":"mine","session_id":"mine-personal"}),
+            json!({"sessionId":"session:mine","session_id":"session:mine-personal"}),
         )
         .await
         .unwrap_err();
@@ -123,8 +123,8 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
     assert!(
         disp.dispatch(
             "api_call",
-            json!({"method":"session.view","sessionId":"mine",
-        "payload":{"sessionId":"mine","session_id":"mine-personal"}})
+            json!({"method":"session.view","sessionId":"session:mine",
+        "payload":{"sessionId":"session:mine","session_id":"session:mine-personal"}})
         )
         .await
         .unwrap_err()
@@ -133,7 +133,7 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
     let listed = disp.dispatch("sessions_list", json!({})).await.unwrap();
     assert_eq!(
         listed["sessions"],
-        json!([{"session_id":"mine","label":"work-build"}])
+        json!([{"session_id":"session:mine","label":"work-build"}])
     );
     let resolved = disp
         .dispatch(
@@ -149,7 +149,7 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
         ("sessions_create", json!({"label":"outside"})),
         (
             "sessions_setLabel",
-            json!({"sessionId":"mine","label":"outside"}),
+            json!({"sessionId":"session:mine","label":"outside"}),
         ),
         ("api_call", json!({"method":"session.list"})),
     ] {

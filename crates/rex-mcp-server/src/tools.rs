@@ -151,7 +151,7 @@ pub struct NoArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -161,9 +161,9 @@ pub struct SessionArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockTarget {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex block ID (block:<uuid>).
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
     pub block_id: Id,
 }
 
@@ -615,7 +615,7 @@ pub struct PasteResult {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionLabelArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
     #[schemars(required)]
     pub label: Option<String>,
@@ -639,7 +639,7 @@ pub struct CreateSessionArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateWindowArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
     /// The window's label.
     pub label: Option<String>,
@@ -656,8 +656,9 @@ pub struct CreateWindowArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
     pub window_id: Option<String>,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -666,8 +667,9 @@ pub struct WindowArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FocusWindowArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
     pub window_id: Id,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -676,8 +678,9 @@ pub struct FocusWindowArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowLabelArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
     pub window_id: Option<String>,
     #[schemars(required)]
     pub label: Option<String>,
@@ -690,9 +693,9 @@ pub struct WindowLabelArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LooseBlockArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex block ID (block:<uuid>).
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
     #[schemars(required)]
     pub block_id: Option<String>,
     #[serde(flatten)]
@@ -702,9 +705,9 @@ pub struct LooseBlockArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ZoomArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex block ID (block:<uuid>).
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
     #[schemars(required)]
     pub block_id: Option<String>,
     pub zoomed: Option<bool>,
@@ -715,9 +718,9 @@ pub struct ZoomArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResizeArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex block ID (block:<uuid>).
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
     pub block_id: Option<String>,
     pub direction: Option<String>,
     pub delta: Option<f64>,
@@ -728,9 +731,9 @@ pub struct ResizeArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockLabelArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Rex block ID (block:<uuid>).
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
     pub block_id: Option<String>,
     #[schemars(required)]
     pub label: Option<String>,
@@ -795,10 +798,11 @@ impl Placement {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SplitBesideArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
-    /// Block or split ID to place beside; defaults to focused block.
+    /// Block (ID, label or end of its ID) or split ID to place beside; defaults to the focused block.
     pub anchor_id: Option<String>,
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
     pub window_id: Option<String>,
     pub placement: Placement,
     pub ratio: Option<f64>,
@@ -816,7 +820,7 @@ pub struct SplitBesideArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunArgs {
-    /// Rex session ID (session:<uuid>).
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
     pub session_id: Id,
     /// A shell command line, run with `sh -c`, such as "cargo test 2>&1 | tail". Pass this or
     /// `command`.
@@ -880,7 +884,7 @@ pub struct ResolveArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionForBlockArgs {
-    /// Rex block ID (block:<uuid>).
+    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
     pub block_id: Id,
     #[serde(flatten)]
     pub options: CallOptions,

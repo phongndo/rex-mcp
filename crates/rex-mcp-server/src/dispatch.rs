@@ -218,7 +218,6 @@ impl RexDispatcher {
             Value::Object(fields) => t::normalize_args(op.name, fields)?,
             _ => Map::new(),
         };
-        let original_args = self.can_escalate(op).then(|| Value::Object(obj.clone()));
         let requested_host = obj
             .get("host")
             .and_then(Value::as_str)
@@ -226,6 +225,11 @@ impl RexDispatcher {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let host = requested_host.as_deref().unwrap_or("local");
+        // Labels, window positions and ID suffixes become full IDs before anything reads the
+        // targets, so the permission check, the audit log, an approval record and the handler
+        // all see the same ID, and a label renamed later can't redirect an approved call.
+        self.resolve_targets(op, host, &mut obj).await?;
+        let original_args = self.can_escalate(op).then(|| Value::Object(obj.clone()));
         // Read the deadline the way the typed `CallOptions` does (aliases, whole floats), and keep
         // both spellings out of payloads forwarded to Rex.
         // Read the deadline the way the typed `CallOptions` does (whole floats too), and keep it
@@ -807,6 +811,149 @@ impl RexDispatcher {
     }
 
     /// Prefix checks use the current server label. A lookup failure leaves the target unauthorized.
+    /// Rewrites `sessionId`, `blockId`, `anchorId` and `windowId` arguments that name their
+    /// target by label, window position or ID suffix into full IDs, using Rex's `target.resolve`.
+    ///
+    /// A grant limited to some sessions only matches sessions it may use: a label of any other
+    /// session reads as not found, so labels can't be used to learn what else exists.
+    async fn resolve_targets(
+        &self,
+        op: &OperationSpec,
+        host: &str,
+        obj: &mut Map<String, Value>,
+    ) -> Result<(), ToolError> {
+        // Raw calls take Rex's own payload; webhook filters are checked by the broker.
+        if matches!(op.name, "api_call" | "targets_resolve") {
+            return Ok(());
+        }
+        let pending = |key: &str, prefixes: &[&str]| -> Option<String> {
+            let value = obj.get(key)?.as_str()?.trim();
+            (!value.is_empty() && !prefixes.iter().any(|p| value.starts_with(p)))
+                .then(|| value.to_owned())
+        };
+        let session_query = pending("sessionId", &["session:"]);
+        let block_queries: Vec<(&str, String)> = [
+            ("blockId", pending("blockId", &["block:"])),
+            ("anchorId", pending("anchorId", &["block:", "split:"])),
+        ]
+        .into_iter()
+        .filter_map(|(key, q)| q.map(|q| (key, q)))
+        .collect();
+        let window_query = pending("windowId", &["window:"]);
+        if session_query.is_none() && block_queries.is_empty() && window_query.is_none() {
+            return Ok(());
+        }
+        // Resolving reads Rex, so only for a grant that could read this host at all.
+        if !self.principal.policy.hosts.allows(host)
+            || !self.principal.policy.has_scope(rex_policy::Scope::RexRead)
+        {
+            return Ok(());
+        }
+        if let Some(grant) = &self.credential
+            && !grant.is_active().await
+        {
+            return Err(ToolError::denied(INACTIVE_CREDENTIAL));
+        }
+        let client = self.pool.client_for(Some(host)).await?;
+        let resolve = |kind: &'static str, query: String, session: Option<String>| {
+            let client = &client;
+            async move {
+                let mut payload = json!({ "kinds": [kind], "queries": [query] });
+                if let Some(session) = session {
+                    payload["scope"] = json!({ "session": session });
+                }
+                let res = client.call("target.resolve", Some(payload), None).await?;
+                Ok::<Value, ToolError>(res["results"][0].clone())
+            }
+        };
+
+        if let Some(query) = session_query {
+            let result = resolve("session", query.clone(), None).await?;
+            let mut candidates: Vec<Value> = match result["status"].as_str() {
+                Some("resolved") => vec![result["target"].clone()],
+                Some("ambiguous") => result["candidates"].as_array().cloned().unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            candidates.retain(|c| self.may_use_session(op, host, c));
+            let session_id = match candidates.as_slice() {
+                [one] => one["session_id"].as_str().unwrap_or_default().to_owned(),
+                [] => {
+                    return Err(ToolError::new(
+                        ErrorCode::RexSessionNotFound,
+                        format!("no session matches `{query}`"),
+                    ));
+                }
+                several => {
+                    return Err(ToolError::invalid_input(format!(
+                        "`{query}` matches several sessions; pass one of their IDs: {}",
+                        describe_candidates(several, "session_id")
+                    )));
+                }
+            };
+            obj.insert("sessionId".to_owned(), Value::String(session_id));
+        }
+
+        let session = obj
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let lookups = block_queries
+            .into_iter()
+            .map(|(key, q)| (key, "block", "block_id", q))
+            .chain(window_query.map(|q| ("windowId", "window", "window_id", q)));
+        for (key, kind, id_field, query) in lookups {
+            // Blocks and windows are looked up inside the call's session; without one, Rex
+            // reports the missing session itself.
+            let Some(session) = session.clone() else {
+                return Ok(());
+            };
+            let result = resolve(kind, query.clone(), Some(session)).await?;
+            let id = match result["status"].as_str() {
+                Some("resolved") => result["target"][id_field].as_str().map(str::to_owned),
+                Some("ambiguous") => {
+                    let candidates = result["candidates"].as_array().cloned().unwrap_or_default();
+                    return Err(ToolError::invalid_input(format!(
+                        "`{query}` matches several {kind}s; pass one of their IDs: {}",
+                        describe_candidates(&candidates, id_field)
+                    )));
+                }
+                _ => None,
+            };
+            let Some(id) = id else {
+                return Err(ToolError::new(
+                    ErrorCode::RexNotFound,
+                    format!("no {kind} in the session matches `{query}`"),
+                ));
+            };
+            obj.insert(key.to_owned(), Value::String(id));
+        }
+        Ok(())
+    }
+
+    /// Whether this grant may use the session `target.resolve` matched, for `op`.
+    fn may_use_session(&self, op: &OperationSpec, host: &str, target: &Value) -> bool {
+        if self.principal.policy.sessions == SessionRule::All {
+            return true;
+        }
+        let Some(session_id) = target["session_id"].as_str() else {
+            return false;
+        };
+        self.policy
+            .check(
+                &self.principal,
+                &ActionRequest {
+                    operation: op.name,
+                    required_scope: rex_policy::Scope::RexRead,
+                    is_mutation: false,
+                    host,
+                    session_id: Some(session_id),
+                    session_label: target["label"].as_str(),
+                    block_id: None,
+                },
+            )
+            .is_ok()
+    }
+
     async fn current_session_label(
         &self,
         host: &str,
@@ -1215,6 +1362,22 @@ fn contains_command(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(contains_command),
         _ => false,
     }
+}
+
+/// `label (id), …` for an ambiguity error.
+fn describe_candidates(candidates: &[Value], id_field: &str) -> String {
+    candidates
+        .iter()
+        .map(|c| {
+            let id = c[id_field].as_str().unwrap_or("?");
+            match (c["label"].as_str(), c["where"].as_str()) {
+                (Some(label), Some(place)) => format!("{label} ({id}, {place})"),
+                (Some(label), None) => format!("{label} ({id})"),
+                _ => id.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Arguments that become a terminal's options rather than fields of Rex's request.

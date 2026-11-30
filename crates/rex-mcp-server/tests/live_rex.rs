@@ -454,7 +454,10 @@ async fn run_returns_exit_codes_and_output_for_quick_and_slow_programs() {
             "keepOpen": true, "timeoutMs": 10000,
         }))
         .await;
-        assert_eq!((&kept["exitCode"], &kept["closed"]), (&json!(0), &json!(false)));
+        assert_eq!(
+            (&kept["exitCode"], &kept["closed"]),
+            (&json!(0), &json!(false))
+        );
         let tail = live
             .full
             .dispatch(
@@ -490,7 +493,69 @@ async fn run_returns_exit_codes_and_output_for_quick_and_slow_programs() {
             )
             .await
             .unwrap_err();
-        assert!(denied.is(rex_mcp_server::ErrorCode::PolicyDenied), "{denied}");
+        assert!(
+            denied.is(rex_mcp_server::ErrorCode::PolicyDenied),
+            "{denied}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn tools_accept_labels_and_confined_grants_cannot_resolve_others() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, block| async move {
+        let view = live
+            .full
+            .dispatch("sessions_view", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        let label = view["label"].as_str().unwrap().to_owned();
+        live.full
+            .dispatch(
+                "blocks_setLabel",
+                json!({ "sessionId": label, "blockId": block, "label": "scratch-shell" }),
+            )
+            .await
+            .unwrap();
+        // The session by label and the block by label reach the same terminal.
+        let by_label = live
+            .full
+            .dispatch(
+                "terminals_pwd",
+                json!({ "sessionId": label, "blockId": "scratch-shell" }),
+            )
+            .await
+            .unwrap();
+        let by_id = live
+            .full
+            .dispatch(
+                "terminals_pwd",
+                json!({ "sessionId": session, "blockId": block }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_label, by_id);
+        // So does the end of the block's ID.
+        let suffix = &block[block.len() - 8..];
+        live.full
+            .dispatch(
+                "terminals_pwd",
+                json!({ "sessionId": label, "blockId": suffix }),
+            )
+            .await
+            .unwrap();
+        // A sandboxed grant doesn't own this session, so its label reads as not found.
+        let hidden = live
+            .sandboxed
+            .dispatch("sessions_view", json!({ "sessionId": label }))
+            .await
+            .unwrap_err();
+        assert!(
+            hidden.is(rex_mcp_server::ErrorCode::RexSessionNotFound),
+            "{hidden}"
+        );
     })
     .await;
 }

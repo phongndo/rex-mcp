@@ -29,7 +29,7 @@ Defaults:
 - `pair`, `connect` and `auth token create` use `sandboxed`.
 - Pass `--preset` to choose another, and `--hosts` to allow specific Rex hosts (or `*`).
 
-A `sandboxed` grant owns the sessions it creates and the panes inside them. It can't see, read or type into anything else. Some operations always need an unrestricted grant, because they would reach beyond those sessions. One example is `tunnels_forward`, which opens a port on the server's machine.
+A `sandboxed` grant owns the sessions it creates and the panes inside them. It can't see, read or type into anything else. Labels resolve only to sessions it may use, so another session's label reads as not found. Some operations always need an unrestricted grant, because they would reach beyond those sessions. One example is `tunnels_forward`, which opens a port on the server's machine.
 
 ## Approvals
 
