@@ -83,12 +83,21 @@ impl RexWs {
 }
 
 /// A Rex control event received over `/api/control`.
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RexEventMessage {
     /// The event's position in the connection's event sequence.
     pub seq: u64,
     /// The event as Rex sent it (snake_case fields).
     pub payload: Value,
+    /// The order rex-mcp received it in, counted across every connection to this host.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub received: u64,
+    /// Not an event: the connection ended here, after every event it delivered. Events Rex
+    /// sends before the next connection attaches are lost.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub connection_ended: bool,
 }
 
 /// A borrowed view of the routing fields in a Rex server or session event.
@@ -183,6 +192,8 @@ pub struct RexControl {
     reconnect_token: Arc<RwLock<Option<String>>>,
     next_id: Arc<AtomicU64>,
     events: broadcast::Sender<RexEventMessage>,
+    /// The `received` number the next event gets.
+    received: Arc<AtomicU64>,
 }
 
 impl RexControl {
@@ -203,6 +214,7 @@ impl RexControl {
             reconnect_token: Arc::new(RwLock::new(None)),
             next_id: Arc::new(AtomicU64::new(1)),
             events,
+            received: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -212,6 +224,11 @@ impl RexControl {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<RexEventMessage> {
         self.events.subscribe()
+    }
+
+    /// The `received` number the next event will get: events from here on arrive after now.
+    pub fn received_count(&self) -> u64 {
+        self.received.load(Ordering::SeqCst)
     }
 
     /// Ensures the control WebSocket is connected and handshaked, returning its welcome metadata.
@@ -529,6 +546,7 @@ impl RexControl {
         let attached = Arc::new(Mutex::new(HashSet::new()));
         let pending_reader = pending.clone();
         let events_tx = self.events.clone();
+        let received = self.received.clone();
 
         tokio::spawn(async move {
             loop {
@@ -571,7 +589,12 @@ impl RexControl {
                                     Some("event") => {
                                         let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
                                         let payload = val["payload"].take();
-                                        let _ = events_tx.send(RexEventMessage { seq, payload });
+                                        let _ = events_tx.send(RexEventMessage {
+                                            seq,
+                                            payload,
+                                            received: received.fetch_add(1, Ordering::SeqCst),
+                                            connection_ended: false,
+                                        });
                                     }
                                     _ => {}
                                 }
@@ -582,6 +605,13 @@ impl RexControl {
                     }
                 }
             }
+            // Mark the end of this connection after its last event, so an event log can tell
+            // that what Rex sends before the next connection attaches is lost.
+            let _ = events_tx.send(RexEventMessage {
+                received: received.fetch_add(1, Ordering::SeqCst),
+                connection_ended: true,
+                ..RexEventMessage::default()
+            });
             // Drop all pending waiters so callers receive RexConnectionLost cleanly.
             pending_reader.lock().await.clear();
         });

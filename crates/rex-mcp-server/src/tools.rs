@@ -1334,6 +1334,8 @@ pub struct EventTimedOut {
     pub timed_out: Bool<true>,
     /// Pass as `after` to keep waiting from the same place.
     pub cursor: String,
+    /// True when events between `after` and `cursor` may have been missed, as for an event.
+    pub gap: bool,
 }
 
 /// Either a matching event (`timedOut: false`) or `{ timedOut: true, cursor }`.
@@ -1857,7 +1859,7 @@ tools! {
     }
     // --- Events, Webhooks, Targets, Hosts, Clients, Server, Creators ---
     EventsWaitFor = "events_waitFor" {
-        "Wait for a Rex event matching optional type, sessionId, and blockId filters. Resolves to { timedOut: false, event, cursor, gap } or { timedOut: true, cursor }. Pass `cursor` back as `after` to get the next matching event without missing any that arrived between calls; `gap: true` means some may have been missed.",
+        "Wait for a Rex event matching optional type, sessionId, and blockId filters. Resolves to { timedOut: false, event, cursor, gap } or { timedOut: true, cursor, gap }. Pass `cursor` back as `after` to get the next matching event without missing any that arrived between calls; `gap: true` means some may have been missed.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
         input: WaitForEventArgs, output: EventWait,

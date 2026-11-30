@@ -146,7 +146,7 @@ for (;;) {
 
 rex-mcp keeps the last 4096 events for each Rex host once a wait has started.
 
-- **When `gap` is true:** events after the cursor may have been lost, because the connection to Rex dropped, rex-mcp restarted, or the cursor is older than the kept events.
+- **When `gap` is true:** events after the cursor may have been lost, because the connection to Rex dropped, rex-mcp restarted, or the cursor is older than the kept events. A timed-out result reports `gap` too, since the next wait starts after the missing events.
 - **Filters:** pass the cursor with the same filters it came from.
 
 `terminals_readTail` returns the last lines of a terminal, and `terminals_read` returns its whole screen and scrollback.

@@ -159,7 +159,12 @@ pub enum RexEventWait {
         gap: bool,
     },
     /// Nothing matched in time. Pass `cursor` to the next wait to keep the place.
-    TimedOut { cursor: String },
+    TimedOut {
+        cursor: String,
+        /// Events between the starting cursor and `cursor` may have been missed. The next wait
+        /// starts after them, so this is the only report of them.
+        gap: bool,
+    },
 }
 
 impl RexHostClient {
@@ -710,14 +715,15 @@ impl RexHostClient {
     ) -> Result<RexEventWait, RexError> {
         let log = &self.events;
         self.recording
-            .call_once(|| crate::event_log::spawn_recorder(self.control.clone(), log));
-        // Without a cursor, start before attaching, so events Rex sends right after the attach
-        // count as "from now on".
+            .call_once(|| crate::event_log::spawn_recorder(&self.control, log));
+        // Without a cursor, the wait is for events received from now on: take the connection's
+        // receive count before attaching, so events Rex sends right after the attach count.
+        let since = after.is_none().then(|| self.control.received_count());
         let (mut from, stale) = match after.map(|c| log.parse_cursor(c)) {
             Some(Some(position)) => (position, false),
             // A cursor from an earlier rex-mcp process: everything kept is new to the caller.
             Some(None) => (log.first(), true),
-            None => (log.next(), false),
+            None => (0, false),
         };
         let disconnected = match session_id {
             Some(sid) => self.control.attach_watch(sid).await?,
@@ -734,11 +740,15 @@ impl RexHostClient {
             let changed = log.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            // Skip what was received before the wait began, including events the recorder
+            // stores only now.
+            if let Some(since) = since {
+                from = from.max(log.position_of(since));
+            }
             let scan = log.scan(from, |ev| {
                 event_matches(ev, event_type, session_id, block_id)
             });
-            // A wait without a cursor starts now, so nothing earlier counts as missed.
-            gap |= scan.gap && after.is_some();
+            gap |= scan.gap;
             if let Some((position, event)) = scan.hit {
                 return Ok(RexEventWait::Arrived {
                     event,
@@ -747,6 +757,13 @@ impl RexHostClient {
                 });
             }
             from = scan.next;
+            // Checked after every scan, so a stream of unrelated events can't outlast the deadline.
+            if Instant::now() >= deadline {
+                return Ok(RexEventWait::TimedOut {
+                    cursor: log.cursor(from),
+                    gap,
+                });
+            }
             tokio::select! {
                 biased;
                 () = &mut disconnected => {
@@ -756,7 +773,7 @@ impl RexHostClient {
                 }
                 () = &mut changed => {}
                 () = tokio::time::sleep_until(deadline.into()) => {
-                    return Ok(RexEventWait::TimedOut { cursor: log.cursor(from) });
+                    return Ok(RexEventWait::TimedOut { cursor: log.cursor(from), gap });
                 }
             }
         }
@@ -1181,6 +1198,7 @@ mod event_tests {
         let event = RexEventMessage {
             seq: 5,
             payload: body.clone(),
+            ..RexEventMessage::default()
         };
         assert_eq!(extract_child_exit(&event, "session:1", "block:2"), Some(7));
         assert_eq!(extract_child_exit(&event, "session:other", "block:2"), None);
@@ -1207,6 +1225,7 @@ mod event_tests {
             seq: 6,
             payload: json!({"type":"session_event","payload":{"session_id":"session:1","event":{
                 "type":"block_event","payload":{"block_id":"block:2"}}}}),
+            ..RexEventMessage::default()
         };
         assert!(event.view().is_none());
         assert!(event_matches(&event, None, None, None));

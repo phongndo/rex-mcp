@@ -1357,10 +1357,11 @@ impl RexDispatcher {
                             gap,
                         })
                     }
-                    rex_client::RexEventWait::TimedOut { cursor } => {
+                    rex_client::RexEventWait::TimedOut { cursor, gap } => {
                         t::EventWait::TimedOut(t::EventTimedOut {
                             timed_out: Bool,
                             cursor,
+                            gap,
                         })
                     }
                 })
