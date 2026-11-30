@@ -9,6 +9,45 @@ rex-mcp exposes Rex operations in two modes.
 
 Each client sees only the operations its preset allows. `rex_search` and `rex_describe` list them with their schemas and required scopes.
 
+## Schemas and errors
+
+Every operation is defined once in Rust (`crates/rex-mcp-server/src/tools.rs`): an input type, an output type, and the error codes it can fail with. Both modes run on that one definition and use the same handlers and permission checks.
+
+- `rex_describe` and `describeTool(name)` return each operation's `inputSchema`, `outputSchema` and `errors`, a list of `{ code, description }`.
+- In `tools` mode, `tools/list` carries the input schema, and also `outputSchema` for operations whose results are always small objects, such as the waits. Every tool's `_meta["rex-mcp/errors"]` lists its error codes, and `_meta["rex-mcp/resultSchema"]` holds the result schema when `outputSchema` is left out.
+- Operations that wrap one Rex API call return Rex's response unchanged. Their output schema says so, and `rexMethod` (or `rexBlockMethod` for terminal methods) names the Rex method whose output schema `server_help` reports.
+
+A failure has a stable code, a readable message and, for some codes, details:
+
+| Where | What you get |
+|---|---|
+| Code Mode | A thrown `RexToolError`. Switch on `e.code` (also available as `e._tag`). `e.message` is `"<code>: <text>"`. Details are own properties, such as `e.exitCode` or `e.approvalId`. |
+| `tools` mode | A result with `isError: true` whose text is `"<code>: <text>"`, and the same tagged object in `_meta["rex-mcp/error"]`. |
+
+```ts
+try {
+  const r = await tools.rex_terminals_waitForExit({ sessionId, blockId, timeoutMs: 60000 });
+  if (r.timedOut) return "still running";
+  return r.exit.exitCode === 0 ? "passed" : `failed with ${r.exit.exitCode}`;
+} catch (e) {
+  if (e.code === "RexConnectionLost") return "lost the connection to Rex; the program may still be running";
+  if (e.code === "RexBlockClosed") return "the pane closed";
+  throw e;
+}
+```
+
+A non-zero exit code and a timeout are results, not errors. Common codes:
+
+| Code | Meaning |
+|---|---|
+| `PolicyDenied` | The grant does not allow the call. |
+| `ApprovalRequired` | The grant can ask the user. Details carry `approvalId`. |
+| `RexInvalidInput` | Arguments are missing or malformed. The message names the tool and the field. |
+| `RexConnectionLost` | The connection to Rex dropped during the call. |
+| `RexSessionNotFound`, `RexNotFound` | The session, block or other target does not exist. |
+| `RexTerminalExited` | The program exited before `waitForOutput` matched. Details carry `exitCode`. |
+| `RexBlockClosed` | The pane closed. |
+
 ## Code Mode
 
 `rex_execute` runs a JavaScript or TypeScript function body. Use `await` at the top level and `return` the result. Inside the script:
@@ -48,7 +87,7 @@ Long scripts and waits send MCP progress notifications every 15 seconds so clien
 | `terminals_waitForExit` | The program in the terminal exits |
 | `events_waitFor` | A matching Rex event arrives |
 
-Waits are driven by Rex's output stream, not by polling. Regular expressions use the Rust `regex` crate, which runs in linear time. A wait that runs out of time returns `{ timedOut: true }`, not an error.
+Waits are driven by Rex's output stream, not by polling. Regular expressions use the Rust `regex` crate, which runs in linear time. A wait that runs out of time returns `{ timedOut: true }`, not an error. If the connection to Rex drops during `terminals_waitForExit` or `events_waitFor`, the wait fails with `RexConnectionLost` rather than waiting out its timeout.
 
 `terminals_readTail` returns the last lines of a terminal, and `terminals_read` returns its whole screen and scrollback.
 

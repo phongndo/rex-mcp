@@ -75,8 +75,9 @@ A single-user OAuth 2.1 authorization server and credential store.
 
 The MCP server, built on [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk).
 
-- **Catalog.** Describes each operation: its schema, required scope, and whether it is read-only or destructive.
-- **Dispatcher.** Checks a call against the caller's grant, then runs it on `rex-client`.
+- **Typed tools.** Each operation is a Rust type implementing `RexTool`: a serde/schemars input struct, an output type, the error codes it can return, its scope and its kind. The catalog, the JSON Schemas for inputs and outputs, `rex_describe` and `tools/list` are generated from these types once per process.
+- **Errors.** A failure is a `ToolError` with a stable `ErrorCode`, a message and details. It renders as `Code: message`. Code Mode throws it as a `RexToolError`, and Tools mode returns it as an error result with the tagged object in `_meta`.
+- **Dispatcher.** Checks a call against the caller's grant on the raw arguments, parses them into the tool's input type, then runs the typed handler on `rex-client`. Code Mode and Tools mode share this path.
 - **Transports.** stdio, and Streamable HTTP behind bearer authentication.
 - **Progress.** Long waits and scripts send progress notifications every 15 seconds.
 - **Files.** Paged reads use cursors bound to the grant, host, session, pane and path. Each grant can run two transfers at a time.
