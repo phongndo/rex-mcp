@@ -548,6 +548,8 @@ impl RexDispatcher {
                     | "server_stop"
                     | "server_reloadConfig"
                     | "tunnels_forward"
+                    | "hosts_put"
+                    | "hosts_remove"
             )
             && !self.waived(op.name)
         {
@@ -715,7 +717,13 @@ impl RexDispatcher {
                 op.validate(&obj)?;
                 let payload = to_snake_payload(&obj, &["host", "requestTimeoutMs"]);
                 let payload_opt = (!payload.is_empty()).then_some(Value::Object(payload));
-                client.call(method, payload_opt, timeout).await?
+                let res = client.call(method, payload_opt, timeout).await?;
+                // Hosts named by label resolve through the local host list: drop the cached
+                // routes when it changes.
+                if method == "hosts.remove" && host == "local" {
+                    self.pool.forget_host_labels().await;
+                }
+                res
             }
             OperationKind::BlockMethod(short_method) => {
                 op.validate(&obj)?;
@@ -1213,6 +1221,16 @@ impl RexDispatcher {
                     .call("session.new_window", Some(payload), timeout)
                     .await?;
                 emit::<t::WindowsCreate>(RexResponse(res))
+            }
+            t::HostsPut::NAME => {
+                let args = parse_input::<t::HostsPut>(obj)?;
+                let payload = json!({ "host": args.entry });
+                let res = client.call("hosts.put", Some(payload), timeout).await?;
+                // Hosts named by label resolve through this list: drop the cached routes.
+                if host == "local" {
+                    self.pool.forget_host_labels().await;
+                }
+                emit::<t::HostsPut>(RexResponse(res))
             }
             t::LayersCreate::NAME => {
                 let args = parse_input::<t::LayersCreate>(obj)?;

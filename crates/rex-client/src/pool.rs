@@ -1071,6 +1071,17 @@ fn event_matches(
         && block_id.is_none_or(|bid| event.block_id == Some(bid))
 }
 
+/// A server address rather than a host label.
+fn is_direct_address(name: &str) -> bool {
+    name.starts_with('/')
+        || name.starts_with("unix://")
+        || name.starts_with("http://")
+        || name.starts_with("https://")
+        || name.starts_with("ws://")
+        || name.starts_with("wss://")
+        || name.contains(':')
+}
+
 /// The text of a `blob_read` page (`data`), or of a `format` reply (`content`).
 fn page_text(page: &Value) -> &str {
     page.get("data")
@@ -1099,6 +1110,15 @@ impl RexRuntimePool {
     }
 
     /// Returns a client for `"local"` (or `None`) or resolves a host label/address via `hosts.list()`.
+    /// Forgets the clients of hosts named by label, so the next call looks the label up in
+    /// `hosts.list` again. Call it after the local host list changes.
+    pub async fn forget_host_labels(&self) {
+        self.remotes
+            .lock()
+            .await
+            .retain(|name, _| is_direct_address(name));
+    }
+
     pub async fn client_for(&self, host: Option<&str>) -> Result<Arc<RexHostClient>, RexError> {
         let Some(name) = host
             .map(str::trim)
@@ -1112,14 +1132,7 @@ impl RexRuntimePool {
         }
 
         // Direct address (socket path or URL) works without querying hosts.list.
-        let endpoint_str = if name.starts_with('/')
-            || name.starts_with("unix://")
-            || name.starts_with("http://")
-            || name.starts_with("https://")
-            || name.starts_with("ws://")
-            || name.starts_with("wss://")
-            || name.contains(':')
-        {
+        let endpoint_str = if is_direct_address(name) {
             name.to_owned()
         } else {
             let list = self.local.call("hosts.list", None, None).await?;
@@ -1231,5 +1244,24 @@ mod event_tests {
         assert!(event_matches(&event, None, None, None));
         assert!(!event_matches(&event, None, Some("session:1"), None));
         assert!(!event_matches(&event, Some("block_event"), None, None));
+    }
+
+    #[tokio::test]
+    async fn forgetting_host_labels_keeps_direct_addresses() {
+        let pool = RexRuntimePool::new(RexConfig::with_address("ws://127.0.0.1:1").unwrap());
+        let direct = pool.client_for(Some("ws://127.0.0.1:2")).await.unwrap();
+        pool.remotes.lock().await.insert(
+            "studio".to_owned(),
+            Arc::new(RexHostClient::new(
+                RexConfig::with_address("ws://127.0.0.1:3").unwrap(),
+            )),
+        );
+        pool.forget_host_labels().await;
+        let remotes = pool.remotes.lock().await;
+        assert!(
+            !remotes.contains_key("studio"),
+            "a label is looked up again"
+        );
+        assert!(Arc::ptr_eq(&remotes["ws://127.0.0.1:2"], &direct));
     }
 }

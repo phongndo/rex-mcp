@@ -1072,9 +1072,9 @@ pub struct ClipboardReadArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPutArgs {
-    /// The host to add, or to store in place of the host with the same `id`, as Rex's
-    /// rex_hosts_list returns hosts.
-    pub host: Map<String, Value>,
+    /// The host entry to add, or to store in place of the entry with the same `id`, shaped as
+    /// rex_hosts_list returns them. (`host`, as on every tool, picks the Rex server to change.)
+    pub entry: Map<String, Value>,
     #[serde(flatten)]
     pub options: CallOptions,
 }
@@ -1908,9 +1908,9 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     HostsPut = "hosts_put" {
-        "Add a host to the Rex server's host list, or replace the one with the same id.",
+        "Add an entry to the Rex server's host list, or replace the one with the same id. Pass the entry as `entry`.",
         scope: RexServerAdmin, mutation: true, destructive: true,
-        kind: ControlMethod("hosts.put"),
+        kind: Composed,
         input: HostPutArgs, output: RexResponse,
         errors: [], rex_api: true, structured: false,
     }

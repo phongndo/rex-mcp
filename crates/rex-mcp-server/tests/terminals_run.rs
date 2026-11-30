@@ -319,6 +319,39 @@ async fn pane_tools_pass_terminal_options_through() {
     assert!(created.get("cwd").is_none() && created.get("login").is_none());
 }
 
+#[tokio::test]
+async fn host_list_tools_send_the_entry_and_the_id() {
+    let (config, log) = fake_rex(None).await;
+    let entry = json!({ "id": "host:x", "label": "studio", "endpoints": ["studio.ts.net"] });
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_hosts_put",
+        json!({ "entry": entry, "host": "local" }),
+    )
+    .await);
+    assert_eq!(requests(&log, "hosts.put"), vec![json!({ "host": entry })]);
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_hosts_remove",
+        json!({ "id": "host:x" }),
+    )
+    .await);
+    assert_eq!(
+        requests(&log, "hosts.remove"),
+        vec![json!({ "id": "host:x" })]
+    );
+    let denied = call(
+        config,
+        Preset::Operator,
+        "rex_hosts_remove",
+        json!({ "id": "host:x" }),
+    )
+    .await;
+    assert_eq!(error_code(&denied), "PolicyDenied");
+}
+
 /// A grant that may arrange panes but not write to terminals.
 fn layout_only() -> Principal {
     let mut principal = Principal::local_stdio(Preset::Sandboxed);
@@ -361,3 +394,23 @@ async fn choosing_a_terminals_program_needs_rex_write() {
     .await);
 }
 
+#[tokio::test]
+async fn a_confined_grant_cannot_change_the_host_list() {
+    let (config, log) = fake_rex(None).await;
+    let mut principal = Principal::local_stdio(Preset::Sandboxed);
+    principal
+        .policy
+        .scopes
+        .insert(rex_policy::Scope::RexServerAdmin);
+    for (tool, args) in [
+        (
+            "rex_hosts_put",
+            json!({ "entry": { "id": "host:x", "label": "x" } }),
+        ),
+        ("rex_hosts_remove", json!({ "id": "host:x" })),
+    ] {
+        let result = call_as(config.clone(), principal.clone(), tool, args).await;
+        assert_eq!(error_code(&result), "PolicyDenied", "{tool}");
+    }
+    assert!(requests(&log, "hosts.put").is_empty() && requests(&log, "hosts.remove").is_empty());
+}

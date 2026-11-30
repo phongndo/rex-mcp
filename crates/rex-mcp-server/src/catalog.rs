@@ -196,6 +196,7 @@ fn result_method(name: &str, kind: OperationKind) -> Option<String> {
             "windows_create" => Some("session.new_window".to_owned()),
             "sessions_create" => Some("session.create".to_owned()),
             "layers_create" => Some("session.new_layer".to_owned()),
+            "hosts_put" => Some("hosts.put".to_owned()),
             "blocks_move" => Some("session.move_block".to_owned()),
             _ => None,
         },
