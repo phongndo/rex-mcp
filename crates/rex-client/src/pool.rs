@@ -762,6 +762,45 @@ impl RexHostClient {
         }
     }
 
+    /// Downloads a regular file on a terminal's machine via `download_begin` + `rex.data.bytes.v1`.
+    ///
+    /// Relative paths resolve against the terminal foreground process's working directory; a leading
+    /// `~` expands to the home directory on the target host.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_file(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        path: &str,
+        if_none_match: Option<&str>,
+        max_bytes: Option<usize>,
+        stall_timeout: Option<Duration>,
+        request_timeout: Option<Duration>,
+    ) -> Result<RexDownloadedFile, RexError> {
+        let limit = max_bytes.unwrap_or(DEFAULT_MAX_FILE_BYTES);
+        let (info, stream) = self
+            .open_file(
+                session_id,
+                block_id,
+                path,
+                if_none_match,
+                limit as u64,
+                stall_timeout,
+                request_timeout,
+            )
+            .await?;
+        let not_modified = stream.is_none();
+        let bytes = match stream {
+            Some(mut stream) => stream.read_page(limit).await?.0,
+            None => Vec::new(),
+        };
+        Ok(RexDownloadedFile {
+            info,
+            bytes,
+            not_modified,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn open_file(
         &self,
