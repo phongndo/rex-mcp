@@ -302,7 +302,10 @@ async fn tunnels_reach_a_dev_server_in_the_session() {
             )
             .await
             .unwrap_err();
-        assert!(denied.starts_with("PolicyDenied:"), "{denied}");
+        assert!(
+            denied.is(rex_mcp_server::ErrorCode::PolicyDenied),
+            "{denied}"
+        );
 
         live.full
             .dispatch(
@@ -326,9 +329,11 @@ async fn an_approved_call_runs_once_and_remember_grants_the_session() {
             .dispatch("terminals_writeLine", args.clone())
             .await
             .unwrap_err();
-        let pending: Value =
-            serde_json::from_str(error.strip_prefix("ApprovalRequired: ").expect(&error)).unwrap();
-        let id = pending["approvalId"].as_str().unwrap();
+        assert!(
+            error.is(rex_mcp_server::ErrorCode::ApprovalRequired),
+            "{error}"
+        );
+        let id = error.details["approvalId"].as_str().unwrap();
         live.store.decide_approval(id, true, true).unwrap();
         let ran = live
             .asking

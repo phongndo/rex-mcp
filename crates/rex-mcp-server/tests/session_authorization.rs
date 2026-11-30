@@ -99,16 +99,27 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
     for args in [
         json!({"sessionId":"mine-personal","label":"work-build"}),
         json!({"sessionId":"other","label":"work-build"}),
-        json!({"sessionId":"mine","session_id":"mine-personal"}),
         json!({"sessionId":"absent","label":"work-build"}),
     ] {
         assert!(
             disp.dispatch("sessions_view", args)
                 .await
                 .unwrap_err()
-                .starts_with("PolicyDenied:")
+                .is(rex_mcp_server::ErrorCode::PolicyDenied)
         );
     }
+    // Disagreeing aliases are rejected before any check, so neither spelling can smuggle a target.
+    let ambiguous = disp
+        .dispatch(
+            "sessions_view",
+            json!({"sessionId":"mine","session_id":"mine-personal"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        ambiguous.is(rex_mcp_server::ErrorCode::RexInvalidInput),
+        "{ambiguous}"
+    );
     assert!(
         disp.dispatch(
             "api_call",
@@ -117,7 +128,7 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
         )
         .await
         .unwrap_err()
-        .starts_with("PolicyDenied:")
+        .is(rex_mcp_server::ErrorCode::PolicyDenied)
     );
     let listed = disp.dispatch("sessions_list", json!({})).await.unwrap();
     assert_eq!(
@@ -155,7 +166,7 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
         disp.dispatch("sessions_list", json!({}))
             .await
             .unwrap_err()
-            .starts_with("PolicyDenied:")
+            .is(rex_mcp_server::ErrorCode::PolicyDenied)
     );
     drop(disp);
     assert_eq!(server.await.unwrap(), 1);

@@ -16,10 +16,15 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rex_client::{RexError, RexHostClient};
-use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
+
+use crate::error::{ErrorCode, ToolError};
+use crate::schema::Bool;
+use crate::tools::{
+    BodyEncoding, FetchArgs, FetchResult, ForwardArgs, ForwardClosed, ForwardList, ForwardSummary,
+};
 
 const DEFAULT_FETCH_BYTES: u64 = 1 << 20;
 const MAX_FETCH_BYTES: u64 = 8 << 20;
@@ -57,30 +62,19 @@ impl Drop for BlockGuard {
     }
 }
 
-fn str_arg<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s)),
-        Some(_) => Err(format!("RexInvalidInput: {key} must be a string")),
+fn nonzero_port(port: u16) -> Result<u16, ToolError> {
+    if port == 0 {
+        return Err(ToolError::invalid_input("port must be a TCP port"));
     }
+    Ok(port)
 }
 
-fn port_arg(obj: &Map<String, Value>, key: &str, allow_zero: bool) -> Result<Option<u16>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .filter(|n| allow_zero || *n > 0)
-            .map(Some)
-            .ok_or_else(|| format!("RexInvalidInput: {key} must be a TCP port")),
-    }
-}
-
-fn target_host(obj: &Map<String, Value>) -> Result<&str, String> {
-    let host = str_arg(obj, "targetHost")?.unwrap_or("127.0.0.1").trim();
+fn target_host(host: Option<&str>) -> Result<&str, ToolError> {
+    let host = host.unwrap_or("127.0.0.1").trim();
     if host.is_empty() || host.len() > 253 || host.chars().any(|c| c.is_whitespace() || c == '/') {
-        return Err("RexInvalidInput: targetHost must be a host name or IP address".into());
+        return Err(ToolError::invalid_input(
+            "targetHost must be a host name or IP address",
+        ));
     }
     Ok(host)
 }
@@ -96,114 +90,99 @@ fn host_port(host: &str, port: u16) -> String {
 /// Sends one HTTP/1.1 request through a temporary dial tunnel and returns the response.
 pub(crate) async fn fetch(
     client: Arc<RexHostClient>,
-    session: &str,
-    obj: &Map<String, Value>,
-) -> Result<Value, String> {
-    let host = target_host(obj)?;
-    let port = port_arg(obj, "port", false)?.ok_or("RexInvalidInput: port is required")?;
-    let method = str_arg(obj, "method")?.unwrap_or("GET");
+    args: &FetchArgs,
+) -> Result<FetchResult, ToolError> {
+    let session = args.session_id.as_str();
+    let host = target_host(args.target_host.as_deref())?;
+    let port = nonzero_port(args.port)?;
+    let method = args.method.as_deref().unwrap_or("GET");
     let method = hyper::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-        .map_err(|_| "RexInvalidInput: invalid HTTP method")?;
-    let path = str_arg(obj, "path")?.unwrap_or("/");
+        .map_err(|_| ToolError::invalid_input("invalid HTTP method"))?;
+    let path = args.path.as_deref().unwrap_or("/");
     if !path.starts_with('/') || path.chars().any(|c| c.is_control() || c == ' ') {
-        return Err("RexInvalidInput: path must start with / and contain no spaces".into());
-    }
-    let max_bytes = match obj.get("maxBytes") {
-        None | Some(Value::Null) => DEFAULT_FETCH_BYTES,
-        Some(v) => v
-            .as_u64()
-            .filter(|n| (1..=MAX_FETCH_BYTES).contains(n))
-            .ok_or_else(|| {
-                format!("RexInvalidInput: maxBytes must be between 1 and {MAX_FETCH_BYTES}")
-            })?,
-    };
-    let timeout = obj
-        .get("timeoutMs")
-        .and_then(Value::as_u64)
-        .map(|ms| Duration::from_millis(ms).min(MAX_FETCH_TIMEOUT))
-        .unwrap_or(DEFAULT_FETCH_TIMEOUT);
-    let body = match (
-        str_arg(obj, "body")?,
-        str_arg(obj, "bodyEncoding")?.unwrap_or("utf8"),
-    ) {
-        (None, _) => Bytes::new(),
-        (Some(text), "utf8") => Bytes::copy_from_slice(text.as_bytes()),
-        (Some(text), "base64") => Bytes::from(
-            STANDARD
-                .decode(text)
-                .map_err(|e| format!("RexInvalidInput: invalid base64 body: {e}"))?,
-        ),
-        _ => return Err("RexInvalidInput: bodyEncoding must be utf8 or base64".into()),
-    };
-    if body.len() > MAX_REQUEST_BODY {
-        return Err(format!(
-            "RexInvalidInput: body exceeds {MAX_REQUEST_BODY} bytes"
+        return Err(ToolError::invalid_input(
+            "path must start with / and contain no spaces",
         ));
     }
-    let mut request = hyper::Request::builder().method(method).uri(path);
-    let headers = match obj.get("headers") {
-        None | Some(Value::Null) => None,
-        Some(headers) => Some(
-            headers
-                .as_object()
-                .ok_or("RexInvalidInput: headers must be an object of strings")?,
+    let max_bytes = match args.max_bytes {
+        None => DEFAULT_FETCH_BYTES,
+        Some(n) if (1..=MAX_FETCH_BYTES).contains(&n) => n,
+        Some(_) => {
+            return Err(ToolError::invalid_input(format!(
+                "maxBytes must be between 1 and {MAX_FETCH_BYTES}"
+            )));
+        }
+    };
+    let timeout = args
+        .timeout_ms
+        .map(|ms| ms.duration().min(MAX_FETCH_TIMEOUT))
+        .unwrap_or(DEFAULT_FETCH_TIMEOUT);
+    let body = match (&args.body, args.body_encoding.unwrap_or_default()) {
+        (None, _) => Bytes::new(),
+        (Some(text), BodyEncoding::Utf8) => Bytes::copy_from_slice(text.as_bytes()),
+        (Some(text), BodyEncoding::Base64) => Bytes::from(
+            STANDARD
+                .decode(text)
+                .map_err(|e| ToolError::invalid_input(format!("invalid base64 body: {e}")))?,
         ),
     };
+    if body.len() > MAX_REQUEST_BODY {
+        return Err(ToolError::invalid_input(format!(
+            "body exceeds {MAX_REQUEST_BODY} bytes"
+        )));
+    }
+    let mut request = hyper::Request::builder().method(method).uri(path);
+    let headers = args.headers.as_ref();
     // Default Host to the target unless the caller set one (e.g. for a virtual host).
     if !headers.is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("host"))) {
         request = request.header(hyper::header::HOST, host_port(host, port));
     }
     if let Some(headers) = headers {
         for (name, value) in headers {
-            let value = value
-                .as_str()
-                .ok_or("RexInvalidInput: header values must be strings")?;
             let name = hyper::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| format!("RexInvalidInput: invalid header name `{name}`"))?;
-            let value = hyper::header::HeaderValue::from_str(value)
-                .map_err(|_| format!("RexInvalidInput: invalid value for header `{name}`"))?;
+                .map_err(|_| ToolError::invalid_input(format!("invalid header name `{name}`")))?;
+            let value = hyper::header::HeaderValue::from_str(value).map_err(|_| {
+                ToolError::invalid_input(format!("invalid value for header `{name}`"))
+            })?;
             request = request.header(name, value);
         }
     }
     let request = request
         .body(Full::new(body))
-        .map_err(|e| format!("RexInvalidInput: {e}"))?;
+        .map_err(|e| ToolError::invalid_input(e.to_string()))?;
 
     let block = client
         .create_dial_tunnel(session, host, port, Some("rex-mcp fetch"), None, None)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     let guard = BlockGuard {
         client: client.clone(),
         session: session.to_owned(),
         block: Some(block.clone()),
     };
     let exchange = async {
-        let stream = client
-            .open_tunnel_stream(session, &block, None)
-            .await
-            .map_err(|e| e.to_string())?;
+        let stream = client.open_tunnel_stream(session, &block, None).await?;
+        let tunnel_failed = |what: String| ToolError::new(ErrorCode::RexTunnelFailed, what);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|e| format!("RexTunnelFailed: HTTP handshake failed: {e}"))?;
+            .map_err(|e| tunnel_failed(format!("HTTP handshake failed: {e}")))?;
         let driver = tokio::spawn(connection);
         let response = sender.send_request(request).await.map_err(|e| {
-            format!(
-                "RexTunnelFailed: no HTTP response from {}: {e}",
+            tunnel_failed(format!(
+                "no HTTP response from {}: {e}",
                 host_port(host, port)
-            )
+            ))
         })?;
         let status = response.status();
-        let mut headers = Map::new();
+        let mut headers = std::collections::BTreeMap::<String, String>::new();
         for (name, value) in response.headers() {
             let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
             match headers.get_mut(name.as_str()) {
-                Some(Value::String(existing)) => {
+                Some(existing) => {
                     existing.push_str(", ");
                     existing.push_str(&value);
                 }
-                _ => {
-                    headers.insert(name.as_str().to_owned(), Value::String(value));
+                None => {
+                    headers.insert(name.as_str().to_owned(), value);
                 }
             }
         }
@@ -211,7 +190,7 @@ pub(crate) async fn fetch(
         let mut collected = Vec::new();
         let mut truncated = false;
         while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| format!("RexTunnelFailed: response body failed: {e}"))?;
+            let frame = frame.map_err(|e| tunnel_failed(format!("response body failed: {e}")))?;
             if let Ok(data) = frame.into_data() {
                 let room = (max_bytes as usize).saturating_sub(collected.len());
                 if data.len() > room {
@@ -225,26 +204,27 @@ pub(crate) async fn fetch(
         driver.abort();
         let size = collected.len();
         let (encoding, body) = match String::from_utf8(collected) {
-            Ok(text) => ("utf8", Value::String(text)),
-            Err(e) => ("base64", Value::String(STANDARD.encode(e.into_bytes()))),
+            Ok(text) => (BodyEncoding::Utf8, text),
+            Err(e) => (BodyEncoding::Base64, STANDARD.encode(e.into_bytes())),
         };
-        Ok::<_, String>(json!({
-            "status": status.as_u16(),
-            "statusText": status.canonical_reason(),
-            "headers": headers,
-            "encoding": encoding,
-            "body": body,
-            "bytesRead": size,
-            "truncated": truncated,
-        }))
+        Ok::<_, ToolError>(FetchResult {
+            status: status.as_u16(),
+            status_text: status.canonical_reason().map(str::to_owned),
+            headers,
+            encoding,
+            body,
+            bytes_read: size,
+            truncated,
+        })
     };
     let result = tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| {
-            format!(
-                "RexRequestTimeout: fetch timed out after {}ms",
-                timeout.as_millis()
+            ToolError::new(
+                ErrorCode::RexRequestTimeout,
+                format!("fetch timed out after {}ms", timeout.as_millis()),
             )
+            .with("timeoutMs", timeout.as_millis() as u64)
         })
         .and_then(|r| r);
     guard.close().await;
@@ -265,19 +245,19 @@ struct Forward {
 }
 
 impl Forward {
-    fn summary(&self, id: &str) -> Value {
+    fn summary(&self, id: &str) -> ForwardSummary {
         let stopped = self.stopped.lock().expect("forward lock").clone();
-        json!({
-            "forwardId": id,
-            "address": self.address,
-            "target": self.target,
-            "host": self.host,
-            "sessionId": self.session,
-            "blockId": self.block,
-            "connections": self.connections.load(Ordering::Relaxed),
-            "active": stopped.is_none(),
-            "stopped": stopped,
-        })
+        ForwardSummary {
+            forward_id: id.to_owned(),
+            address: self.address.clone(),
+            target: self.target.clone(),
+            host: self.host.clone(),
+            session_id: self.session.clone(),
+            block_id: self.block.clone(),
+            connections: self.connections.load(Ordering::Relaxed),
+            active: stopped.is_none(),
+            stopped,
+        }
     }
 }
 
@@ -307,29 +287,31 @@ impl Forwards {
         client: Arc<RexHostClient>,
         owner: &str,
         host: &str,
-        session: &str,
-        obj: &Map<String, Value>,
-    ) -> Result<Value, String> {
-        let target_host = target_host(obj)?.to_owned();
-        let port = port_arg(obj, "port", false)?.ok_or("RexInvalidInput: port is required")?;
-        let listen_port = port_arg(obj, "listenPort", true)?.unwrap_or(0);
+        args: &ForwardArgs,
+    ) -> Result<ForwardSummary, ToolError> {
+        let session = args.session_id.as_str();
+        let target_host = target_host(args.target_host.as_deref())?.to_owned();
+        let port = nonzero_port(args.port)?;
+        let listen_port = args.listen_port.unwrap_or(0);
         {
             let entries = self.entries.lock().expect("forward lock");
             if entries.values().filter(|f| f.owner == owner).count() >= MAX_FORWARDS_PER_OWNER {
-                return Err(format!(
-                    "RexBusy: a grant can hold {MAX_FORWARDS_PER_OWNER} forwards; close one first"
+                return Err(ToolError::new(
+                    ErrorCode::RexBusy,
+                    format!("a grant can hold {MAX_FORWARDS_PER_OWNER} forwards; close one first"),
                 ));
             }
         }
+        let forward_failed = |what: String| ToolError::new(ErrorCode::RexForwardFailed, what);
         // Loopback only: a forward must never expose the Rex machine to the network.
         let listener = TcpListener::bind(("127.0.0.1", listen_port))
             .await
             .map_err(|e| {
-                format!("RexForwardFailed: cannot listen on 127.0.0.1:{listen_port}: {e}")
+                forward_failed(format!("cannot listen on 127.0.0.1:{listen_port}: {e}"))
             })?;
         let address = listener
             .local_addr()
-            .map_err(|e| format!("RexForwardFailed: {e}"))?
+            .map_err(|e| forward_failed(e.to_string()))?
             .to_string();
         let block = client
             .create_dial_tunnel(
@@ -340,8 +322,7 @@ impl Forwards {
                 Some(&address),
                 None,
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         let connections = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(Mutex::new(None));
         let task = {
@@ -415,18 +396,18 @@ impl Forwards {
         Ok(summary)
     }
 
-    pub(crate) fn list(&self, owner: &str) -> Value {
+    pub(crate) fn list(&self, owner: &str) -> ForwardList {
         let entries = self.entries.lock().expect("forward lock");
         let mut forwards: Vec<_> = entries
             .iter()
             .filter(|(_, f)| f.owner == owner)
             .map(|(id, f)| f.summary(id))
             .collect();
-        forwards.sort_by(|a, b| a["forwardId"].as_str().cmp(&b["forwardId"].as_str()));
-        json!({ "forwards": forwards })
+        forwards.sort_by(|a, b| a.forward_id.cmp(&b.forward_id));
+        ForwardList { forwards }
     }
 
-    pub(crate) async fn close(&self, owner: &str, id: &str) -> Result<Value, String> {
+    pub(crate) async fn close(&self, owner: &str, id: &str) -> Result<ForwardClosed, ToolError> {
         let forward = {
             let mut entries = self.entries.lock().expect("forward lock");
             match entries.get(id) {
@@ -434,13 +415,16 @@ impl Forwards {
                 _ => None,
             }
         }
-        .ok_or("RexInvalidInput: unknown forwardId")?;
+        .ok_or_else(|| ToolError::invalid_input("unknown forwardId"))?;
         forward.task.abort();
         let _ = forward
             .client
             .close_block(&forward.session, &forward.block, None)
             .await;
-        Ok(json!({ "closed": true, "forwardId": id }))
+        Ok(ForwardClosed {
+            closed: Bool,
+            forward_id: id.to_owned(),
+        })
     }
 }
 
@@ -450,20 +434,21 @@ mod tests {
 
     #[test]
     fn validates_targets_and_ports() {
-        let obj = |v: Value| v.as_object().unwrap().clone();
-        assert_eq!(target_host(&obj(json!({}))).unwrap(), "127.0.0.1");
-        assert!(target_host(&obj(json!({"targetHost": "a b"}))).is_err());
-        assert!(target_host(&obj(json!({"targetHost": "http://x"}))).is_err());
+        assert_eq!(target_host(None).unwrap(), "127.0.0.1");
+        assert!(target_host(Some("a b")).is_err());
+        assert!(target_host(Some("http://x")).is_err());
+        assert_eq!(nonzero_port(3000).unwrap(), 3000);
+        assert!(nonzero_port(0).is_err());
+        let parse = |v: serde_json::Value| {
+            crate::tools::parse_input::<crate::tools::TunnelsForward>(v.as_object().unwrap())
+        };
         assert_eq!(
-            port_arg(&obj(json!({"port": 3000})), "port", false).unwrap(),
-            Some(3000)
-        );
-        assert!(port_arg(&obj(json!({"port": 0})), "port", false).is_err());
-        assert_eq!(
-            port_arg(&obj(json!({"listenPort": 0})), "listenPort", true).unwrap(),
+            parse(serde_json::json!({"sessionId": "s", "port": 1, "listenPort": 0}))
+                .unwrap()
+                .listen_port,
             Some(0)
         );
-        assert!(port_arg(&obj(json!({"port": 70000})), "port", false).is_err());
+        assert!(parse(serde_json::json!({"sessionId": "s", "port": 70000})).is_err());
         assert_eq!(host_port("::1", 80), "[::1]:80");
     }
 }

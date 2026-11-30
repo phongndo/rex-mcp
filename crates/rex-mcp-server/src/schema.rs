@@ -1,0 +1,324 @@
+//! JSON Schemas generated from the Rust tool types, plus small types that shape them.
+//!
+//! Schemas are inlined (no `$ref`/`$defs`) and stripped of `$schema`, `title` and Rust-specific
+//! `format`s, so MCP clients and models read them directly.
+
+use std::borrow::Cow;
+use std::fmt;
+
+use schemars::generate::{Contract, SchemaSettings};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value};
+
+/// Longest wait or deadline any tool accepts; larger values are clamped.
+pub const MAX_WAIT_MS: u64 = 600_000;
+
+fn generate<T: JsonSchema>(contract: Contract) -> Value {
+    let drop_null = contract == Contract::Deserialize;
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.inline_subschemas = true;
+    settings.meta_schema = None;
+    settings.contract = contract;
+    let schema = settings.into_generator().into_root_schema_for::<T>();
+    let mut value = schema.to_value();
+    if let Some(root) = value.as_object_mut() {
+        root.remove("title");
+    }
+    clean(&mut value, drop_null);
+    value
+}
+
+/// Input schema: what a tool accepts. Optional fields read as their plain type. The root has no
+/// description of its own (the tool has one; a flattened struct's doc would leak here).
+pub fn input_schema<T: JsonSchema>() -> Value {
+    let mut schema = generate::<T>(Contract::Deserialize);
+    if let Some(root) = schema.as_object_mut() {
+        root.remove("description");
+    }
+    schema
+}
+
+/// Output schema: what a tool returns.
+pub fn output_schema<T: JsonSchema>() -> Value {
+    generate::<T>(Contract::Serialize)
+}
+
+fn clean(value: &mut Value, drop_null: bool) {
+    match value {
+        Value::Object(obj) => {
+            obj.remove("$schema");
+            if obj.get("default").is_some_and(Value::is_null) {
+                obj.remove("default");
+            }
+            // `true` (any JSON) is valid JSON Schema, but some clients only accept objects.
+            if let Some(Value::Object(props)) = obj.get_mut("properties") {
+                for prop in props.values_mut() {
+                    if *prop == Value::Bool(true) {
+                        *prop = Value::Object(Map::new());
+                    }
+                }
+            }
+            if obj.get("items") == Some(&Value::Bool(true)) {
+                obj.insert("items".into(), Value::Object(Map::new()));
+            }
+            if obj.get("format").and_then(Value::as_str).is_some_and(|f| {
+                matches!(
+                    f,
+                    "int"
+                        | "int8"
+                        | "int16"
+                        | "int32"
+                        | "int64"
+                        | "uint"
+                        | "uint8"
+                        | "uint16"
+                        | "uint32"
+                        | "uint64"
+                        | "float"
+                        | "double"
+                )
+            }) {
+                obj.remove("format");
+            }
+            // Fields marked nullable keep `null`, as their hand-written schemas always had it.
+            let keep_null = obj.remove("x-nullable") == Some(Value::Bool(true));
+            if drop_null && !keep_null {
+                if let Some(Value::Array(types)) = obj.get_mut("type") {
+                    types.retain(|t| t != "null");
+                    if types.len() == 1 {
+                        let only = types.remove(0);
+                        obj.insert("type".into(), only);
+                    }
+                }
+                for key in ["anyOf", "oneOf"] {
+                    if let Some(Value::Array(options)) = obj.get_mut(key) {
+                        options.retain(|o| o.get("type").is_none_or(|t| t != "null"));
+                        if options.len() == 1 {
+                            let Some(Value::Object(only)) = options.pop() else {
+                                continue;
+                            };
+                            obj.remove(key);
+                            for (k, v) in only {
+                                obj.entry(k).or_insert(v);
+                            }
+                        }
+                    }
+                }
+                if let Some(Value::Array(options)) = obj.get_mut("enum") {
+                    options.retain(|o| !o.is_null());
+                }
+            }
+            for v in obj.values_mut() {
+                clean(v, drop_null);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| clean(v, drop_null)),
+        _ => {}
+    }
+}
+
+/// A literal `true` or `false`: discriminates result variants such as `{ timedOut: true }`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bool<const B: bool>;
+
+impl<const B: bool> Serialize for Bool<B> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(B)
+    }
+}
+
+impl<const B: bool> JsonSchema for Bool<B> {
+    fn schema_name() -> Cow<'static, str> {
+        if B { "True".into() } else { "False".into() }
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "boolean", "const": B })
+    }
+}
+
+/// A JSON `null` that is always present, kept where results have always carried one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Null;
+
+impl Serialize for Null {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_unit()
+    }
+}
+
+impl JsonSchema for Null {
+    fn schema_name() -> Cow<'static, str> {
+        "Null".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "null" })
+    }
+}
+
+/// Milliseconds. Accepts any non-negative whole number (including `1000.0`) and clamps it to
+/// [`MAX_WAIT_MS`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Millis(pub u64);
+
+impl Millis {
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Millis {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl de::Visitor<'_> for V {
+            type Value = Millis;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-negative whole number of milliseconds")
+            }
+            fn visit_u64<E: de::Error>(self, n: u64) -> Result<Millis, E> {
+                Ok(Millis(n.min(MAX_WAIT_MS)))
+            }
+            fn visit_i64<E: de::Error>(self, n: i64) -> Result<Millis, E> {
+                u64::try_from(n)
+                    .map(|n| Millis(n.min(MAX_WAIT_MS)))
+                    .map_err(|_| E::custom("milliseconds must not be negative"))
+            }
+            fn visit_f64<E: de::Error>(self, n: f64) -> Result<Millis, E> {
+                if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
+                    Ok(Millis((n as u64).min(MAX_WAIT_MS)))
+                } else {
+                    Err(E::custom(
+                        "milliseconds must be a non-negative whole number",
+                    ))
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl JsonSchema for Millis {
+    fn schema_name() -> Cow<'static, str> {
+        "Millis".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        // `integer` accepts whole-valued numbers such as `1000.0`, exactly what the parser takes.
+        json_schema!({ "type": "integer", "minimum": 0 })
+    }
+}
+
+/// A string that must not be empty, such as a session or block ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Id(pub String);
+
+impl Id {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Id {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.is_empty() {
+            return Err(de::Error::custom("must be a non-empty string"));
+        }
+        Ok(Id(s))
+    }
+}
+
+impl JsonSchema for Id {
+    fn schema_name() -> Cow<'static, str> {
+        "Id".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "string", "minLength": 1 })
+    }
+}
+
+/// A Rex API response passed through unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct RexResponse(pub Value);
+
+impl JsonSchema for RexResponse {
+    fn schema_name() -> Cow<'static, str> {
+        "RexResponse".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Rex's response, unchanged, with snake_case fields such as `block_ids`. `rex_server_help` lists each Rex method's output schema."
+        })
+    }
+}
+
+/// Extra fields forwarded to Rex as-is (camelCase keys are converted to snake_case).
+pub type Passthrough = Map<String, Value>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(rename_all = "camelCase")]
+    #[allow(dead_code)]
+    struct Sample {
+        /// The session.
+        session_id: Id,
+        label: Option<String>,
+        count: Option<u32>,
+        timeout_ms: Millis,
+    }
+
+    #[test]
+    fn input_schemas_are_inline_and_plain() {
+        let s = input_schema::<Sample>();
+        assert!(s.get("$schema").is_none() && s.get("title").is_none());
+        assert_eq!(s["properties"]["label"]["type"], "string");
+        assert!(s["properties"]["count"].get("format").is_none());
+        assert_eq!(s["properties"]["sessionId"]["description"], "The session.");
+        assert_eq!(s["required"], json!(["sessionId", "timeoutMs"]));
+        assert!(!s.to_string().contains("$ref"));
+        let out = output_schema::<crate::tools::ExecuteResult>();
+        assert_eq!(
+            out["properties"]["value"],
+            json!({ "description": "The script's return value." })
+        );
+    }
+
+    #[test]
+    fn millis_accepts_whole_floats_and_clamps() {
+        let m: Millis = serde_json::from_value(json!(1000.0)).unwrap();
+        assert_eq!(m, Millis(1000));
+        let m: Millis = serde_json::from_value(json!(10_000_000)).unwrap();
+        assert_eq!(m, Millis(MAX_WAIT_MS));
+        assert!(serde_json::from_value::<Millis>(json!(1.5)).is_err());
+        assert!(serde_json::from_value::<Millis>(json!(-1)).is_err());
+        assert!(serde_json::from_value::<Id>(json!("")).is_err());
+    }
+}

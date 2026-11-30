@@ -46,19 +46,28 @@ impl Default for WebhookConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeRequest {
+    /// HTTPS webhook URL (non-public hosts blocked unless allowlisted by server admin).
     pub url: String,
+    /// Event names to forward (default ["child_exited", "program_status_changed", "program_status_removed", "block_closed"], or ["*"]).
     #[serde(default)]
     pub events: Vec<String>,
+    /// Optional session filter.
     #[serde(alias = "session_id")]
     pub session_id: Option<String>,
+    /// Optional block filter.
     #[serde(alias = "block_id")]
     pub block_id: Option<String>,
+    /// Optional HMAC-SHA256 signing secret (auto-generated if omitted).
+    #[schemars(length(min = 16))]
     pub secret: Option<String>,
+    /// Lease duration in seconds (default 900, max 3600).
     #[serde(rename = "ttlSec", alias = "ttl_sec", default = "default_ttl")]
+    #[schemars(range(min = 30, max = 3600))]
     pub ttl_secs: u64,
+    /// Auto-unsubscribe after the first successful delivery (default false).
     #[serde(default)]
     pub once: bool,
 }
@@ -67,7 +76,7 @@ fn default_ttl() -> u64 {
     DEFAULT_WEBHOOK_TTL_SECS
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WebhookSummary {
     pub id: String,
@@ -91,7 +100,7 @@ pub struct WebhookSummary {
     pub failed_deliveries: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeResponse {
     pub subscription: WebhookSummary,

@@ -6,9 +6,15 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rex_client::{
     DEFAULT_MAX_FILE_BYTES, RexByteDownload, RexError, RexFileInfo, RexHostClient, RexUploadFile,
 };
-use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
+
+use crate::error::{ErrorCode, ToolError};
+use crate::schema::Bool;
+use crate::tools::{
+    CursorClosed, FileContent, FileEncoding, FileNotModified, FilePage, PasteFilesArgs,
+    PasteResult, ReadFileArgs, ReadFileResult,
+};
 
 const MAX_TRANSFERS: usize = 8;
 const MAX_PAGE: usize = 1024 * 1024;
@@ -38,7 +44,7 @@ struct Cursor {
 
 struct PageRequest {
     offset: u64,
-    reply: oneshot::Sender<Result<Value, String>>,
+    reply: oneshot::Sender<Result<ReadFileResult, ToolError>>,
 }
 
 #[derive(Clone)]
@@ -58,29 +64,23 @@ impl Default for FileTransfers {
     }
 }
 
-fn uint(args: &Map<String, Value>, name: &str) -> Result<Option<u64>, String> {
-    args.get(name)
-        .filter(|v| !v.is_null())
-        .map(|value| {
-            value
-                .as_u64()
-                .ok_or_else(|| format!("RexInvalidInput: {name} must be a non-negative integer"))
-        })
-        .transpose()
-}
-
 impl FileTransfers {
-    fn admit(&self, owner: &str) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), String> {
+    fn admit(
+        &self,
+        owner: &str,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), ToolError> {
         let principal = self
             .principals
             .slots(owner, 2)
             .try_acquire_owned()
-            .map_err(|_| "RexBusy: principal file transfer limit reached")?;
+            .map_err(|_| {
+                ToolError::new(ErrorCode::RexBusy, "principal file transfer limit reached")
+            })?;
         let global = self
             .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| "RexBusy: file transfer limit reached")?;
+            .map_err(|_| ToolError::new(ErrorCode::RexBusy, "file transfer limit reached"))?;
         Ok((principal, global))
     }
 
@@ -88,56 +88,42 @@ impl FileTransfers {
         &self,
         client: &RexHostClient,
         target: Target<'_>,
-        args: &Map<String, Value>,
+        args: &ReadFileArgs,
         timeout: Option<Duration>,
-    ) -> Result<Value, String> {
-        let path = args
-            .get("path")
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty())
-            .ok_or("RexInvalidInput: missing file path")?;
-        let chunk = uint(args, "chunkBytes")?;
-        let offset = uint(args, "offset")?;
-        let close = match args.get("closeCursor") {
-            None | Some(Value::Null) => false,
-            Some(value) => value
-                .as_bool()
-                .ok_or("RexInvalidInput: closeCursor must be a boolean")?,
-        };
-        if let Some(token) = args.get("cursor").filter(|v| !v.is_null()) {
+    ) -> Result<ReadFileResult, ToolError> {
+        let path = args.path.as_str();
+        let chunk = args.chunk_bytes;
+        let offset = args.offset;
+        let close = args.close_cursor.unwrap_or(false);
+        if let Some(token) = &args.cursor {
             return self.resume(target, path, token, offset, close).await;
         }
         if close {
-            return Err("RexInvalidInput: closeCursor requires a cursor".into());
+            return Err(ToolError::invalid_input("closeCursor requires a cursor"));
         }
         if offset.is_some() {
-            return Err("RexInvalidInput: offset requires a cursor".into());
+            return Err(ToolError::invalid_input("offset requires a cursor"));
         }
-        let encoding = args
-            .get("encoding")
-            .filter(|v| !v.is_null())
-            .map(|s| s.as_str().ok_or("RexInvalidInput: invalid encoding"))
-            .transpose()?
-            .unwrap_or(if chunk.is_some() { "base64" } else { "utf8" });
-        if !matches!(encoding, "utf8" | "base64") || (chunk.is_some() && encoding != "base64") {
-            return Err(
-                "RexInvalidInput: choose utf8 or base64. Chunked reads require base64".into(),
-            );
-        }
-        if chunk.is_some_and(|n| n == 0 || n > MAX_PAGE as u64) {
-            return Err(format!(
-                "RexInvalidInput: chunkBytes must be between 1 and {MAX_PAGE}"
+        let encoding = args.encoding.unwrap_or(if chunk.is_some() {
+            FileEncoding::Base64
+        } else {
+            FileEncoding::Utf8
+        });
+        if chunk.is_some() && encoding != FileEncoding::Base64 {
+            return Err(ToolError::invalid_input(
+                "choose utf8 or base64. Chunked reads require base64",
             ));
         }
-        let max_bytes = if args.contains_key("maxBytes") {
-            uint(args, "maxBytes")?
-        } else {
-            uint(args, "max_bytes")?
-        };
-        if max_bytes == Some(0) {
-            return Err("RexInvalidInput: maxBytes must be positive".into());
+        if chunk.is_some_and(|n| n == 0 || n > MAX_PAGE as u64) {
+            return Err(ToolError::invalid_input(format!(
+                "chunkBytes must be between 1 and {MAX_PAGE}"
+            )));
         }
-        let inline_limit = if encoding == "base64" {
+        let max_bytes = args.max_bytes;
+        if max_bytes == Some(0) {
+            return Err(ToolError::invalid_input("maxBytes must be positive"));
+        }
+        let inline_limit = if encoding == FileEncoding::Base64 {
             MAX_INLINE_BASE64
         } else {
             MAX_INLINE
@@ -149,25 +135,17 @@ impl FileTransfers {
                 .unwrap_or(DEFAULT_MAX_FILE_BYTES as u64)
                 .min(inline_limit as u64)
         };
-        let validator = args
-            .get("ifNoneMatch")
-            .or_else(|| args.get("if_none_match"))
-            .filter(|v| !v.is_null())
-            .map(|v| {
-                v.as_str()
-                    .ok_or("RexInvalidInput: ifNoneMatch must be a string")
-            })
-            .transpose()?;
+        let validator = args.if_none_match.as_deref();
         let slot = self.admit(target.owner)?;
         let explain = |e: RexError| {
-            if chunk.is_none()
+            let guide = chunk.is_none()
                 && limit == inline_limit as u64
-                && matches!(e, RexError::TransferTooLarge { .. })
-            {
-                format!("{e}; {CHUNK_GUIDANCE}")
-            } else {
-                e.to_string()
+                && matches!(e, RexError::TransferTooLarge { .. });
+            let mut e = ToolError::from(e);
+            if guide {
+                e.message = format!("{}; {CHUNK_GUIDANCE}", e.message);
             }
+            e
         };
         let (info, stream) = client
             .open_file(
@@ -182,21 +160,29 @@ impl FileTransfers {
             .await
             .map_err(explain)?;
         let Some(mut stream) = stream else {
-            return Ok(json!({"info": info, "notModified": true}));
+            return Ok(ReadFileResult::NotModified(FileNotModified {
+                info,
+                not_modified: Bool,
+            }));
         };
         let page_len = chunk.unwrap_or(limit) as usize;
         let (bytes, done) = stream.read_page(page_len).await.map_err(explain)?;
         if chunk.is_none() {
             let size = bytes.len();
-            let content = if encoding == "base64" {
+            let content = if encoding == FileEncoding::Base64 {
                 STANDARD.encode(bytes)
             } else {
-                String::from_utf8(bytes)
-                    .map_err(|_| "RexInvalidInput: file is invalid UTF-8; retry with base64")?
+                String::from_utf8(bytes).map_err(|_| {
+                    ToolError::invalid_input("file is invalid UTF-8; retry with base64")
+                })?
             };
-            let mut result = json!({"info": info, "notModified": false, "encoding": encoding, "bytesRead": size});
-            result["content"] = Value::String(content);
-            return Ok(result);
+            return Ok(ReadFileResult::Content(FileContent {
+                info,
+                not_modified: Bool,
+                encoding,
+                bytes_read: size,
+                content,
+            }));
         }
 
         let id = (!done).then(Uuid::new_v4);
@@ -220,14 +206,12 @@ impl FileTransfers {
         &self,
         target: Target<'_>,
         path: &str,
-        token: &Value,
+        token: &str,
         offset: Option<u64>,
         close: bool,
-    ) -> Result<Value, String> {
-        let id = token
-            .as_str()
-            .and_then(|v| Uuid::parse_str(v).ok())
-            .ok_or("RexInvalidInput: invalid download cursor")?;
+    ) -> Result<ReadFileResult, ToolError> {
+        let id = Uuid::parse_str(token)
+            .map_err(|_| ToolError::invalid_input("invalid download cursor"))?;
         let calls = {
             let mut entries = self.cursors.lock().expect("cursor lock");
             let cursor = entries
@@ -239,28 +223,28 @@ impl FileTransfers {
                         && c.block == target.block
                         && c.path == path
                 })
-                .ok_or("RexInvalidInput: unknown or expired download cursor")?;
+                .ok_or_else(|| ToolError::invalid_input(EXPIRED_CURSOR))?;
             if close {
                 entries.remove(&id);
-                return Ok(json!({"closed":true}));
+                return Ok(ReadFileResult::Closed(CursorClosed::default()));
             }
             cursor.calls.clone()
         };
         let (reply, response) = oneshot::channel();
         calls
             .try_send(PageRequest {
-                offset: offset.ok_or("RexInvalidInput: cursor requires offset")?,
+                offset: offset.ok_or_else(|| ToolError::invalid_input("cursor requires offset"))?,
                 reply,
             })
             .map_err(|e| match e {
-                mpsc::error::TrySendError::Closed(_) => {
-                    "RexInvalidInput: unknown or expired download cursor"
+                mpsc::error::TrySendError::Closed(_) => ToolError::invalid_input(EXPIRED_CURSOR),
+                mpsc::error::TrySendError::Full(_) => {
+                    ToolError::new(ErrorCode::RexBusy, "download cursor busy")
                 }
-                mpsc::error::TrySendError::Full(_) => "RexBusy: download cursor busy",
             })?;
-        response
-            .await
-            .map_err(|_| "RexTransferIncomplete: download cursor closed")?
+        response.await.map_err(|_| {
+            ToolError::new(ErrorCode::RexTransferIncomplete, "download cursor closed")
+        })?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -303,7 +287,7 @@ impl FileTransfers {
 
         tokio::spawn(async move {
             let mut slot = Some(slot);
-            let mut last: Option<(u64, Value)> = None;
+            let mut last: Option<(u64, ReadFileResult)> = None;
             let mut input: Option<RexByteDownload> = Some(stream);
             // Retain the last delivered page so a lost continuation reply can be retried by offset.
             let mut idle = tokio::time::Instant::now() + CURSOR_IDLE;
@@ -321,7 +305,7 @@ impl FileTransfers {
                 if next_offset != call.offset || input.is_none() {
                     let _ = call
                         .reply
-                        .send(Err("RexInvalidInput: unexpected download offset".into()));
+                        .send(Err(ToolError::invalid_input("unexpected download offset")));
                     continue;
                 }
                 let download = input.as_mut().expect("active download");
@@ -344,7 +328,7 @@ impl FileTransfers {
                         let _ = call.reply.send(Ok(result));
                     }
                     Err(e) => {
-                        let _ = call.reply.send(Err(e.to_string()));
+                        let _ = call.reply.send(Err(e.into()));
                         break;
                     }
                 }
@@ -359,59 +343,66 @@ impl FileTransfers {
         &self,
         client: &RexHostClient,
         target: Target<'_>,
-        args: &Map<String, Value>,
+        args: &PasteFilesArgs,
         timeout: Option<Duration>,
-    ) -> Result<Value, String> {
-        let batch = args
-            .get("files")
-            .and_then(Value::as_array)
-            .filter(|files| !files.is_empty() && files.len() <= MAX_BATCH_FILES)
-            .ok_or("RexInvalidInput: files must contain between 1 and 64 entries")?;
+    ) -> Result<PasteResult, ToolError> {
+        let batch = &args.files;
+        if batch.is_empty() || batch.len() > MAX_BATCH_FILES {
+            return Err(ToolError::invalid_input(
+                "files must contain between 1 and 64 entries",
+            ));
+        }
         let _slot = self.admit(target.owner)?;
         let mut sources = Vec::with_capacity(batch.len());
         let mut total = 0usize;
         for (i, file) in batch.iter().enumerate() {
-            let name = file
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| format!("RexInvalidInput: files[{i}] requires a nonempty name"))?;
-            let input = match (
-                file.get("text").filter(|v| !v.is_null()),
-                file.get("base64").filter(|v| !v.is_null()),
-            ) {
-                (Some(Value::String(s)), None) => RexUploadFile::bytes(name, s.as_bytes()),
-                (None, Some(Value::String(s))) => RexUploadFile::base64(name, s).map_err(|e| {
-                    format!(
-                        "RexInvalidInput: files[{i}]: {}",
-                        e.to_string().trim_start_matches("RexInvalidInput: ")
-                    )
+            let name = file.name.as_str();
+            if name.trim().is_empty() {
+                return Err(ToolError::invalid_input(format!(
+                    "files[{i}] requires a nonempty name"
+                )));
+            }
+            let input = match (&file.text, &file.base64) {
+                (Some(s), None) => RexUploadFile::bytes(name, s.as_bytes()),
+                (None, Some(s)) => RexUploadFile::base64(name, s).map_err(|e| {
+                    let e = ToolError::from(e);
+                    ToolError::invalid_input(format!("files[{i}]: {}", e.message))
                 })?,
                 _ => {
-                    return Err(format!(
-                        "RexInvalidInput: files[{i}] requires exactly one text or base64 string"
-                    ));
+                    return Err(ToolError::invalid_input(format!(
+                        "files[{i}] requires exactly one text or base64 string"
+                    )));
                 }
             };
             total = total.saturating_add(input.size());
             if total > MAX_BATCH_BYTES {
-                return Err("RexInvalidInput: upload batch exceeds 16 MiB".into());
+                return Err(ToolError::invalid_input("upload batch exceeds 16 MiB"));
             }
             sources.push(input);
         }
         client
             .paste_sources(target.session, target.block, &sources, None, timeout)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(json!({"pasted": sources.len(), "totalBytes": total}))
+            .await?;
+        Ok(PasteResult {
+            pasted: sources.len(),
+            total_bytes: total,
+        })
     }
 }
 
-fn page(info: &RexFileInfo, bytes: &[u8], offset: u64, cursor: Option<Uuid>) -> Value {
-    let mut result = json!({"info": info, "notModified": false, "encoding": "base64", "bytesRead": bytes.len(),
-        "offset": offset, "done": cursor.is_none(), "cursor": cursor});
-    result["content"] = Value::String(STANDARD.encode(bytes));
-    result
+const EXPIRED_CURSOR: &str = "unknown or expired download cursor";
+
+fn page(info: &RexFileInfo, bytes: &[u8], offset: u64, cursor: Option<Uuid>) -> ReadFileResult {
+    ReadFileResult::Page(FilePage {
+        info: info.clone(),
+        not_modified: Bool,
+        encoding: FileEncoding::Base64,
+        bytes_read: bytes.len(),
+        offset,
+        done: cursor.is_none(),
+        cursor: cursor.map(|id| id.to_string()),
+        content: STANDARD.encode(bytes),
+    })
 }
 
 #[cfg(test)]
@@ -463,31 +454,34 @@ mod file_transfer_tests {
                 .resume(
                     target(owner, host, session, block),
                     path,
-                    &json!(id),
+                    &id.to_string(),
                     Some(4),
                     false,
                 )
                 .await
                 .unwrap_err();
-            assert!(err.contains("unknown or expired"), "{err}");
+            assert_eq!(err.code, ErrorCode::RexInvalidInput);
+            assert!(err.message.contains("unknown or expired"), "{err}");
         }
         assert!(requests.try_recv().is_err());
         let fake = tokio::spawn(async move {
             let call = requests.recv().await.unwrap();
             assert_eq!(call.offset, 4);
-            call.reply.send(Ok(json!("ok"))).unwrap();
+            call.reply
+                .send(Ok(ReadFileResult::Closed(CursorClosed::default())))
+                .unwrap();
         });
         let page = files
             .resume(
                 target("grant", "local", "session", "block"),
                 "report",
-                &json!(id),
+                &id.to_string(),
                 Some(4),
                 false,
             )
             .await
             .unwrap();
-        assert_eq!(page, "ok");
+        assert!(matches!(page, ReadFileResult::Closed(_)));
         fake.await.unwrap();
     }
 }

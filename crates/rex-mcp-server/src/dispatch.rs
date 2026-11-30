@@ -4,13 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rex_auth::VerifiedCredential;
-use rex_client::{AmbientContext, OutputPattern, RexError, RexRuntimePool};
-use rex_codemode::ToolDispatcher;
+use rex_client::{AmbientContext, RexRuntimePool};
+use rex_codemode::{ToolDispatcher, ToolFailure};
 use rex_policy::{ActionRequest, AuditEntry, PolicyEngine, Principal, SessionRule};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{OperationKind, OperationSpec, describe_operation, search_operations};
-use crate::webhooks::{SubscribeRequest, WebhookBroker};
+use crate::error::{ErrorCode, ToolError};
+use crate::schema::{Bool, RexResponse};
+use crate::tools::{self as t, Wait, emit, parse_input};
+use crate::webhooks::WebhookBroker;
+
+const INACTIVE_CREDENTIAL: &str = "credential is no longer active";
 
 /// Policy-enforced Rex dispatcher shared by `--mode=tools` and `rex-codemode` (`djs-embed`).
 #[derive(Clone)]
@@ -153,13 +158,20 @@ impl RexDispatcher {
         })
     }
 
-    pub async fn run_search(&self, args: Value) -> Value {
-        let query = args.get("query").and_then(Value::as_str);
-        let namespace = args.get("namespace").and_then(Value::as_str);
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
+    pub async fn run_search(&self, args: Value) -> Result<Value, ToolError> {
+        let args: t::SearchArgs = match args {
+            // `rex_search("terminals")` is a natural way to write a search.
+            Value::String(query) => t::SearchArgs {
+                query: Some(query),
+                ..Default::default()
+            },
+            Value::Null => t::SearchArgs::default(),
+            args => serde_json::from_value(args)
+                .map_err(|e| ToolError::invalid_input(format!("rex_search: {e}")))?,
+        };
+        let query = args.query.as_deref();
+        let namespace = args.namespace.as_deref();
+        let limit = args.limit;
         let here = if (query.is_none() && namespace.is_none())
             || self.principal.policy.sessions != SessionRule::All
             || !self.principal.policy.hosts.allows("local")
@@ -171,14 +183,14 @@ impl RexDispatcher {
                 "blockId": self.ambient.block_id,
             })
         };
-        search_operations(
+        Ok(search_operations(
             &self.catalog,
             &self.principal,
             query,
             namespace,
             limit,
             here,
-        )
+        ))
     }
 
     pub fn run_describe(&self, name: &str) -> Value {
@@ -186,30 +198,20 @@ impl RexDispatcher {
     }
 
     /// Authorizes and executes a single Rex operation by name (`rex_<op>` or `<op>`).
-    pub async fn dispatch(&self, raw_name: &str, args: Value) -> Result<Value, String> {
+    pub async fn dispatch(&self, raw_name: &str, args: Value) -> Result<Value, ToolError> {
         let bare = raw_name.strip_prefix("rex_").unwrap_or(raw_name);
         let op = self
             .catalog
             .iter()
             .find(|o| o.name == bare)
-            .ok_or_else(|| format!("RexInvalidInput: unknown operation `{raw_name}`"))?;
-        let original_args = self.can_escalate(op).then(|| args.clone());
-
-        let obj = match args {
-            Value::Object(fields) if matches!(op.kind, OperationKind::ControlMethod(_)) => fields
-                .into_iter()
-                .map(|(key, value)| {
-                    let key = if key == "requestTimeoutMs" {
-                        key
-                    } else {
-                        camel_to_snake(&key)
-                    };
-                    (key, value)
-                })
-                .collect(),
-            Value::Object(fields) => fields,
+            .ok_or_else(|| ToolError::invalid_input(format!("unknown operation `{raw_name}`")))?;
+        // One canonical camelCase map feeds the permission checks, the approval record and the
+        // handler, so no alias can name a different target than the one that was authorized.
+        let mut obj = match args {
+            Value::Object(fields) => t::normalize_args(op.name, fields)?,
             _ => Map::new(),
         };
+        let original_args = self.can_escalate(op).then(|| Value::Object(obj.clone()));
         let requested_host = obj
             .get("host")
             .and_then(Value::as_str)
@@ -217,17 +219,25 @@ impl RexDispatcher {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let host = requested_host.as_deref().unwrap_or("local");
-        let timeout = obj
-            .get("requestTimeoutMs")
-            .and_then(Value::as_u64)
-            .map(|ms| Duration::from_millis(ms.min(600_000)));
-        // For raw calls the actual target is nested. Direct control calls above
-        // already use the same normalized map that will be sent to Rex.
+        // Read the deadline the way the typed `CallOptions` does (aliases, whole floats), and keep
+        // both spellings out of payloads forwarded to Rex.
+        // Read the deadline the way the typed `CallOptions` does (whole floats too), and keep it
+        // out of payloads forwarded to Rex.
+        let timeout = match obj.remove("requestTimeoutMs") {
+            None | Some(Value::Null) => None,
+            Some(ms) => {
+                let ms: crate::schema::Millis = serde_json::from_value(ms).map_err(|e| {
+                    ToolError::invalid_input(format!("{raw_name}: requestTimeoutMs: {e}"))
+                })?;
+                Some(ms.duration())
+            }
+        };
+        // For raw calls the actual target is nested in the snake_case payload Rex receives.
         let target_id = |camel: &str, snake: &str| {
             let value = if op.name == "api_call" {
                 obj.get("payload").and_then(|p| p.get(snake))
             } else {
-                obj.get(camel).or_else(|| obj.get(snake))
+                obj.get(camel)
             };
             value.and_then(Value::as_str).map(str::to_owned)
         };
@@ -257,24 +267,24 @@ impl RexDispatcher {
             .dispatch_request(op, obj, &action, requested_host.as_deref(), timeout)
             .await;
         let result = match (result, original_args) {
-            (Err(reason), Some(args))
-                if reason.starts_with("PolicyDenied:")
-                    && reason != "PolicyDenied: credential is no longer active" =>
+            (Err(denial), Some(args))
+                if denial.is(ErrorCode::PolicyDenied) && denial.message != INACTIVE_CREDENTIAL =>
             {
                 audit.decision = "approval_required";
-                audit.reason = Some(reason.clone());
+                audit.reason = Some(denial.to_string());
                 self.policy.audit().record(audit);
-                return self.request_approval(op, &action, args, reason).await;
+                return self.request_approval(op, &action, args, denial).await;
             }
             (result, _) => result,
         };
-        if let Err(reason) = &result
-            && (reason.starts_with("PolicyDenied:")
-                || reason == "RexInvalidInput: unknown or expired download cursor"
-                || (op.name == "webhooks_subscribe" && reason.starts_with("RexRefused:")))
+        if let Err(error) = &result
+            && (error.is(ErrorCode::PolicyDenied)
+                || (error.is(ErrorCode::RexInvalidInput)
+                    && error.message == "unknown or expired download cursor")
+                || (op.name == t::WebhooksSubscribe::NAME && error.is(ErrorCode::RexRefused)))
         {
             audit.decision = "deny";
-            audit.reason = Some(reason.clone());
+            audit.reason = Some(error.to_string());
         }
         self.policy.audit().record(audit);
         result
@@ -293,11 +303,12 @@ impl RexDispatcher {
         op: &OperationSpec,
         action: &ActionRequest<'_>,
         args: Value,
-        reason: String,
-    ) -> Result<Value, String> {
+        denial: ToolError,
+    ) -> Result<Value, ToolError> {
         let Some(store) = self.approvals.clone() else {
-            return Err(reason);
+            return Err(denial);
         };
+        let reason = denial.to_string();
         let request = rex_auth::NewApproval {
             principal_id: self.principal.id.clone(),
             label: self.principal.label.clone(),
@@ -313,7 +324,12 @@ impl RexDispatcher {
             .await
         {
             Ok(record) => record,
-            Err(e) => return Err(format!("{reason} (approval request failed: {e})")),
+            Err(e) => {
+                return Err(ToolError::denied(format!(
+                    "{} (approval request failed: {e})",
+                    denial.message
+                )));
+            }
         };
         eprintln!(
             "rex-mcp: approval {} requested by {:?}: {} on host {:?}{}. Approve with `rex-mcp approvals approve {}` or deny with `rex-mcp approvals deny {}`.",
@@ -341,22 +357,26 @@ impl RexDispatcher {
                 record.id
             ),
         });
-        Err(format!("ApprovalRequired: {pending}"))
+        let mut error = ToolError::new(ErrorCode::ApprovalRequired, pending.to_string());
+        if let Value::Object(details) = pending {
+            error.details = details;
+        }
+        Err(error)
     }
 
     /// Waits for the owner's decision on an approval request and runs the call once if approved.
-    async fn wait_for_approval(&self, obj: &Map<String, Value>) -> Result<Value, String> {
-        let store = self
-            .approvals
-            .clone()
-            .ok_or("RexNotSupported: approvals are not enabled on this server")?;
-        let id = req_str(obj, "approvalId", "approval_id")?.to_owned();
-        let wait = Duration::from_millis(
-            obj.get("timeoutMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(600_000),
-        );
+    async fn wait_for_approval(
+        &self,
+        args: t::ApprovalWaitArgs,
+    ) -> Result<t::ApprovalWaitResult, ToolError> {
+        let store = self.approvals.clone().ok_or_else(|| {
+            ToolError::new(
+                ErrorCode::RexNotSupported,
+                "approvals are not enabled on this server",
+            )
+        })?;
+        let id = args.approval_id.0;
+        let wait = args.timeout_ms.unwrap_or_default().duration();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let (claim_id, principal) = (id.clone(), self.principal.id.clone());
@@ -365,23 +385,23 @@ impl RexDispatcher {
                 .await
                 .map_err(|e| match e {
                     rex_auth::AuthError::NotFound(_) => {
-                        "RexInvalidInput: unknown approvalId".to_owned()
+                        ToolError::invalid_input("unknown approvalId")
                     }
-                    other => format!("RexInvalidInput: {other}"),
+                    other => ToolError::invalid_input(other.to_string()),
                 })?;
             match claim {
                 rex_auth::ApprovalClaim::Pending => {
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
-                        return Ok(json!({ "status": "pending", "approvalId": id }));
+                        return Ok(t::ApprovalWaitResult::Pending { approval_id: id });
                     }
                     tokio::time::sleep((deadline - now).min(Duration::from_millis(500))).await;
                 }
                 rex_auth::ApprovalClaim::Denied => {
-                    return Ok(json!({ "status": "denied", "approvalId": id }));
+                    return Ok(t::ApprovalWaitResult::Denied { approval_id: id });
                 }
                 rex_auth::ApprovalClaim::Expired => {
-                    return Ok(json!({ "status": "expired", "approvalId": id }));
+                    return Ok(t::ApprovalWaitResult::Expired { approval_id: id });
                 }
                 rex_auth::ApprovalClaim::Approved(record) => {
                     return self.run_approved(*record).await;
@@ -390,12 +410,20 @@ impl RexDispatcher {
         }
     }
 
-    async fn run_approved(&self, record: rex_auth::ApprovalRecord) -> Result<Value, String> {
+    async fn run_approved(
+        &self,
+        record: rex_auth::ApprovalRecord,
+    ) -> Result<t::ApprovalWaitResult, ToolError> {
         let op = self
             .catalog
             .iter()
             .find(|o| o.name == record.operation)
-            .ok_or("RexInvalidResponse: approved operation is no longer available")?;
+            .ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::RexInvalidResponse,
+                    "approved operation is no longer available",
+                )
+            })?;
         if record.remember
             && let Some(session) = &record.session_id
         {
@@ -422,27 +450,31 @@ impl RexDispatcher {
         let mut runner = self.clone();
         runner.approved_op = Some(op.name);
         let outcome = Box::pin(runner.dispatch(op.name, record.arguments)).await;
-        Ok(match outcome {
-            Ok(result) => {
-                json!({ "status": "approved", "approvalId": record.id, "result": result })
-            }
-            Err(error) => json!({ "status": "approved", "approvalId": record.id, "error": error }),
+        let (result, error, failure) = match outcome {
+            Ok(result) => (Some(result), None, None),
+            Err(e) => (None, Some(e.to_string()), Some(e.to_json())),
+        };
+        Ok(t::ApprovalWaitResult::Approved {
+            approval_id: record.id,
+            result,
+            error,
+            failure,
         })
     }
 
     async fn dispatch_request(
         &self,
         op: &OperationSpec,
-        mut obj: Map<String, Value>,
+        obj: Map<String, Value>,
         action: &ActionRequest<'_>,
         requested_host: Option<&str>,
         timeout: Option<Duration>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ToolError> {
         let host = action.host;
         if let Some(grant) = &self.credential
             && !grant.is_active().await
         {
-            return Err("PolicyDenied: credential is no longer active".into());
+            return Err(ToolError::denied(INACTIVE_CREDENTIAL));
         }
         let session_label = if let Some(sid) = action.session_id
             && self.principal.policy.sessions.prefixes().is_some()
@@ -455,10 +487,10 @@ impl RexDispatcher {
         };
         if requested_host.is_none() && matches!(op.name, "webhooks_list" | "webhooks_unsubscribe") {
             if !self.principal.policy.has_scope(op.scope) {
-                return Err(format!(
-                    "PolicyDenied: missing required scope {}",
+                return Err(ToolError::denied(format!(
+                    "missing required scope {}",
                     op.scope.as_str()
-                ));
+                )));
             }
         } else if let Err(e) = self.policy.check(
             &self.principal,
@@ -468,7 +500,7 @@ impl RexDispatcher {
             },
         ) && !self.waived(op.name)
         {
-            return Err(format!("PolicyDenied: {e}"));
+            return Err(ToolError::denied(e.to_string()));
         }
         let rule = &self.principal.policy.sessions;
         let restricted = rule != &SessionRule::All;
@@ -485,23 +517,26 @@ impl RexDispatcher {
             )
             && !self.waived(op.name)
         {
-            return Err("PolicyDenied: host-wide control requires unrestricted sessions".into());
+            return Err(ToolError::denied(
+                "host-wide control requires unrestricted sessions",
+            ));
         }
         if confined_read && op.name == "clients_list" && !self.waived(op.name) {
-            return Err(
-                "PolicyDenied: listing global client attachments requires unrestricted reads"
-                    .into(),
-            );
+            return Err(ToolError::denied(
+                "listing global client attachments requires unrestricted reads",
+            ));
         }
-        let requires_session = op.input_schema["required"]
-            .as_array()
-            .is_some_and(|keys| keys.iter().any(|k| k == "sessionId"));
+        let requires_session = op.requires("sessionId");
         if action.session_id.is_none_or(str::is_empty) {
             if confined_read && op.name == "events_waitFor" && !self.waived(op.name) {
-                return Err("PolicyDenied: a confined event wait requires sessionId".into());
+                return Err(ToolError::denied(
+                    "a confined event wait requires sessionId",
+                ));
             }
             if requires_session {
-                return Err("RexInvalidInput: sessionId is required for this operation".into());
+                return Err(ToolError::invalid_input(
+                    "sessionId is required for this operation",
+                ));
             }
         }
         if matches!(op.name, "sessions_create" | "sessions_setLabel")
@@ -512,7 +547,9 @@ impl RexDispatcher {
                 .is_some_and(|label| prefixes.iter().any(|p| label.starts_with(p)))
             && !self.waived(op.name)
         {
-            return Err("PolicyDenied: new session label is outside the allowed prefixes".into());
+            return Err(ToolError::denied(
+                "new session label is outside the allowed prefixes",
+            ));
         }
         if matches!(
             op.name,
@@ -525,137 +562,129 @@ impl RexDispatcher {
             && !self.principal.policy.has_scope(rex_policy::Scope::RexWrite)
             && !self.waived(op.name)
         {
-            return Err("PolicyDenied: launching a command requires rex:write".into());
+            return Err(ToolError::denied("launching a command requires rex:write"));
         }
-        if op.name == "approvals_wait" {
-            return self.wait_for_approval(&obj).await;
-        }
-        if op.name == "tunnels_list" {
-            return Ok(self.forwards.list(&self.principal.id));
-        }
-        if op.name == "tunnels_close" {
-            let id = req_str(&obj, "forwardId", "forward_id")?;
-            return self.forwards.close(&self.principal.id, id).await;
-        }
-        if op.name == "webhooks_list" {
-            let subs = self
-                .webhooks
-                .list_for(&self.principal, requested_host)
-                .await;
-            return Ok(json!({ "webhooks": subs }));
-        }
-        if op.name == "webhooks_unsubscribe" {
-            let id = req_str(&obj, "id", "id")?;
-            let removed = self
-                .webhooks
-                .unsubscribe_for(&self.principal, requested_host, id)
-                .await?;
-            return Ok(json!({ "unsubscribed": removed, "id": id }));
+        // Permission checks above run on the raw arguments, so a denied caller sees
+        // PolicyDenied (and can ask for approval) before any argument is parsed.
+        match op.name {
+            t::ApprovalsWait::NAME => {
+                let args = parse_input::<t::ApprovalsWait>(&obj)?;
+                return emit::<t::ApprovalsWait>(self.wait_for_approval(args).await?);
+            }
+            t::TunnelsList::NAME => {
+                parse_input::<t::TunnelsList>(&obj)?;
+                return emit::<t::TunnelsList>(self.forwards.list(&self.principal.id));
+            }
+            t::TunnelsClose::NAME => {
+                let args = parse_input::<t::TunnelsClose>(&obj)?;
+                let closed = self
+                    .forwards
+                    .close(&self.principal.id, &args.forward_id)
+                    .await?;
+                return emit::<t::TunnelsClose>(closed);
+            }
+            t::WebhooksList::NAME => {
+                parse_input::<t::WebhooksList>(&obj)?;
+                let webhooks = self
+                    .webhooks
+                    .list_for(&self.principal, requested_host)
+                    .await;
+                return emit::<t::WebhooksList>(t::WebhookList { webhooks });
+            }
+            t::WebhooksUnsubscribe::NAME => {
+                let args = parse_input::<t::WebhooksUnsubscribe>(&obj)?;
+                let unsubscribed = self
+                    .webhooks
+                    .unsubscribe_for(&self.principal, requested_host, &args.id)
+                    .await?;
+                return emit::<t::WebhooksUnsubscribe>(t::Unsubscribed {
+                    unsubscribed,
+                    id: args.id.0,
+                });
+            }
+            _ => {}
         }
 
-        let client = self
-            .pool
-            .client_for(Some(host))
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if op.name == "webhooks_subscribe" {
-            let host = host.to_owned();
-            let request: SubscribeRequest = serde_json::from_value(Value::Object(obj))
-                .map_err(|e| format!("RexInvalidInput: invalid webhook request: {e}"))?;
-            let registration_timeout = timeout.unwrap_or(client.control().config().request_timeout);
-            let resp = tokio::time::timeout(
-                registration_timeout,
-                self.webhooks.subscribe_with_credential(
-                    self.principal.clone(),
-                    self.policy.clone(),
-                    client,
-                    host,
-                    request,
-                    self.credential.clone(),
-                ),
-            )
-            .await
-            .map_err(|_| "RexRequestTimeout: webhook registration timed out")??;
-            return serde_json::to_value(resp).map_err(|e| e.to_string());
-        }
+        let client = self.pool.client_for(Some(host)).await?;
 
         match op.name {
-            "tunnels_fetch" => {
-                let sid = req_str(&obj, "sessionId", "session_id")?;
-                return crate::tunnels::fetch(client, sid, &obj).await;
+            t::WebhooksSubscribe::NAME => {
+                let args = parse_input::<t::WebhooksSubscribe>(&obj)?;
+                let registration_timeout =
+                    timeout.unwrap_or(client.control().config().request_timeout);
+                let resp = tokio::time::timeout(
+                    registration_timeout,
+                    self.webhooks.subscribe_with_credential(
+                        self.principal.clone(),
+                        self.policy.clone(),
+                        client,
+                        host.to_owned(),
+                        args.request,
+                        self.credential.clone(),
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    ToolError::new(
+                        ErrorCode::RexRequestTimeout,
+                        "webhook registration timed out",
+                    )
+                })??;
+                return emit::<t::WebhooksSubscribe>(resp);
             }
-            "tunnels_forward" => {
-                let sid = req_str(&obj, "sessionId", "session_id")?;
-                return self
+            t::TunnelsFetch::NAME => {
+                let args = parse_input::<t::TunnelsFetch>(&obj)?;
+                return emit::<t::TunnelsFetch>(crate::tunnels::fetch(client, &args).await?);
+            }
+            t::TunnelsForward::NAME => {
+                let args = parse_input::<t::TunnelsForward>(&obj)?;
+                let forward = self
                     .forwards
-                    .open(client, &self.principal.id, host, sid, &obj)
-                    .await;
+                    .open(client, &self.principal.id, host, &args)
+                    .await?;
+                return emit::<t::TunnelsForward>(forward);
             }
-            "terminals_follow" => {
-                let sid = req_str(&obj, "sessionId", "session_id")?;
-                let bid = req_str(&obj, "blockId", "block_id")?;
-                let cursor = obj.get("cursor").and_then(Value::as_str);
-                let max_lines = obj
-                    .get("maxLines")
-                    .and_then(Value::as_u64)
-                    .map_or(200, |n| n as usize);
-                let max_bytes = obj
-                    .get("maxBytes")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize);
-                let wait_ms = obj.get("timeoutMs").and_then(Value::as_u64).unwrap_or(0);
+            t::TerminalsFollow::NAME => {
+                let args = parse_input::<t::TerminalsFollow>(&obj)?;
                 let followed = client
                     .follow(
-                        sid,
-                        bid,
-                        cursor,
-                        max_lines,
-                        max_bytes,
-                        Duration::from_millis(wait_ms.min(600_000)),
+                        &args.target.session_id,
+                        &args.target.block_id,
+                        args.cursor.as_deref(),
+                        args.max_lines.unwrap_or(200),
+                        args.max_bytes,
+                        args.timeout_ms.unwrap_or_default().duration(),
                     )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return serde_json::to_value(followed).map_err(|e| e.to_string());
+                    .await?;
+                return emit::<t::TerminalsFollow>(followed);
             }
             _ => {}
         }
 
         let response = match op.kind {
             OperationKind::ControlMethod(method) => {
-                obj.remove("host");
-                obj.remove("requestTimeoutMs");
-                let payload_opt = (!obj.is_empty()).then_some(Value::Object(obj));
-                client
-                    .call(method, payload_opt, timeout)
-                    .await
-                    .map_err(|e| e.to_string())
+                // Rex validates the payload too; this catches type errors with a clear message
+                // and leaves undeclared fields to be forwarded as before.
+                op.validate(&obj)?;
+                let payload = to_snake_payload(&obj, &["host", "requestTimeoutMs"]);
+                let payload_opt = (!payload.is_empty()).then_some(Value::Object(payload));
+                client.call(method, payload_opt, timeout).await?
             }
             OperationKind::BlockMethod(short_method) => {
+                op.validate(&obj)?;
                 let sid = req_str(&obj, "sessionId", "session_id")?;
                 let bid = req_str(&obj, "blockId", "block_id")?;
-                let inner = to_snake_payload(
-                    &obj,
-                    &[
-                        "host",
-                        "requestTimeoutMs",
-                        "sessionId",
-                        "session_id",
-                        "blockId",
-                        "block_id",
-                    ],
-                );
+                let inner = to_snake_payload(&obj, BLOCK_TARGET_KEYS);
                 let args_opt = (!inner.is_empty()).then_some(Value::Object(inner));
                 client
                     .call_block_method(sid, bid, short_method, args_opt, timeout)
-                    .await
-                    .map_err(|e| e.to_string())
+                    .await?
             }
             OperationKind::Composed => {
                 self.dispatch_composed(op.name, host, &client, &obj, timeout)
-                    .await
+                    .await?
             }
-        }?;
+        };
         if confined_read
             && matches!(
                 op.name,
@@ -681,7 +710,7 @@ impl RexDispatcher {
                         ..*action
                     },
                 )
-                .map_err(|e| format!("PolicyDenied: {e}"))?;
+                .map_err(|e| ToolError::denied(e.to_string()))?;
         }
         Ok(response)
     }
@@ -692,7 +721,7 @@ impl RexDispatcher {
         client: &rex_client::RexHostClient,
         response: Value,
         timeout: Option<Duration>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ToolError> {
         let permitted = |session: &Value| {
             session["session_id"].as_str().is_some_and(|sid| {
                 self.policy
@@ -716,10 +745,7 @@ impl RexDispatcher {
                 .collect();
             return Ok(json!({"sessions": rows}));
         }
-        let list = client
-            .call("session.list", None, timeout)
-            .await
-            .map_err(|e| e.to_string())?;
+        let list = client.call("session.list", None, timeout).await?;
         let allowed: std::collections::HashSet<_> = list["sessions"]
             .as_array()
             .into_iter()
@@ -786,11 +812,12 @@ impl RexDispatcher {
         client: &rex_client::RexHostClient,
         obj: &Map<String, Value>,
         timeout: Option<Duration>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ToolError> {
         match name {
-            "sessions_create" => {
+            t::SessionsCreate::NAME => {
+                let args = parse_input::<t::SessionsCreate>(obj)?;
                 let mut payload = to_snake_payload(obj, &["host", "requestTimeoutMs", "cwd"]);
-                if let Some(cwd) = obj.get("cwd").and_then(Value::as_str)
+                if let Some(cwd) = &args.cwd
                     && !payload.contains_key("initial_windows")
                 {
                     payload.insert(
@@ -807,44 +834,37 @@ impl RexDispatcher {
                 }
                 let res = client
                     .call("session.create", Some(Value::Object(payload)), timeout)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await?;
                 if let Some(created_id) = res.get("session_id").and_then(Value::as_str) {
                     self.policy
                         .ownership()
                         .record_session(&self.principal.id, host, created_id);
                 }
-                Ok(res)
+                emit::<t::SessionsCreate>(RexResponse(res))
             }
-            "blocks_splitBeside" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let placement = req_str(obj, "placement", "placement")?;
-                let (direction, side) = match placement {
-                    "right" => ("horizontal", "after"),
-                    "left" => ("horizontal", "before"),
-                    "below" => ("vertical", "after"),
-                    "above" => ("vertical", "before"),
-                    other => {
-                        return Err(format!(
-                            "RexInvalidInput: placement `{other}` must be right|left|above|below"
-                        ));
-                    }
+            t::BlocksSplitBeside::NAME => {
+                let args = parse_input::<t::BlocksSplitBeside>(obj)?;
+                let (direction, side) = match args.placement {
+                    t::Placement::Right => ("horizontal", "after"),
+                    t::Placement::Left => ("horizontal", "before"),
+                    t::Placement::Below => ("vertical", "after"),
+                    t::Placement::Above => ("vertical", "before"),
                 };
-                let layout = if let Some(explicit) = obj.get("layout") {
-                    explicit.clone()
+                let layout = if let Some(explicit) = args.layout {
+                    Value::Object(explicit)
                 } else {
                     let mut opts = Map::new();
-                    if let Some(cwd) = obj.get("cwd").and_then(Value::as_str) {
-                        opts.insert("cwd".to_owned(), Value::String(cwd.to_owned()));
+                    if let Some(cwd) = args.cwd {
+                        opts.insert("cwd".to_owned(), Value::String(cwd));
                     }
-                    if let Some(cmd) = obj.get("command") {
-                        opts.insert("command".to_owned(), cmd.clone());
+                    if let Some(cmd) = args.command {
+                        opts.insert("command".to_owned(), json!(cmd));
                     }
                     let mut block = json!({
                         "flavor": "com.superlogical.terminal.shell",
                     });
-                    if let Some(label) = obj.get("label").and_then(Value::as_str) {
-                        block["label"] = Value::String(label.to_owned());
+                    if let Some(label) = args.label {
+                        block["label"] = Value::String(label);
                     }
                     if !opts.is_empty() {
                         block["options"] = Value::Object(opts);
@@ -852,206 +872,174 @@ impl RexDispatcher {
                     json!({ "block": block })
                 };
                 let mut payload = json!({
-                    "session_id": sid,
+                    "session_id": args.session_id,
                     "direction": direction,
                     "side": side,
                     "layout": layout,
                 });
-                if let Some(anchor) = obj
-                    .get("anchorId")
-                    .or_else(|| obj.get("anchor_id"))
-                    .and_then(Value::as_str)
-                {
-                    payload["anchor_id"] = Value::String(anchor.to_owned());
+                if let Some(anchor) = args.anchor_id {
+                    payload["anchor_id"] = Value::String(anchor);
                 }
-                if let Some(wid) = obj
-                    .get("windowId")
-                    .or_else(|| obj.get("window_id"))
-                    .and_then(Value::as_str)
-                {
-                    payload["window_id"] = Value::String(wid.to_owned());
+                if let Some(wid) = args.window_id {
+                    payload["window_id"] = Value::String(wid);
                 }
-                if let Some(ratio) = obj.get("ratio") {
-                    payload["ratio"] = ratio.clone();
+                if let Some(ratio) = args.ratio {
+                    payload["ratio"] = json!(ratio);
                 }
-                if let Some(focus) = obj.get("focus") {
-                    payload["focus"] = focus.clone();
+                if let Some(focus) = args.focus {
+                    payload["focus"] = json!(focus);
                 }
-                client
+                let res = client
                     .call("session.new_split", Some(payload), timeout)
-                    .await
-                    .map_err(|e| e.to_string())
+                    .await?;
+                emit::<t::BlocksSplitBeside>(RexResponse(res))
             }
-            "terminals_mark" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
+            t::TerminalsMark::NAME => {
+                let args = parse_input::<t::TerminalsMark>(obj)?;
+                let b = &args.target;
+                let mark_id = client.mark(&b.session_id, &b.block_id, timeout).await?;
+                emit::<t::TerminalsMark>(t::MarkResult { mark_id })
+            }
+            t::TerminalsWriteLine::NAME => {
+                let args = parse_input::<t::TerminalsWriteLine>(obj)?;
+                let b = &args.target;
                 let mark_id = client
-                    .mark(sid, bid, timeout)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(json!({ "markId": mark_id }))
+                    .write_line(&b.session_id, &b.block_id, &args.text, timeout)
+                    .await?;
+                emit::<t::TerminalsWriteLine>(t::MarkResult { mark_id })
             }
-            "terminals_writeLine" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let text = req_str(obj, "text", "text")?;
-                let mark_id = client
-                    .write_line(sid, bid, text, timeout)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(json!({ "markId": mark_id }))
-            }
-            "terminals_waitForOutput" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let pattern_val = obj
-                    .get("match")
-                    .ok_or_else(|| "RexInvalidInput: missing `match`".to_owned())?;
-                let pattern: OutputPattern = serde_json::from_value(pattern_val.clone())
-                    .map_err(|e| format!("RexInvalidInput: invalid `match`: {e}"))?;
-                let since = obj.get("since").and_then(Value::as_str);
-                let lines = obj.get("lines").and_then(Value::as_u64).map(|n| n as usize);
-                let wait_ms = req_u64(obj, "timeoutMs")?;
-                match client
+            t::TerminalsWaitForOutput::NAME => {
+                let args = parse_input::<t::TerminalsWaitForOutput>(obj)?;
+                let b = &args.target;
+                let found = client
                     .wait_for_output(
-                        sid,
-                        bid,
-                        &pattern,
-                        since,
-                        lines,
-                        Duration::from_millis(wait_ms),
+                        &b.session_id,
+                        &b.block_id,
+                        &args.pattern,
+                        args.since.as_deref(),
+                        args.lines,
+                        args.timeout_ms.duration(),
                     )
-                    .await
-                {
-                    Ok(Some(found)) => Ok(json!({ "timedOut": false, "match": found })),
-                    Ok(None) => Ok(json!({ "timedOut": true })),
-                    Err(e) => Err(e.to_string()),
-                }
+                    .await?;
+                emit::<t::TerminalsWaitForOutput>(Wait::from_option(found.map(|found| {
+                    t::Matched {
+                        timed_out: Bool,
+                        found,
+                    }
+                })))
             }
-            "terminals_waitForQuiet" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let quiet_ms = req_u64(obj, "quietForMs")?;
-                let wait_ms = req_u64(obj, "timeoutMs")?;
-                match client
+            t::TerminalsWaitForQuiet::NAME => {
+                let args = parse_input::<t::TerminalsWaitForQuiet>(obj)?;
+                let b = &args.target;
+                let quiet = client
                     .wait_for_quiet(
-                        sid,
-                        bid,
-                        Duration::from_millis(quiet_ms),
-                        Duration::from_millis(wait_ms),
+                        &b.session_id,
+                        &b.block_id,
+                        args.quiet_for_ms.duration(),
+                        args.timeout_ms.duration(),
                     )
-                    .await
-                {
-                    Ok(true) => Ok(json!({ "timedOut": false, "quiet": true })),
-                    Ok(false) => Ok(json!({ "timedOut": true })),
-                    Err(e) => Err(e.to_string()),
-                }
+                    .await?;
+                emit::<t::TerminalsWaitForQuiet>(Wait::from_option(quiet.then(t::Quiet::default)))
             }
-            "terminals_waitForExit" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let wait_ms = req_u64(obj, "timeoutMs")?;
-                match client
-                    .wait_for_exit(sid, bid, Duration::from_millis(wait_ms))
-                    .await
-                {
-                    Ok(Some(code)) => Ok(json!({
-                        "timedOut": false,
-                        "exit": { "exitCode": code, "error": null }
-                    })),
-                    Ok(None) => Ok(json!({ "timedOut": true })),
-                    Err(e) => Err(e.to_string()),
-                }
+            t::TerminalsWaitForExit::NAME => {
+                let args = parse_input::<t::TerminalsWaitForExit>(obj)?;
+                let b = &args.target;
+                let code = client
+                    .wait_for_exit(&b.session_id, &b.block_id, args.timeout_ms.duration())
+                    .await?;
+                emit::<t::TerminalsWaitForExit>(Wait::from_option(code.map(t::Exited::new)))
             }
-            "terminals_readTail" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let max_bytes = obj
-                    .get("maxBytes")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize);
+            t::TerminalsReadTail::NAME => {
+                let args = parse_input::<t::TerminalsReadTail>(obj)?;
+                let b = &args.target;
                 let text = client
-                    .read_tail(sid, bid, max_bytes, timeout)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(json!({
-                    "lines": text.line_strings(),
-                    "truncated": text.truncated,
-                }))
+                    .read_tail(&b.session_id, &b.block_id, args.max_bytes, timeout)
+                    .await?;
+                emit::<t::TerminalsReadTail>(t::ReadTailResult {
+                    lines: text.line_strings(),
+                    truncated: text.truncated,
+                })
             }
-            "terminals_read" => {
-                let sid = req_str(obj, "sessionId", "session_id")?;
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let args = to_snake_payload(
-                    obj,
-                    &[
-                        "host",
-                        "requestTimeoutMs",
-                        "sessionId",
-                        "session_id",
-                        "blockId",
-                        "block_id",
-                    ],
-                );
-                let args_opt = (!args.is_empty()).then_some(Value::Object(args));
+            t::TerminalsRead::NAME => {
+                let args = parse_input::<t::TerminalsRead>(obj)?;
+                let b = &args.target;
+                let rest = to_snake_payload(obj, BLOCK_TARGET_KEYS);
+                let rest = (!rest.is_empty()).then_some(Value::Object(rest));
                 let content = client
-                    .read_full(sid, bid, args_opt, timeout)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(Value::String(content))
+                    .read_full(&b.session_id, &b.block_id, rest, timeout)
+                    .await?;
+                emit::<t::TerminalsRead>(content)
             }
-            "terminals_readFile" | "terminals_pasteFiles" => {
+            t::TerminalsReadFile::NAME => {
+                let args = parse_input::<t::TerminalsReadFile>(obj)?;
                 let target = crate::files::Target {
                     owner: &self.principal.id,
                     host,
-                    session: req_str(obj, "sessionId", "session_id")?,
-                    block: req_str(obj, "blockId", "block_id")?,
+                    session: &args.target.session_id,
+                    block: &args.target.block_id,
                 };
-                if name == "terminals_readFile" {
-                    self.files.read(client, target, obj, timeout).await
-                } else {
-                    self.files.paste(client, target, obj, timeout).await
-                }
+                let read = self.files.read(client, target, &args, timeout).await?;
+                emit::<t::TerminalsReadFile>(read)
             }
-            "events_waitFor" => {
-                let ev_type = obj.get("type").and_then(Value::as_str);
-                let sid = obj
-                    .get("sessionId")
-                    .or_else(|| obj.get("session_id"))
-                    .and_then(Value::as_str);
-                let bid = obj
-                    .get("blockId")
-                    .or_else(|| obj.get("block_id"))
-                    .and_then(Value::as_str);
-                let wait_ms = req_u64(obj, "timeoutMs")?;
-                match client
-                    .wait_for_event(ev_type, sid, bid, Duration::from_millis(wait_ms))
-                    .await
-                {
-                    Ok(Some(ev)) => Ok(json!({ "timedOut": false, "event": ev })),
-                    Ok(None) => Ok(json!({ "timedOut": true })),
-                    Err(e) => Err(e.to_string()),
-                }
+            t::TerminalsPasteFiles::NAME => {
+                let args = parse_input::<t::TerminalsPasteFiles>(obj)?;
+                let target = crate::files::Target {
+                    owner: &self.principal.id,
+                    host,
+                    session: &args.target.session_id,
+                    block: &args.target.block_id,
+                };
+                let pasted = self.files.paste(client, target, &args, timeout).await?;
+                emit::<t::TerminalsPasteFiles>(pasted)
             }
-            "targets_sessionForBlock" => {
-                let bid = req_str(obj, "blockId", "block_id")?;
-                let sid = client
-                    .session_for_block(bid)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(json!({ "sessionId": sid }))
+            t::EventsWaitFor::NAME => {
+                let args = parse_input::<t::EventsWaitFor>(obj)?;
+                let event = client
+                    .wait_for_event(
+                        args.event_type.as_deref(),
+                        args.session_id.as_deref(),
+                        args.block_id.as_deref(),
+                        args.timeout_ms.duration(),
+                    )
+                    .await?;
+                emit::<t::EventsWaitFor>(Wait::from_option(event.map(|event| t::EventArrived {
+                    timed_out: Bool,
+                    event,
+                })))
             }
-            "api_call" => {
-                let method = req_str(obj, "method", "method")?;
-                let payload = obj.get("payload").cloned();
-                client
-                    .call(method, payload, timeout)
-                    .await
-                    .map_err(|e| e.to_string())
+            t::TargetsSessionForBlock::NAME => {
+                let args = parse_input::<t::TargetsSessionForBlock>(obj)?;
+                let session_id = client.session_for_block(&args.block_id).await?;
+                emit::<t::TargetsSessionForBlock>(t::SessionForBlockResult { session_id })
             }
-            other => {
-                Err(RexError::InvalidInput(format!("unhandled operation `{other}`")).to_string())
+            t::ApiCall::NAME => {
+                let args = parse_input::<t::ApiCall>(obj)?;
+                let res = client
+                    .call(&args.method, args.payload.map(Value::Object), timeout)
+                    .await?;
+                emit::<t::ApiCall>(RexResponse(res))
             }
+            other => Err(ToolError::internal(format!(
+                "unhandled operation `{other}`"
+            ))),
+        }
+    }
+}
+
+const BLOCK_TARGET_KEYS: &[&str] = &[
+    "host",
+    "requestTimeoutMs",
+    "sessionId",
+    "session_id",
+    "blockId",
+    "block_id",
+];
+
+impl From<ToolError> for ToolFailure {
+    fn from(error: ToolError) -> Self {
+        ToolFailure {
+            message: error.to_string(),
+            error: error.to_json(),
         }
     }
 }
@@ -1061,21 +1049,21 @@ impl ToolDispatcher for RexDispatcher {
         &self,
         name: String,
         args: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
-        Box::pin(async move { self.dispatch(&name, args).await })
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ToolFailure>> + Send + '_>> {
+        Box::pin(async move { Ok(self.dispatch(&name, args).await?) })
     }
 
     fn search(
         &self,
         args: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ToolFailure>> + Send + '_>> {
         Box::pin(async move {
             if let Some(grant) = &self.credential
                 && !grant.is_active().await
             {
-                return Err("PolicyDenied: credential is no longer active".into());
+                return Err(ToolError::denied(INACTIVE_CREDENTIAL).into());
             }
-            Ok(self.run_search(args).await)
+            Ok(self.run_search(args).await?)
         })
     }
 
@@ -1084,25 +1072,16 @@ impl ToolDispatcher for RexDispatcher {
     }
 }
 
-fn req_str<'a>(obj: &'a Map<String, Value>, camel: &str, snake: &str) -> Result<&'a str, String> {
+fn req_str<'a>(
+    obj: &'a Map<String, Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<&'a str, ToolError> {
     obj.get(camel)
         .or_else(|| obj.get(snake))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("RexInvalidInput: missing required string `{camel}`"))
-}
-
-fn req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, String> {
-    obj.get(key)
-        .and_then(|v| {
-            v.as_u64().or_else(|| {
-                v.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
-                    .map(|f| f as u64)
-            })
-        })
-        .map(|n| n.min(600_000))
-        .ok_or_else(|| format!("RexInvalidInput: missing required non-negative integer `{key}`"))
+        .ok_or_else(|| ToolError::invalid_input(format!("missing required string `{camel}`")))
 }
 
 fn contains_command(value: &Value) -> bool {
@@ -1119,22 +1098,7 @@ fn to_snake_payload(obj: &Map<String, Value>, skip: &[&str]) -> Map<String, Valu
         if skip.contains(&k.as_str()) {
             continue;
         }
-        out.insert(camel_to_snake(k), v.clone());
-    }
-    out
-}
-
-fn camel_to_snake(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 4);
-    for (idx, ch) in input.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if idx > 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
+        out.insert(t::camel_to_snake(k), v.clone());
     }
     out
 }

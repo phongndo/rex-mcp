@@ -8,7 +8,7 @@ use rex_codemode::{CodeModeEngine, CodeModeLimits, DjsCodeModeEngine};
 use rex_policy::{PolicyEngine, Principal};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams, ProgressNotificationParam,
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
@@ -17,7 +17,17 @@ use serde_json::{Value, json};
 
 use crate::catalog::{OperationSpec, REX_INSTRUCTIONS, build_catalog};
 use crate::dispatch::RexDispatcher;
+use crate::error::{ErrorCode, ToolError, error_schema};
+use crate::schema;
+use crate::tools::{DescribeArgs, EXECUTE_ERRORS, ExecuteArgs, ExecuteResult, SearchArgs};
 use crate::webhooks::WebhookBroker;
+
+/// `_meta` key on a tool listing: the codes the tool can fail with.
+pub const META_ERRORS: &str = "rex-mcp/errors";
+/// `_meta` key on a tool listing: the result schema, when it is not advertised as `outputSchema`.
+pub const META_RESULT_SCHEMA: &str = "rex-mcp/resultSchema";
+/// `_meta` key on a failed call result: the tagged error object.
+pub const META_ERROR: &str = "rex-mcp/error";
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -116,21 +126,25 @@ impl RexMcpHandler {
                     if !principal.policy.has_scope(op.scope) {
                         continue;
                     }
-                    let schema = op
-                        .input_schema
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_else(JsonObject::new);
                     let mut tool = Tool::new(
                         Cow::Owned(op.tool_name()),
                         Cow::Borrowed(op.description),
-                        Arc::new(schema),
+                        json_object(op.input_schema.clone()),
                     );
                     let ann = ToolAnnotations::new()
                         .read_only(op.read_only())
                         .destructive(op.destructive)
                         .open_world(op.open_world());
                     tool.annotations = Some(ann);
+                    // Strict clients reject a result without conforming structuredContent, so
+                    // only tools whose results always carry it advertise outputSchema.
+                    let result_schema = if op.structured {
+                        tool.output_schema = Some(json_object(op.output_schema.clone()));
+                        None
+                    } else {
+                        Some(op.output_schema.clone())
+                    };
+                    tool.meta = Some(tool_meta(&op.errors, result_schema));
                     tools.push(tool);
                 }
             }
@@ -173,77 +187,107 @@ impl ServerHandler for RexMcpHandler {
         let name = request.name.as_ref();
         let _heartbeat = start_progress_heartbeat(&context, name);
 
-        let result: Result<Value, String> = match name {
-            "rex_search" => Ok(dispatcher.run_search(args).await),
+        let structured = self.mode == ExposureMode::Tools
+            && self
+                .catalog
+                .iter()
+                .any(|op| op.structured && op.tool_name() == name);
+        let result = self.run_tool(name, args, &dispatcher).await;
+        let call_result = match result {
+            Ok(val) => bounded_result(val, structured),
+            Err(error) => error_result(&error),
+        };
+        Ok(call_result.into())
+    }
+}
+
+impl RexMcpHandler {
+    async fn run_tool(
+        &self,
+        name: &str,
+        args: Value,
+        dispatcher: &RexDispatcher,
+    ) -> Result<Value, ToolError> {
+        let invalid = |e: serde_json::Error| ToolError::invalid_input(format!("{name}: {e}"));
+        match name {
+            "rex_search" => dispatcher.run_search(args).await,
             "rex_describe" if self.mode == ExposureMode::CodeMode => {
-                let names: Vec<String> = args
-                    .get("names")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .or_else(|| {
-                        args.get("name")
-                            .and_then(Value::as_str)
-                            .map(|s| vec![s.to_owned()])
-                    })
+                let args: DescribeArgs = serde_json::from_value(args).map_err(invalid)?;
+                let names = args
+                    .names
+                    .or(args.name.map(|n| vec![n]))
                     .unwrap_or_default();
                 let descriptions: Vec<Value> =
                     names.iter().map(|n| dispatcher.run_describe(n)).collect();
                 Ok(json!({ "tools": descriptions }))
             }
             "rex_execute" if self.mode == ExposureMode::CodeMode => {
-                let code = args
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "RexInvalidInput: missing required string `code`".to_owned());
-                match code {
-                    Err(e) => Err(e),
-                    Ok(code) => {
-                        let mut limits = CodeModeLimits::default();
-                        if let Some(ms) = args.get("timeoutMs").and_then(Value::as_u64) {
-                            limits.timeout = Duration::from_millis(ms.min(600_000));
-                        }
-                        let here = dispatcher.resolve_here().await;
-                        self.codemode
-                            .execute(code, here, limits, Arc::new(dispatcher))
-                            .await
-                            .map(|out| {
-                                let mut result = json!({
-                                    "console": out.console,
-                                    "wallTimeMs": out.wall_time_ms,
-                                    "toolCalls": out.tool_calls,
-                                });
-                                result["value"] = out.value;
-                                result
-                            })
-                            .map_err(|e| e.to_string())
-                    }
+                let args: ExecuteArgs = serde_json::from_value(args).map_err(invalid)?;
+                let mut limits = CodeModeLimits::default();
+                if let Some(ms) = args.timeout_ms {
+                    limits.timeout = ms.duration();
                 }
+                let here = dispatcher.resolve_here().await;
+                let out = self
+                    .codemode
+                    .execute(&args.code, here, limits, Arc::new(dispatcher.clone()))
+                    .await?;
+                serde_json::to_value(ExecuteResult {
+                    value: out.value,
+                    console: out.console,
+                    wall_time_ms: out.wall_time_ms,
+                    tool_calls: out.tool_calls,
+                })
+                .map_err(|e| ToolError::internal(e.to_string()))
             }
             other if self.mode == ExposureMode::Tools => dispatcher.dispatch(other, args).await,
-            _ => Err("RexInvalidInput: tool is unavailable in this exposure mode".into()),
-        };
-
-        let call_result = match result {
-            Ok(val) => bounded_result(val),
-            Err(mut message) => {
-                if message.len() > MAX_DUPLICATED_RESULT_BYTES {
-                    let mut end = MAX_DUPLICATED_RESULT_BYTES;
-                    while !message.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    message.truncate(end);
-                    message.push_str("… [truncated]");
-                }
-                CallToolResult::error(vec![ContentBlock::text(message)])
-            }
-        };
-        Ok(call_result.into())
+            _ => Err(ToolError::invalid_input(
+                "tool is unavailable in this exposure mode",
+            )),
+        }
     }
+}
+
+fn tool_meta(errors: &[ErrorCode], result_schema: Option<Value>) -> MetaObject {
+    let mut meta = JsonObject::new();
+    meta.insert(
+        META_ERRORS.into(),
+        json!(errors.iter().map(|c| c.as_str()).collect::<Vec<_>>()),
+    );
+    if let Some(schema) = result_schema {
+        meta.insert(META_RESULT_SCHEMA.into(), schema);
+    }
+    MetaObject(meta)
+}
+
+/// A failed call: the `Code: message` text, plus the tagged error object in `_meta` so clients
+/// can branch on the code without parsing text. `structuredContent` is left out because strict
+/// clients validate it against the tool's success `outputSchema`.
+fn error_result(error: &ToolError) -> CallToolResult {
+    let mut message = error.to_string();
+    if message.len() > MAX_DUPLICATED_RESULT_BYTES {
+        let mut end = MAX_DUPLICATED_RESULT_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str("… [truncated]");
+    }
+    let mut result = CallToolResult::error(vec![ContentBlock::text(message.clone())]);
+    let mut tagged = error.to_json();
+    // Details can echo caller input (a mark ID, a URL); keep the code, drop what does not fit.
+    if serde_json::to_vec(&tagged).map_or(true, |v| v.len() > MAX_DUPLICATED_RESULT_BYTES) {
+        tagged = json!({
+            "_tag": error.code.as_str(),
+            "code": error.code.as_str(),
+            "message": message,
+            "detailsTruncated": true,
+        });
+    }
+    let mut meta = JsonObject::new();
+    meta.insert(META_ERROR.into(), tagged);
+    result.meta = Some(MetaObject(meta));
+    result
 }
 
 // rmcp's standard stdio and SSE clients accept 16 MiB per response.
@@ -252,7 +296,9 @@ const MAX_RESULT_BYTES: usize = 15 * 1024 * 1024;
 // Keep both MCP representations for small results. Larger payloads travel once as text.
 const MAX_DUPLICATED_RESULT_BYTES: usize = 64 * 1024;
 
-fn bounded_result(val: Value) -> CallToolResult {
+/// Encodes a successful result. `structured` results always carry `structuredContent` (their
+/// tool advertises an `outputSchema`); others carry it only while small.
+fn bounded_result(val: Value, structured: bool) -> CallToolResult {
     struct Buffer(Vec<u8>);
     impl std::io::Write for Buffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -267,9 +313,10 @@ fn bounded_result(val: Value) -> CallToolResult {
         }
     }
     let too_large = || {
-        CallToolResult::error(vec![ContentBlock::text(
-            "RexTransferTooLarge: result exceeds the MCP message budget. For files, use readFile with chunkBytes and base64; in Code Mode return smaller results.",
-        )])
+        error_result(&ToolError::new(
+            ErrorCode::RexTransferTooLarge,
+            "result exceeds the MCP message budget. For files, use readFile with chunkBytes and base64; in Code Mode return smaller results.",
+        ))
     };
     let mut output = Buffer(Vec::new());
     if serde_json::to_writer(&mut output, &val).is_err() {
@@ -277,13 +324,17 @@ fn bounded_result(val: Value) -> CallToolResult {
     }
     let text = String::from_utf8(output.0).expect("serde_json emits UTF-8");
     // The text content is an embedded JSON string; quotes and backslashes are escaped again.
-    if text.len() > MAX_RESULT_BYTES / 2
-        && text.len() + text.bytes().filter(|b| matches!(b, b'"' | b'\\')).count()
-            > MAX_RESULT_BYTES
-    {
+    // A structured result also travels a second time, unescaped, as structuredContent.
+    let escaped_len = || text.len() + text.bytes().filter(|b| matches!(b, b'"' | b'\\')).count();
+    if structured {
+        if escaped_len() + text.len() > MAX_RESULT_BYTES {
+            return too_large();
+        }
+    } else if text.len() > MAX_RESULT_BYTES / 2 && escaped_len() > MAX_RESULT_BYTES {
         return too_large();
     }
-    let include_structured = val.is_object() && text.len() <= MAX_DUPLICATED_RESULT_BYTES;
+    let include_structured =
+        val.is_object() && (structured || text.len() <= MAX_DUPLICATED_RESULT_BYTES);
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     if include_structured {
         result.structured_content = Some(val);
@@ -357,15 +408,12 @@ fn rex_search_tool() -> Tool {
     let mut tool = Tool::new(
         "rex_search",
         "Find Rex tools allowed by your grant. Call with {} first for usage instructions, `here` (current session/block), and namespaces.",
-        json_object(json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string", "description": "Keywords matching tool names or descriptions." },
-                "namespace": { "type": "string", "description": "Namespace such as terminals, blocks, sessions, windows, server, hosts." },
-                "limit": { "type": "integer", "minimum": 1, "description": "Max results (default 8)." }
-            }
-        })),
+        json_object(schema::input_schema::<SearchArgs>()),
     );
+    tool.meta = Some(tool_meta(
+        &[ErrorCode::RexInvalidInput, ErrorCode::PolicyDenied],
+        None,
+    ));
     tool.annotations = Some(
         ToolAnnotations::new()
             .read_only(true)
@@ -378,15 +426,10 @@ fn rex_search_tool() -> Tool {
 fn rex_describe_tool() -> Tool {
     let mut tool = Tool::new(
         "rex_describe",
-        "Return full parameter schemas and scope metadata for one or more rex_* tools.",
-        json_object(json!({
-            "type": "object",
-            "properties": {
-                "names": { "type": "array", "items": { "type": "string" } },
-                "name": { "type": "string" }
-            }
-        })),
+        "Return input and output schemas, error codes, and scope metadata for one or more rex_* tools.",
+        json_object(schema::input_schema::<DescribeArgs>()),
     );
+    tool.meta = Some(tool_meta(&[ErrorCode::RexInvalidInput], None));
     tool.annotations = Some(
         ToolAnnotations::new()
             .read_only(true)
@@ -399,16 +442,17 @@ fn rex_describe_tool() -> Tool {
 fn rex_execute_tool(catalog: &[OperationSpec], principal: &Principal) -> Tool {
     let mut tool = Tool::new(
         "rex_execute",
-        "Run a sandboxed JavaScript/TypeScript script (djs engine) with async `tools.rex_*`, `rex_search`, `describeTool`, `here`, and `console.log`. Combine split, writeLine, waitForOutput, and readTail in one turn.",
-        json_object(json!({
-            "type": "object",
-            "properties": {
-                "code": { "type": "string", "description": "Async JS/TS function body; use top-level await and return." },
-                "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Wall-clock deadline in ms (default 120000)." }
-            },
-            "required": ["code"]
-        })),
+        "Run a sandboxed JavaScript/TypeScript script (djs engine) with async `tools.rex_*`, `rex_search`, `describeTool`, `here`, and `console.log`. Combine split, writeLine, waitForOutput, and readTail in one turn. A failed tool call throws a RexToolError: branch on `e.code` (see describeTool(name).errors).",
+        json_object(schema::input_schema::<ExecuteArgs>()),
     );
+    let mut result_schema = schema::output_schema::<ExecuteResult>();
+    result_schema["description"] = json!("The script's result.");
+    let mut meta = tool_meta(EXECUTE_ERRORS, Some(result_schema));
+    meta.0.insert(
+        "rex-mcp/toolErrorSchema".into(),
+        error_schema(ErrorCode::ALL),
+    );
+    tool.meta = Some(meta);
     let mut permitted = catalog
         .iter()
         .filter(|op| principal.policy.has_scope(op.scope));
@@ -437,16 +481,33 @@ mod tests {
 
     #[test]
     fn budgets_the_json_representation_seen_by_an_mcp_client() {
-        let small = bounded_result(json!({"content":"normal"}));
+        let small = bounded_result(json!({"content":"normal"}), false);
         assert_eq!(small.structured_content.unwrap()["content"], "normal");
-        let page = bounded_result(json!({"content": "a".repeat(128 * 1024)}));
+        let page = bounded_result(json!({"content": "a".repeat(128 * 1024)}), false);
         assert!(page.structured_content.is_none());
         assert!(!page.is_error.unwrap_or(false));
-        let large = bounded_result(json!({"content": "a".repeat(8 * 1024 * 1024)}));
+        let typed = bounded_result(json!({"content": "a".repeat(128 * 1024)}), true);
+        assert!(typed.structured_content.is_some());
+        // Escaped text plus the structured copy must fit, not just the text.
+        let quoted = bounded_result(json!({"line": "\"".repeat(6 * 1024 * 1024)}), true);
+        assert_eq!(quoted.is_error, Some(true));
+        let large = bounded_result(json!({"content": "a".repeat(8 * 1024 * 1024)}), false);
         assert!(large.structured_content.is_none());
         assert!(!large.is_error.unwrap_or(false));
         assert!(serde_json::to_vec(&large).unwrap().len() < 16 << 20);
-        let expensive_escaping = bounded_result(json!({"content": "\0".repeat(3 * 1024 * 1024)}));
+        let expensive_escaping =
+            bounded_result(json!({"content": "\0".repeat(3 * 1024 * 1024)}), false);
         assert_eq!(expensive_escaping.is_error, Some(true));
+        assert_eq!(
+            expensive_escaping.meta.unwrap().0[META_ERROR]["code"],
+            "RexTransferTooLarge"
+        );
+        let huge = ToolError::new(ErrorCode::RexUnknownMark, "mark unknown")
+            .with("markId", "m".repeat(1 << 20));
+        let result = error_result(&huge);
+        let meta = &result.meta.as_ref().unwrap().0[META_ERROR];
+        assert_eq!(meta["code"], "RexUnknownMark");
+        assert_eq!(meta["detailsTruncated"], true);
+        assert!(serde_json::to_vec(&result).unwrap().len() < 2 * MAX_DUPLICATED_RESULT_BYTES);
     }
 }

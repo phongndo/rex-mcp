@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rex_auth::AuthStore;
 use rex_client::{AmbientContext, RexConfig, RexRuntimePool};
-use rex_mcp_server::{RexDispatcher, WebhookBroker, build_catalog};
+use rex_mcp_server::{ErrorCode, RexDispatcher, ToolError, WebhookBroker, build_catalog};
 use rex_policy::{AuditLogger, OwnershipRegistry, PolicyEngine, Preset, Principal};
 use serde_json::{Value, json};
 
@@ -26,13 +26,15 @@ fn dispatcher(store: &AuthStore, approvals: bool) -> RexDispatcher {
     .with_approvals(Some(store.clone()))
 }
 
-fn approval_id(error: &str) -> String {
-    let body = error
-        .strip_prefix("ApprovalRequired: ")
-        .unwrap_or_else(|| panic!("expected an approval request, got {error}"));
-    let parsed: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(parsed["operation"], "terminals_writeLine");
-    parsed["approvalId"].as_str().unwrap().to_owned()
+fn approval_id(error: &ToolError) -> String {
+    assert_eq!(error.code, ErrorCode::ApprovalRequired, "{error}");
+    assert_eq!(error.details["operation"], "terminals_writeLine");
+    // The text form still carries the request as JSON after the code.
+    let text = error.to_string();
+    let parsed: Value =
+        serde_json::from_str(text.strip_prefix("ApprovalRequired: ").unwrap()).unwrap();
+    assert_eq!(parsed["approvalId"], error.details["approvalId"]);
+    error.details["approvalId"].as_str().unwrap().to_owned()
 }
 
 fn write_line() -> Value {
@@ -78,15 +80,18 @@ async fn denied_calls_become_single_use_approval_requests() {
         .unwrap();
     assert_eq!(ran["status"], "approved");
     let error = ran["error"].as_str().unwrap();
+    let code = ran["failure"]["code"].as_str().unwrap();
     assert!(
-        !error.starts_with("PolicyDenied") && !error.starts_with("ApprovalRequired"),
+        !matches!(code, "PolicyDenied" | "ApprovalRequired"),
         "the approved call must get past policy: {error}"
     );
+    assert!(error.starts_with(&format!("{code}: ")), "{error}");
     let reused = bot
         .dispatch("approvals_wait", json!({ "approvalId": id }))
         .await
         .unwrap_err();
-    assert!(reused.contains("already used"), "{reused}");
+    assert_eq!(reused.code, ErrorCode::RexInvalidInput);
+    assert!(reused.message.contains("already used"), "{reused}");
 
     // The waiver covered only that one call: the same call asks again.
     approval_id(
@@ -114,7 +119,8 @@ async fn denied_calls_become_single_use_approval_requests() {
         .dispatch("approvals_wait", json!({ "approvalId": id }))
         .await
         .unwrap_err();
-    assert!(foreign.contains("unknown approvalId"), "{foreign}");
+    assert_eq!(foreign.code, ErrorCode::RexInvalidInput);
+    assert!(foreign.message.contains("unknown approvalId"), "{foreign}");
 }
 
 #[tokio::test]
@@ -125,6 +131,7 @@ async fn grants_without_approvals_are_denied_outright() {
         .dispatch("terminals_writeLine", write_line())
         .await
         .unwrap_err();
-    assert!(error.starts_with("PolicyDenied:"), "{error}");
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error}");
+    assert!(error.to_string().starts_with("PolicyDenied: "), "{error}");
     assert!(store.list_approvals(true).unwrap().is_empty());
 }

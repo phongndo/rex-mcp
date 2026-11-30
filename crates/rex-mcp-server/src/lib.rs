@@ -2,9 +2,12 @@
 
 pub mod catalog;
 pub mod dispatch;
+pub mod error;
 mod files;
 pub mod handler;
 pub mod http;
+pub mod schema;
+pub mod tools;
 mod tunnels;
 mod webhook_delivery;
 pub mod webhooks;
@@ -13,6 +16,7 @@ pub use catalog::{
     OperationSpec, REX_INSTRUCTIONS, build_catalog, describe_operation, search_operations,
 };
 pub use dispatch::RexDispatcher;
+pub use error::{ErrorCode, ToolError};
 pub use handler::{ExposureMode, RexMcpHandler};
 pub use http::{build_http_app, serve_http};
 pub use webhooks::{WebhookBroker, WebhookConfig};

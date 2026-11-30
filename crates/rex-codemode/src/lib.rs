@@ -21,14 +21,41 @@ const MAX_CONSOLE_LINES: usize = 2_000;
 const MAX_CONSOLE_BYTES: usize = 256 * 1024;
 
 const REX_SHIM_JS: &str = r#"
+// A failed Rex tool call. Switch on `code` (also `_tag`); `message` is "<code>: <text>";
+// other own properties are details for that code, such as `exitCode` or `approvalId`.
+class RexToolError extends Error {
+  constructor(error) {
+    super("");
+    __rex_fill(this, error);
+  }
+}
+RexToolError.prototype.name = "RexToolError";
+function __rex_fill(target, error) {
+  target.message = String(error.message);
+  for (const key of Object.keys(error)) {
+    if (key !== "message") target[key] = error[key];
+  }
+  return target;
+}
+// The error is created when the call starts, so its stack names the script line that made it.
+function __rex_invoke(pending, site) {
+  return pending.then((reply) => {
+    if (reply.ok) return reply.value;
+    throw __rex_fill(site, reply.error);
+  });
+}
 const tools = new Proxy(Object.create(null), {
   get(_target, prop) {
     if (typeof prop !== "string") return undefined;
-    return (args) => __rex_call(prop, args === undefined ? {} : args);
+    return (args) => {
+      const site = new RexToolError({ message: "" });
+      return __rex_invoke(__rex_call(prop, args === undefined ? {} : args), site);
+    };
   }
 });
 function rex_search(args) {
-  return __rex_search(args === undefined ? {} : args);
+  const site = new RexToolError({ message: "" });
+  return __rex_invoke(__rex_search(args === undefined ? {} : args), site);
 }
 function describeTool(name) {
   return __rex_describe(String(name));
@@ -42,18 +69,37 @@ const console = Object.freeze({
 });
 "#;
 
+/// A failed host call, thrown into the script as a `RexToolError`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolFailure {
+    /// Readable text; becomes the error's `message` unless `error` carries one.
+    pub message: String,
+    /// The tagged error object (`{ _tag, code, message, ...details }`); its fields become the
+    /// thrown error's own properties.
+    pub error: JsonValue,
+}
+
+impl From<String> for ToolFailure {
+    fn from(message: String) -> Self {
+        Self {
+            error: serde_json::json!({ "message": message }),
+            message,
+        }
+    }
+}
+
 /// Host-side dispatcher invoked by sandboxed Code Mode scripts.
 pub trait ToolDispatcher: Send + Sync {
     fn call(
         &self,
         name: String,
         args: JsonValue,
-    ) -> Pin<Box<dyn Future<Output = Result<JsonValue, String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<JsonValue, ToolFailure>> + Send + '_>>;
 
     fn search(
         &self,
         args: JsonValue,
-    ) -> Pin<Box<dyn Future<Output = Result<JsonValue, String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<JsonValue, ToolFailure>> + Send + '_>>;
 
     fn describe(&self, name: &str) -> JsonValue;
 }
@@ -171,7 +217,8 @@ async fn run_djs(
     let mut console_bytes: usize = 0;
     let mut tool_calls: usize = 0;
 
-    type PendingFut = Pin<Box<dyn Future<Output = (CallId, Result<JsonValue, String>)> + Send>>;
+    type PendingFut =
+        Pin<Box<dyn Future<Output = (CallId, Result<JsonValue, ToolFailure>)> + Send>>;
     let mut in_flight: FuturesUnordered<PendingFut> = FuturesUnordered::new();
 
     loop {
@@ -281,17 +328,26 @@ async fn run_djs(
                             "script deadlocked on an unsettled promise".to_owned(),
                         ));
                     }
-                    Ok(Some((done_id, outcome))) => match outcome {
-                        Ok(json) => {
-                            let data = json_to_data(&json);
-                            vm.resolve(done_id, Ok(Value::Data(&data)))
-                                .map_err(map_djs_error)?;
-                        }
-                        Err(msg) => {
-                            vm.resolve(done_id, Err(Throw::error(msg)))
-                                .map_err(map_djs_error)?;
-                        }
-                    },
+                    Ok(Some((done_id, outcome))) => {
+                        // The shim turns `{ ok: false, error }` into a thrown RexToolError, which
+                        // carries the error's code and details; a bare Throw could carry only text.
+                        let reply = match outcome {
+                            Ok(value) => serde_json::json!({ "ok": true, "value": value }),
+                            Err(failure) => {
+                                let mut error = match failure.error {
+                                    JsonValue::Object(map) => map,
+                                    _ => serde_json::Map::new(),
+                                };
+                                error
+                                    .entry("message")
+                                    .or_insert(JsonValue::String(failure.message));
+                                serde_json::json!({ "ok": false, "error": error })
+                            }
+                        };
+                        let data = json_to_data(&reply);
+                        vm.resolve(done_id, Ok(Value::Data(&data)))
+                            .map_err(map_djs_error)?;
+                    }
                 }
             }
         }
@@ -373,10 +429,16 @@ fn map_djs_error(err: djs_embed::Error) -> CodeModeError {
     match err {
         djs_embed::Error::Syntax { message, .. } => CodeModeError::Syntax(message),
         djs_embed::Error::Exception(ex) => {
+            // An uncaught tool failure reads as its own `Code: message`.
+            let message = ex
+                .message
+                .strip_prefix("RexToolError: ")
+                .map(str::to_owned)
+                .unwrap_or(ex.message);
             if let Some(stack) = ex.stack {
-                CodeModeError::Runtime(format!("{}\n{stack}", ex.message))
+                CodeModeError::Runtime(format!("{message}\n{stack}"))
             } else {
-                CodeModeError::Runtime(ex.message)
+                CodeModeError::Runtime(message)
             }
         }
         djs_embed::Error::OutOfMemory => CodeModeError::OutOfMemory,
@@ -399,7 +461,7 @@ mod tests {
             &self,
             name: String,
             args: JsonValue,
-        ) -> Pin<Box<dyn Future<Output = Result<JsonValue, String>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<JsonValue, ToolFailure>> + Send + '_>> {
             Box::pin(async move {
                 match name.as_str() {
                     "rex_terminals_writeLine" => {
@@ -409,8 +471,16 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         Ok(json!({ "timedOut": false, "match": { "line": "ok", "groups": [] } }))
                     }
-                    "rex_fail" => Err("RexSessionNotFound: no such session".to_owned()),
-                    other => Err(format!("unknown tool {other}")),
+                    "rex_fail" => Err(ToolFailure {
+                        message: "RexSessionNotFound: no such session".to_owned(),
+                        error: json!({
+                            "_tag": "RexSessionNotFound",
+                            "code": "RexSessionNotFound",
+                            "message": "RexSessionNotFound: no such session",
+                            "sessionId": "session:gone",
+                        }),
+                    }),
+                    other => Err(format!("unknown tool {other}").into()),
                 }
             })
         }
@@ -418,7 +488,7 @@ mod tests {
         fn search(
             &self,
             args: JsonValue,
-        ) -> Pin<Box<dyn Future<Output = Result<JsonValue, String>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<JsonValue, ToolFailure>> + Send + '_>> {
             Box::pin(async move {
                 Ok(json!({ "query": args["query"], "tools": ["rex_terminals_writeLine"] }))
             })
@@ -466,7 +536,15 @@ mod tests {
                 await tools.rex_fail({});
                 return "unexpected";
             } catch (e) {
-                return String(e.message).startsWith("RexSessionNotFound:");
+                return {
+                    prefixed: String(e.message).startsWith("RexSessionNotFound:"),
+                    code: e.code,
+                    tag: e._tag,
+                    sessionId: e.sessionId,
+                    isError: e instanceof Error,
+                    isRexError: e instanceof RexToolError,
+                    name: e.name,
+                };
             }
         "#;
         let out = engine
@@ -478,7 +556,18 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(out.value, json!(true));
+        assert_eq!(
+            out.value,
+            json!({
+                "prefixed": true,
+                "code": "RexSessionNotFound",
+                "tag": "RexSessionNotFound",
+                "sessionId": "session:gone",
+                "isError": true,
+                "isRexError": true,
+                "name": "RexToolError",
+            })
+        );
     }
 
     #[tokio::test]

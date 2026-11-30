@@ -23,8 +23,10 @@ rex-client.workspace = true
 rex-codemode.workspace = true
 rex-policy.workspace = true
 rmcp.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error = "0.1"
 sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -33,6 +35,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rmcp = { workspace = true, features = ["client"] }
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 tempfile.workspace = true
