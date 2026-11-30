@@ -1,21 +1,21 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "systems": {
     "aarch64-darwin": {
-      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.1.0/rex-mcp-v0.1.0-aarch64-apple-darwin.tar.gz",
-      "sha256": "d27ff4334aac19f59760edfedef377711de67843a3ce2325bf6635f0c3e4c75b"
+      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.2.0/rex-mcp-v0.2.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "cea0a9a04664c4d32603ab6a73429fb7d966eb54cf4ab9bd0e9139a50e3e44bd"
     },
     "x86_64-darwin": {
-      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.1.0/rex-mcp-v0.1.0-x86_64-apple-darwin.tar.gz",
-      "sha256": "296ead87dd3b12a27d4198098aa42b8a3a814365ecadca14161d853afae2dc54"
+      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.2.0/rex-mcp-v0.2.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "04b24018bd529fd9ad769d4131d46072445abe756a3d16425e83703b39ff02b0"
     },
     "aarch64-linux": {
-      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.1.0/rex-mcp-v0.1.0-aarch64-unknown-linux-musl.tar.gz",
-      "sha256": "5cbc3503cbe57734d061d0a80967dfcec027c6ce076f0a52dad908676c61c90f"
+      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.2.0/rex-mcp-v0.2.0-aarch64-unknown-linux-musl.tar.gz",
+      "sha256": "9869197d4d934573912f1563d4acd3c9766c762a2297dc905bc76339a402a595"
     },
     "x86_64-linux": {
-      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.1.0/rex-mcp-v0.1.0-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "cf86d50e9e66855b0ef1e0d22668facc094c416dfcd00502464d7172105cc0da"
+      "url": "https://github.com/phongndo/rex-mcp/releases/download/v0.2.0/rex-mcp-v0.2.0-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "cd1c1d6c3e5e9c5152db25fa3f5ba1b79655306a9a27c1a0a97e53343ae9b838"
     }
   }
 }
