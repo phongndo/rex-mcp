@@ -228,7 +228,30 @@ impl RexDispatcher {
         // Labels, window positions and ID suffixes become full IDs before anything reads the
         // targets, so the permission check, the audit log, an approval record and the handler
         // all see the same ID, and a label renamed later can't redirect an approved call.
-        self.resolve_targets(op, host, &mut obj).await?;
+        let resolve_timeout = obj
+            .get("requestTimeoutMs")
+            .and_then(|ms| serde_json::from_value::<crate::schema::Millis>(ms.clone()).ok())
+            .map(crate::schema::Millis::duration);
+        if let Err(error) = self
+            .resolve_targets(op, host, &mut obj, resolve_timeout)
+            .await
+        {
+            // Record it like any other refused call, with the targets as the caller named them.
+            let action = ActionRequest {
+                operation: op.name,
+                required_scope: op.scope,
+                is_mutation: op.is_mutation,
+                host,
+                session_id: obj.get("sessionId").and_then(Value::as_str),
+                session_label: None,
+                block_id: obj.get("blockId").and_then(Value::as_str),
+            };
+            let mut audit = AuditEntry::from_decision(&self.principal, &action, None);
+            audit.decision = "deny";
+            audit.reason = Some(error.to_string());
+            self.policy.audit().record(audit);
+            return Err(error);
+        }
         let original_args = self.can_escalate(op).then(|| Value::Object(obj.clone()));
         // Read the deadline the way the typed `CallOptions` does (aliases, whole floats), and keep
         // both spellings out of payloads forwarded to Rex.
@@ -566,7 +589,7 @@ impl RexDispatcher {
         if matches!(
             op.name,
             "blocks_splitBeside" | "sessions_create" | "windows_create" | "layers_create"
-        ) && (["command", "initialInput"]
+        ) && (TERMINAL_PROGRAM_KEYS
             .iter()
             .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
             || ["layout", "initialWindows", "initial_windows"]
@@ -821,6 +844,7 @@ impl RexDispatcher {
         op: &OperationSpec,
         host: &str,
         obj: &mut Map<String, Value>,
+        timeout: Option<Duration>,
     ) -> Result<(), ToolError> {
         // Raw calls take Rex's own payload; webhook filters are checked by the broker.
         if matches!(op.name, "api_call" | "targets_resolve") {
@@ -870,7 +894,9 @@ impl RexDispatcher {
                 if let Some(session) = session {
                     payload["scope"] = json!({ "session": session });
                 }
-                let res = client.call("target.resolve", Some(payload), None).await?;
+                let res = client
+                    .call("target.resolve", Some(payload), timeout)
+                    .await?;
                 Ok::<Value, ToolError>(res["results"][0].clone())
             }
         };
@@ -905,6 +931,25 @@ impl RexDispatcher {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // Looking up a block or window reads the session, so a limited grant must be able to use
+        // it first. Otherwise leave the names alone: the permission check denies the call, and no
+        // lookup reveals what the session holds.
+        if let Some(sid) = session.as_deref()
+            && (!block_queries.is_empty() || !window_queries.is_empty())
+            && self.principal.policy.sessions != SessionRule::All
+        {
+            let label = match self.principal.policy.sessions.prefixes() {
+                Some(_) => self.current_session_label(host, sid, timeout).await,
+                None => None,
+            };
+            if !self.may_use_session(op, host, &json!({ "session_id": sid, "label": label })) {
+                // Denied without an approval request: a name resolved only after approval could
+                // by then mean a different pane. With full IDs, the call can ask for approval.
+                return Err(ToolError::denied(
+                    "this grant may not look up names in that session; pass full block and window IDs",
+                ));
+            }
+        }
         let lookups = block_queries
             .into_iter()
             .map(|(key, q)| (key, "block", "block_id", q))
@@ -1454,12 +1499,20 @@ fn req_str<'a>(
         .ok_or_else(|| ToolError::invalid_input(format!("missing required string `{camel}`")))
 }
 
-/// True when a Rex layout starts a program or types into its terminal.
+/// Arguments that choose the program a new terminal runs, or type into it: setting any of them
+/// is writing to the terminal, so it needs rex:write.
+const TERMINAL_PROGRAM_KEYS: &[&str] = &["command", "initialInput", "shell", "pathPrepend"];
+
+/// The same options inside a Rex layout, under Rex's names (`args` is Rex's older `command`).
+const LAYOUT_PROGRAM_KEYS: &[&str] = &["command", "initial_input", "shell", "path_prepend", "args"];
+
+/// True when a Rex layout chooses a terminal's program or types into its terminal.
 fn contains_command(value: &Value) -> bool {
     match value {
         Value::Object(obj) => {
-            obj.contains_key("command")
-                || obj.contains_key("initial_input")
+            LAYOUT_PROGRAM_KEYS
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
                 || obj.values().any(contains_command)
         }
         Value::Array(items) => items.iter().any(contains_command),

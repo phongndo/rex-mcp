@@ -1100,7 +1100,7 @@ pub struct ResolveArgs {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionForBlockArgs {
-    /// Rex block in the session: its ID (block:<uuid>), its label, or the end of its ID.
+    /// The block's full ID (block:<uuid>), such as the one REX_BLOCK holds.
     pub block_id: Id,
     #[serde(flatten)]
     pub options: CallOptions,

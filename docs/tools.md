@@ -57,7 +57,7 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 - **Before any check:** rex-mcp resolves the name to a full ID before it checks permissions, so the audit log and any approval request record the ID.
 - **No match:** fails with `RexSessionNotFound` for a session, or `RexNotFound` for a block or window.
 - **Several matches:** fails with `RexInvalidInput`, and the message lists the candidates' IDs.
-- **Limited grants:** a grant limited to some sessions matches only the sessions it may use. A label of any other session reads as not found.
+- **Limited grants:** a grant limited to some sessions matches only the sessions it may use. A label of any other session reads as not found. In a session it may not use, it can't look up block or window names at all. With full IDs, the call can still ask for approval, so an approval always names a fixed target.
 
 ## Code Mode
 
@@ -116,7 +116,7 @@ It returns `{ timedOut, exitCode, output, truncated, blockId, closed }`. Pass `c
 | `pathPrepend` | Directories to put first on PATH |
 | `size` | `{ columns, rows }` |
 
-Starting a program or typing with `initialInput` needs `rex:write`, like typing into a terminal. `terminals_run` also needs `rex:layout`.
+Choosing the program with `command`, `shell` or `pathPrepend`, or typing with `initialInput`, needs `rex:write`, like typing into a terminal. This applies in explicit layouts too. `terminals_run` also needs `rex:layout`.
 
 ### Typing and waiting in an existing terminal
 

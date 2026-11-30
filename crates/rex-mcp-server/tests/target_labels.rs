@@ -246,3 +246,52 @@ async fn confined_grants_only_resolve_sessions_they_may_use() {
         .unwrap_err();
     assert!(err.is(ErrorCode::RexSessionNotFound), "{err}");
 }
+
+#[tokio::test]
+async fn confined_grants_never_look_inside_sessions_they_may_not_use() {
+    let (config, log) = fake_rex().await;
+    let disp = dispatcher(config, Preset::Sandboxed, false);
+    for args in [
+        json!({ "sessionId": "session:other", "blockId": "tests" }),
+        json!({ "sessionId": "session:other", "blockId": "ambiguous-name" }),
+    ] {
+        let err = disp.dispatch("terminals_title", args).await.unwrap_err();
+        assert!(err.is(ErrorCode::PolicyDenied), "{err}");
+    }
+    let err = disp
+        .dispatch(
+            "windows_focus",
+            json!({ "sessionId": "session:other", "windowId": "1" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is(ErrorCode::PolicyDenied), "{err}");
+    assert!(
+        sent(&log, "target.resolve").is_empty(),
+        "no lookup ran in a session the grant may not use"
+    );
+}
+
+#[tokio::test]
+async fn names_in_a_session_the_grant_may_not_use_never_become_approval_requests() {
+    let (config, _) = fake_rex().await;
+    let asking = dispatcher(config, Preset::Sandboxed, true);
+    let err = asking
+        .dispatch(
+            "terminals_title",
+            json!({ "sessionId": "session:other", "blockId": "tests" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is(ErrorCode::PolicyDenied), "{err}");
+    assert!(err.message.contains("full"), "asks for full IDs: {err}");
+    // With full IDs the same call can ask for approval.
+    let err = asking
+        .dispatch(
+            "terminals_title",
+            json!({ "sessionId": "session:other", "blockId": "block:tests" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is(ErrorCode::ApprovalRequired), "{err}");
+}

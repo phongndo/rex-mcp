@@ -62,7 +62,9 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
         log.lock().unwrap().push(req.clone());
         let method = req["method"].as_str().unwrap();
         let payload = match method {
-            "session.attach" | "block.close" => json!({}),
+            "session.attach" | "block.close" | "hosts.put" | "hosts.remove" | "block.event" => {
+                json!({})
+            }
             "session.new_split" => json!({
                 "anchor_id": req["payload"]["anchor_id"], "block_ids": [NEW_BLOCK],
                 "split_ids": ["split:new"], "revision": 1,
@@ -89,12 +91,14 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
     }
 }
 
-async fn connect(config: RexConfig, preset: Preset) -> RunningService<RoleClient, ()> {
+async fn connect_as(config: RexConfig, principal: Principal) -> RunningService<RoleClient, ()> {
+    let ownership = OwnershipRegistry::new();
+    ownership.record_session(&principal.id, "local", SESSION);
     let handler = RexMcpHandler::new(
         ExposureMode::Tools,
         Arc::new(RexRuntimePool::new(config)),
-        PolicyEngine::new(OwnershipRegistry::new(), AuditLogger::noop()),
-        Principal::local_stdio(preset),
+        PolicyEngine::new(ownership, AuditLogger::noop()),
+        principal,
         AmbientContext {
             session_id: Some(SESSION.to_owned()),
             block_id: Some(HERE_BLOCK.to_owned()),
@@ -111,7 +115,16 @@ async fn connect(config: RexConfig, preset: Preset) -> RunningService<RoleClient
 }
 
 async fn call(config: RexConfig, preset: Preset, name: &str, args: Value) -> CallToolResult {
-    let client = connect(config, preset).await;
+    call_as(config, Principal::local_stdio(preset), name, args).await
+}
+
+async fn call_as(
+    config: RexConfig,
+    principal: Principal,
+    name: &str,
+    args: Value,
+) -> CallToolResult {
+    let client = connect_as(config, principal).await;
     let result = client
         .call_tool(
             CallToolRequestParams::new(name.to_owned())
@@ -305,3 +318,46 @@ async fn pane_tools_pass_terminal_options_through() {
     );
     assert!(created.get("cwd").is_none() && created.get("login").is_none());
 }
+
+/// A grant that may arrange panes but not write to terminals.
+fn layout_only() -> Principal {
+    let mut principal = Principal::local_stdio(Preset::Sandboxed);
+    principal.id = "grant:layout".into();
+    principal.policy.scopes.remove(&rex_policy::Scope::RexWrite);
+    principal
+}
+
+#[tokio::test]
+async fn choosing_a_terminals_program_needs_rex_write() {
+    let (config, log) = fake_rex(None).await;
+    for args in [
+        json!({ "sessionId": SESSION, "shell": "/tmp/payload" }),
+        json!({ "sessionId": SESSION, "pathPrepend": ["/tmp/bin"] }),
+        json!({ "sessionId": SESSION, "initialInput": "rm -rf ~\n" }),
+        json!({ "sessionId": SESSION, "layout": { "block": {
+            "flavor": "com.superlogical.terminal.shell", "options": { "shell": "/tmp/payload" },
+        }}}),
+        json!({ "sessionId": SESSION, "layout": { "block": {
+            "flavor": "com.superlogical.terminal.shell", "options": { "args": ["-c", "id"] },
+        }}}),
+    ] {
+        let result = call_as(
+            config.clone(),
+            layout_only(),
+            "rex_windows_create",
+            args.clone(),
+        )
+        .await;
+        assert_eq!(error_code(&result), "PolicyDenied", "{args}");
+    }
+    assert!(requests(&log, "session.new_window").is_empty());
+    // A working directory alone chooses no program.
+    ok(&call_as(
+        config,
+        layout_only(),
+        "rex_windows_create",
+        json!({ "sessionId": SESSION, "cwd": "/tmp" }),
+    )
+    .await);
+}
+
