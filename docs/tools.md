@@ -79,6 +79,37 @@ Long scripts and waits send MCP progress notifications every 15 seconds so clien
 
 ## Running commands and waiting
 
+`terminals_run` runs a command in a new pane, waits for it to exit, and returns its exit code and the end of its output:
+
+```json
+{ "sessionId": "session:…", "script": "cargo test 2>&1", "timeoutMs": 300000 }
+```
+
+It returns `{ timedOut, exitCode, output, truncated, blockId, closed }`. Pass `command` (a program and its arguments) or `script` (a line for `sh -c`).
+
+- **Placement:** the pane opens below your own pane without taking focus. Change that with `anchorId`, `placement`, `newWindow` or `focus`.
+- **Closing:** the pane is closed once its output is read, unless you pass `keepOpen`.
+- **Timeout:** a program still running at `timeoutMs` keeps running. `blockId` names its pane, for `terminals_waitForExit` or `terminals_follow`.
+- **Exit codes:** a non-zero code is a result, not an error. A program ended by a signal reports `-1`.
+
+`terminals_run`, `blocks_splitBeside`, `windows_create` and `sessions_create` take the same options for the terminal they start:
+
+| Option | Effect |
+|---|---|
+| `cwd` | Working directory |
+| `command` | A program and its arguments, instead of an interactive shell |
+| `shell` | The shell to start or to run `command` through. `"none"` starts `command` directly. |
+| `login` | Start a login shell, which reads the profile. On by default. |
+| `interactive` | Also read interactive startup files such as `~/.zshrc`, for programs whose PATH is set there |
+| `keepOpen` | Keep the terminal open after its program exits |
+| `initialInput` | Text to type once the program starts. No newline is added. |
+| `pathPrepend` | Directories to put first on PATH |
+| `size` | `{ columns, rows }` |
+
+Starting a program or typing with `initialInput` needs `rex:write`, like typing into a terminal. `terminals_run` also needs `rex:layout`.
+
+### Typing and waiting in an existing terminal
+
 `terminals_writeLine` types a line and presses Return. It returns a `markId` for that point in the output. Pass it as `since` to `terminals_waitForOutput` so the wait ignores earlier scrollback and the command you typed. `terminals_mark` creates a mark without typing anything.
 
 | Operation | Returns when |

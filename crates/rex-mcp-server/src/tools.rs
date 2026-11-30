@@ -175,6 +175,102 @@ pub struct BlockArgs {
     pub options: CallOptions,
 }
 
+/// How a new terminal starts: the options of Rex's terminal block.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOptions {
+    /// Working directory for the terminal.
+    pub cwd: Option<String>,
+    /// A program and its arguments to run instead of an interactive shell. Unless `shell` is
+    /// "none", it runs through the shell's login environment, so PATH from the profile applies.
+    pub command: Option<Vec<String>>,
+    /// The shell to start, or to run `command` through, such as /bin/zsh. "none" starts
+    /// `command` directly. Defaults to the user's shell.
+    pub shell: Option<String>,
+    /// Start the shell as a login shell, which reads the account's profile. Rex's default is true.
+    pub login: Option<bool>,
+    /// Also read the shell's interactive startup files, such as ~/.zshrc, before running
+    /// `command`, for programs whose PATH is set there.
+    pub interactive: Option<bool>,
+    /// Keep the terminal open after its program exits, so its output can still be read.
+    /// By default Rex closes it (a program that fails quickly stays open either way).
+    pub keep_open: Option<bool>,
+    /// Text to type into the terminal once its program starts. No newline is added.
+    pub initial_input: Option<String>,
+    /// Directories to put at the front of the program's PATH, in order.
+    pub path_prepend: Option<Vec<String>>,
+    /// The terminal's starting size.
+    pub size: Option<TerminalSize>,
+}
+
+/// A terminal size in character cells.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct TerminalSize {
+    /// Width in columns, 1 to 65535.
+    pub columns: u32,
+    /// Height in rows, 1 to 65535.
+    pub rows: u32,
+}
+
+impl TerminalOptions {
+    /// True when no option is set, so Rex's defaults apply.
+    pub fn is_empty(&self) -> bool {
+        self.to_rex_options().is_empty()
+    }
+
+    /// The options as Rex's terminal block reads them (snake_case).
+    pub fn to_rex_options(&self) -> Map<String, Value> {
+        let mut opts = Map::new();
+        let mut put = |key: &str, value: Value| {
+            opts.insert(key.to_owned(), value);
+        };
+        if let Some(cwd) = &self.cwd {
+            put("cwd", Value::String(cwd.clone()));
+        }
+        if let Some(command) = &self.command {
+            put("command", serde_json::json!(command));
+        }
+        if let Some(shell) = &self.shell {
+            put("shell", Value::String(shell.clone()));
+        }
+        if let Some(login) = self.login {
+            put("login", Value::Bool(login));
+        }
+        if let Some(interactive) = self.interactive {
+            put("interactive", Value::Bool(interactive));
+        }
+        if let Some(keep_open) = self.keep_open {
+            put("exit", serde_json::json!({ "on_completion": !keep_open }));
+        }
+        if let Some(input) = &self.initial_input {
+            put("initial_input", Value::String(input.clone()));
+        }
+        if let Some(dirs) = &self.path_prepend {
+            put("path_prepend", serde_json::json!(dirs));
+        }
+        if let Some(size) = self.size {
+            put("size", serde_json::json!(size));
+        }
+        opts
+    }
+
+    /// A Rex layout holding one terminal block with these options.
+    pub fn layout(&self, label: Option<&str>) -> Value {
+        let mut block = serde_json::json!({ "flavor": TERMINAL_FLAVOR });
+        if let Some(label) = label {
+            block["label"] = Value::String(label.to_owned());
+        }
+        let opts = self.to_rex_options();
+        if !opts.is_empty() {
+            block["options"] = Value::Object(opts);
+        }
+        serde_json::json!({ "block": block })
+    }
+}
+
+/// The flavor of Rex's terminal block that runs a shell or a command.
+pub const TERMINAL_FLAVOR: &str = "com.superlogical.terminal.shell";
+
 // ---------------------------------------------------------------------------------------------
 // Shared outputs
 // ---------------------------------------------------------------------------------------------
@@ -531,8 +627,9 @@ pub struct SessionLabelArgs {
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionArgs {
     pub label: Option<String>,
-    /// Working directory for the first terminal.
-    pub cwd: Option<String>,
+    /// How the first terminal starts, unless `initialWindows` is given.
+    #[serde(flatten)]
+    pub terminal: TerminalOptions,
     /// Rex wire windows to create, each with a layout.
     pub initial_windows: Option<Vec<Value>>,
     #[serde(flatten)]
@@ -544,9 +641,13 @@ pub struct CreateSessionArgs {
 pub struct CreateWindowArgs {
     /// Rex session ID (session:<uuid>).
     pub session_id: Id,
+    /// The window's label.
     pub label: Option<String>,
     pub focus: Option<bool>,
-    /// Explicit Rex wire layout object.
+    /// How the window's terminal starts, unless `layout` is given.
+    #[serde(flatten)]
+    pub terminal: TerminalOptions,
+    /// Explicit Rex wire layout object. Defaults to one terminal.
     pub layout: Option<Map<String, Value>>,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -679,6 +780,18 @@ pub enum Placement {
     Below,
 }
 
+impl Placement {
+    /// Rex's `direction` and `side` for a split that puts the new block here.
+    pub fn split(self) -> (&'static str, &'static str) {
+        match self {
+            Placement::Right => ("horizontal", "after"),
+            Placement::Left => ("horizontal", "before"),
+            Placement::Below => ("vertical", "after"),
+            Placement::Above => ("vertical", "before"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SplitBesideArgs {
@@ -690,15 +803,69 @@ pub struct SplitBesideArgs {
     pub placement: Placement,
     pub ratio: Option<f64>,
     pub focus: Option<bool>,
-    /// Working directory for default terminal.
-    pub cwd: Option<String>,
-    /// Optional argv to run directly in the new terminal.
-    pub command: Option<Vec<String>>,
+    /// How the new terminal starts, unless `layout` is given.
+    #[serde(flatten)]
+    pub terminal: TerminalOptions,
     pub label: Option<String>,
     /// Explicit Rex wire layout object.
     pub layout: Option<Map<String, Value>>,
     #[serde(flatten)]
     pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunArgs {
+    /// Rex session ID (session:<uuid>).
+    pub session_id: Id,
+    /// A shell command line, run with `sh -c`, such as "cargo test 2>&1 | tail". Pass this or
+    /// `command`.
+    pub script: Option<String>,
+    /// How the terminal starts. `keepOpen` leaves the pane open after the program exits;
+    /// otherwise it is closed once its output has been read.
+    #[serde(flatten)]
+    pub terminal: TerminalOptions,
+    /// Block to open the pane beside. Defaults to the caller's own pane (`here.blockId`) when
+    /// it is in this session, and otherwise to the focused block.
+    pub anchor_id: Option<String>,
+    /// Where to put the pane beside the anchor. Defaults to below.
+    pub placement: Option<Placement>,
+    /// Open the pane in a new window instead of beside a block.
+    pub new_window: Option<bool>,
+    /// Fraction of the split the new pane's side gets, between 0 and 1.
+    pub ratio: Option<f64>,
+    /// Focus the new pane. Defaults to false, so the user's focus stays where it is.
+    pub focus: Option<bool>,
+    /// The pane's label.
+    pub label: Option<String>,
+    /// How long to wait for the program to exit, in milliseconds (at most 600000). A program
+    /// still running then keeps running in its pane.
+    pub timeout_ms: Millis,
+    /// Most bytes of trailing output to return (default 16384).
+    #[schemars(range(min = 1))]
+    pub max_bytes: Option<usize>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+/// The outcome of `terminals_run`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    /// True when the program was still running at `timeoutMs`. It keeps running in `blockId`;
+    /// wait on it with rex_terminals_waitForExit.
+    pub timed_out: bool,
+    /// The program's exit code, or -1 when a signal ended it. `null` when it timed out. A
+    /// non-zero code is a normal result, not a tool error.
+    pub exit_code: Option<i64>,
+    /// The last lines the program printed, newest last.
+    pub output: String,
+    /// True when earlier output was left out to fit `maxBytes`.
+    pub truncated: bool,
+    /// The pane the program ran in.
+    pub block_id: String,
+    /// True when the pane was closed after its output was read.
+    pub closed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -1041,6 +1208,13 @@ tools! {
         errors: [RexTerminalExited, RexBlockClosed, RexUnknownMark, RexDataRejected, RexDataStreamFailed],
         rex_api: true, structured: true,
     }
+    TerminalsRun = "terminals_run" {
+        "Run a command in a new pane, wait for it to exit, and return its exit code and the end of its output: one call instead of split, writeLine, waitForExit and readTail. Pass `command` (argv) or `script` (a shell line). The pane opens beside your own without taking focus and is closed afterwards unless `keepOpen`; on timeout the program keeps running and `blockId` names its pane.",
+        scope: RexWrite, mutation: true, destructive: true,
+        kind: Composed,
+        input: RunArgs, output: RunResult,
+        errors: [RexBlockClosed], rex_api: true, structured: true,
+    }
     TerminalsMark = "terminals_mark" {
         "Mark the current end of a terminal's output and return { markId }.",
         scope: RexRead, mutation: false, destructive: false,
@@ -1114,9 +1288,9 @@ tools! {
     }
     // --- Windows ---
     WindowsCreate = "windows_create" {
-        "Create a new window (tab) inside a session.",
+        "Create a new window (tab) inside a session, with one terminal unless `layout` says otherwise.",
         scope: RexLayout, mutation: true, destructive: true,
-        kind: ControlMethod("session.new_window"),
+        kind: Composed,
         input: CreateWindowArgs, output: RexResponse,
         errors: [], rex_api: true, structured: false,
     }

@@ -1,0 +1,307 @@
+//! `terminals_run` and the terminal options of the tools that open panes, against a fake Rex
+//! server that records every request it receives.
+
+use std::sync::{Arc, Mutex};
+
+use futures_util::{SinkExt, StreamExt};
+use rex_client::{AmbientContext, CONTROL_SUBPROTOCOL, RexConfig, RexRuntimePool};
+use rex_mcp_server::handler::META_ERROR;
+use rex_mcp_server::{ExposureMode, RexMcpHandler};
+use rex_policy::{AuditLogger, OwnershipRegistry, PolicyEngine, Preset, Principal};
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::{RoleClient, RunningService};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::{Message, handshake::server::Response};
+
+const SESSION: &str = "session:test";
+const NEW_BLOCK: &str = "block:new";
+const HERE_BLOCK: &str = "block:here";
+
+type Log = Arc<Mutex<Vec<Value>>>;
+
+/// A fake Rex whose new terminals have already exited with `exit_code`, or are still running.
+async fn fake_rex(exit_code: Option<i64>) -> (RexConfig, Log) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config =
+        RexConfig::with_address(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+    let log: Log = Arc::default();
+    let served = log.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve(socket, exit_code, served.clone()));
+        }
+    });
+    (config, log)
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite fixes the callback error type"
+)]
+async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) {
+    let mut ws = accept_hdr_async(socket, |_: &_, mut response: Response| {
+        response.headers_mut().insert(
+            "sec-websocket-protocol",
+            CONTROL_SUBPROTOCOL.parse().unwrap(),
+        );
+        Ok(response)
+    })
+    .await
+    .unwrap();
+    ws.next().await.unwrap().unwrap();
+    ws.send(Message::text(
+        json!({"type":"welcome","protocol":CONTROL_SUBPROTOCOL,"api_revision":18}).to_string(),
+    ))
+    .await
+    .unwrap();
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let req: Value = serde_json::from_str(&text).unwrap();
+        log.lock().unwrap().push(req.clone());
+        let method = req["method"].as_str().unwrap();
+        let payload = match method {
+            "session.attach" | "block.close" => json!({}),
+            "session.new_split" => json!({
+                "anchor_id": req["payload"]["anchor_id"], "block_ids": [NEW_BLOCK],
+                "split_ids": ["split:new"], "revision": 1,
+            }),
+            "session.new_window" => {
+                json!({ "window_id": "window:new", "block_ids": [NEW_BLOCK], "revision": 1 })
+            }
+            "session.create" => json!({ "session_id": "session:created", "revision": 1 }),
+            "block.method" => match req["payload"]["method"].as_str().unwrap() {
+                "process" => match exit_code {
+                    Some(code) => json!({ "last_exit": { "exit_code": code } }),
+                    None => json!({ "foreground": "sleep" }),
+                },
+                "format" => json!({ "content": "compiling\ntest result: ok\n\n\n", "total": 28 }),
+                other => panic!("unexpected block method {other}"),
+            },
+            other => panic!("unexpected Rex method {other}"),
+        };
+        ws.send(Message::text(
+            json!({"type":"response","id":req["id"],"payload":payload}).to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+}
+
+async fn connect(config: RexConfig, preset: Preset) -> RunningService<RoleClient, ()> {
+    let handler = RexMcpHandler::new(
+        ExposureMode::Tools,
+        Arc::new(RexRuntimePool::new(config)),
+        PolicyEngine::new(OwnershipRegistry::new(), AuditLogger::noop()),
+        Principal::local_stdio(preset),
+        AmbientContext {
+            session_id: Some(SESSION.to_owned()),
+            block_id: Some(HERE_BLOCK.to_owned()),
+            ..AmbientContext::default()
+        },
+    );
+    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        if let Ok(service) = handler.serve(server_io).await {
+            let _ = service.waiting().await;
+        }
+    });
+    ().serve(client_io).await.unwrap()
+}
+
+async fn call(config: RexConfig, preset: Preset, name: &str, args: Value) -> CallToolResult {
+    let client = connect(config, preset).await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new(name.to_owned())
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    client.cancel().await.unwrap();
+    result
+}
+
+fn ok(result: &CallToolResult) -> Value {
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+}
+
+fn error_code(result: &CallToolResult) -> String {
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    result.meta.as_ref().unwrap().0[META_ERROR]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn requests(log: &Log, method: &str) -> Vec<Value> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["method"] == method)
+        .map(|r| r["payload"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn run_returns_the_exit_code_and_output_then_closes_the_pane() {
+    let (config, log) = fake_rex(Some(3)).await;
+    let result = call(
+        config,
+        Preset::Full,
+        "rex_terminals_run",
+        json!({ "sessionId": SESSION, "script": "cargo test", "timeoutMs": 5000 }),
+    )
+    .await;
+    assert_eq!(
+        ok(&result),
+        json!({
+            "timedOut": false, "exitCode": 3, "output": "compiling\ntest result: ok",
+            "truncated": false, "blockId": NEW_BLOCK, "closed": true,
+        })
+    );
+    let split = &requests(&log, "session.new_split")[0];
+    assert_eq!(
+        split["anchor_id"], HERE_BLOCK,
+        "defaults to the caller's pane"
+    );
+    assert_eq!(split["focus"], false);
+    assert_eq!(
+        (&split["direction"], &split["side"]),
+        (&json!("vertical"), &json!("after"))
+    );
+    let options = &split["layout"]["block"]["options"];
+    assert_eq!(options["command"], json!(["sh", "-c", "cargo test"]));
+    assert_eq!(
+        options["exit"],
+        json!({ "on_completion": false }),
+        "the pane must outlive the program so its output can be read"
+    );
+    assert_eq!(
+        requests(&log, "block.close"),
+        vec![json!({ "session_id": SESSION, "block_id": NEW_BLOCK })]
+    );
+}
+
+#[tokio::test]
+async fn run_keeps_the_pane_when_asked_and_when_the_program_is_still_running() {
+    let (config, log) = fake_rex(Some(0)).await;
+    let kept = ok(&call(
+        config,
+        Preset::Full,
+        "rex_terminals_run",
+        json!({
+            "sessionId": SESSION, "command": ["make"], "keepOpen": true, "newWindow": true,
+            "timeoutMs": 5000,
+        }),
+    )
+    .await);
+    assert_eq!(
+        (&kept["exitCode"], &kept["closed"]),
+        (&json!(0), &json!(false))
+    );
+    assert!(requests(&log, "block.close").is_empty());
+    assert_eq!(requests(&log, "session.new_window").len(), 1);
+
+    let (config, log) = fake_rex(None).await;
+    let running = ok(&call(
+        config,
+        Preset::Full,
+        "rex_terminals_run",
+        json!({ "sessionId": SESSION, "command": ["sleep", "60"], "timeoutMs": 50 }),
+    )
+    .await);
+    assert_eq!(running["timedOut"], true);
+    assert_eq!(running["exitCode"], Value::Null);
+    assert_eq!(running["closed"], false);
+    assert_eq!(running["blockId"], NEW_BLOCK);
+    assert!(requests(&log, "block.close").is_empty());
+}
+
+#[tokio::test]
+async fn run_needs_exactly_one_program_and_permission_to_write() {
+    let (config, _) = fake_rex(Some(0)).await;
+    let both = call(
+        config.clone(),
+        Preset::Full,
+        "rex_terminals_run",
+        json!({ "sessionId": SESSION, "command": ["a"], "script": "b", "timeoutMs": 10 }),
+    )
+    .await;
+    assert_eq!(error_code(&both), "RexInvalidInput");
+    let neither = call(
+        config.clone(),
+        Preset::Full,
+        "rex_terminals_run",
+        json!({ "sessionId": SESSION, "timeoutMs": 10 }),
+    )
+    .await;
+    assert_eq!(error_code(&neither), "RexInvalidInput");
+    let readonly = call(
+        config,
+        Preset::ReadOnly,
+        "rex_terminals_run",
+        json!({ "sessionId": SESSION, "script": "true", "timeoutMs": 10 }),
+    )
+    .await;
+    assert_eq!(error_code(&readonly), "PolicyDenied");
+}
+
+#[tokio::test]
+async fn pane_tools_pass_terminal_options_through() {
+    let (config, log) = fake_rex(Some(0)).await;
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_blocks_splitBeside",
+        json!({
+            "sessionId": SESSION, "placement": "right", "command": ["opencode"],
+            "interactive": true, "shell": "/bin/zsh", "keepOpen": true,
+            "pathPrepend": ["/opt/bin"], "size": { "columns": 120, "rows": 40 },
+        }),
+    )
+    .await);
+    assert_eq!(
+        requests(&log, "session.new_split")[0]["layout"]["block"]["options"],
+        json!({
+            "command": ["opencode"], "interactive": true, "shell": "/bin/zsh",
+            "exit": { "on_completion": false }, "path_prepend": ["/opt/bin"],
+            "size": { "columns": 120, "rows": 40 },
+        })
+    );
+
+    // A window gets a terminal without a layout, and its label is the window's label.
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_windows_create",
+        json!({ "sessionId": SESSION, "label": "logs", "cwd": "/tmp" }),
+    )
+    .await);
+    assert_eq!(
+        requests(&log, "session.new_window")[0],
+        json!({
+            "session_id": SESSION, "window_label": "logs",
+            "layout": { "block": {
+                "flavor": "com.superlogical.terminal.shell", "options": { "cwd": "/tmp" },
+            }},
+        })
+    );
+
+    ok(&call(
+        config,
+        Preset::Full,
+        "rex_sessions_create",
+        json!({ "label": "work", "cwd": "/srv", "login": false }),
+    )
+    .await);
+    let created = &requests(&log, "session.create")[0];
+    assert_eq!(created["label"], "work");
+    assert_eq!(
+        created["initial_windows"][0]["layout"]["block"]["options"],
+        json!({ "cwd": "/srv", "login": false })
+    );
+    assert!(created.get("cwd").is_none() && created.get("login").is_none());
+}

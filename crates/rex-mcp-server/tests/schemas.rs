@@ -62,7 +62,11 @@ fn generated_input_schemas_keep_nullable_fields() {
     let mut checked = 0;
     for op in build_catalog() {
         let name = op.tool_name();
-        assert_nulls_kept(&name, "", &before[&name], &op.input_schema);
+        // Tools added since v0 have nothing to keep.
+        let Some(old) = before.get(&name) else {
+            continue;
+        };
+        assert_nulls_kept(&name, "", old, &op.input_schema);
         checked += before[&name].to_string().matches("\"null\"").count();
     }
     assert!(
@@ -71,45 +75,51 @@ fn generated_input_schemas_keep_nullable_fields() {
     );
 }
 
+/// Every call that worked against the v0 schemas still validates: no tool or argument was
+/// removed, no argument became required, and no enum value was dropped. Tools and optional
+/// arguments may be added.
 #[test]
 fn generated_input_schemas_keep_the_original_arguments() {
     let before: serde_json::Map<String, Value> =
         serde_json::from_str(include_str!("fixtures/input_schemas_v0.json")).unwrap();
     let catalog = build_catalog();
-    assert_eq!(
-        catalog
-            .iter()
-            .map(|op| op.tool_name())
-            .collect::<BTreeSet<_>>(),
-        before.keys().cloned().collect::<BTreeSet<_>>(),
-        "tool names changed"
-    );
+    let names = catalog
+        .iter()
+        .map(|op| op.tool_name())
+        .collect::<BTreeSet<_>>();
+    let removed: Vec<_> = before.keys().filter(|n| !names.contains(*n)).collect();
+    assert!(removed.is_empty(), "tools removed: {removed:?}");
     for op in &catalog {
         let name = op.tool_name();
-        let old = &before[&name];
+        let Some(old) = before.get(&name) else {
+            continue;
+        };
         let new = &op.input_schema;
         assert_eq!(new["type"], "object", "{name}");
-        assert_eq!(
-            keys(&new["properties"]),
-            keys(&old["properties"]),
-            "{name}: properties"
-        );
-        assert_eq!(
-            strings(&new["required"]),
-            strings(&old["required"]),
-            "{name}: required"
+        let missing: Vec<_> = keys(&old["properties"])
+            .difference(&keys(&new["properties"]))
+            .cloned()
+            .collect();
+        assert!(missing.is_empty(), "{name}: arguments removed: {missing:?}");
+        let newly_required: Vec<_> = strings(&new["required"])
+            .difference(&strings(&old["required"]))
+            .cloned()
+            .collect();
+        assert!(
+            newly_required.is_empty(),
+            "{name}: arguments became required: {newly_required:?}"
         );
         for (prop, old_prop) in old["properties"].as_object().unwrap() {
             let new_prop = &new["properties"][prop];
             if old_prop.get("enum").is_some() {
-                assert_eq!(
-                    strings(&new_prop["enum"]),
-                    strings(&old_prop["enum"]),
-                    "{name}.{prop}: enum"
+                let dropped: Vec<_> = strings(&old_prop["enum"])
+                    .difference(&strings(&new_prop["enum"]))
+                    .cloned()
+                    .collect();
+                assert!(
+                    dropped.is_empty(),
+                    "{name}.{prop}: enum values dropped: {dropped:?}"
                 );
-            }
-            if let Some(desc) = old_prop.get("description") {
-                assert_eq!(new_prop.get("description"), Some(desc), "{name}.{prop}");
             }
         }
     }

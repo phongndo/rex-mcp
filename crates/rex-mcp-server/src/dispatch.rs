@@ -558,10 +558,13 @@ impl RexDispatcher {
                 "new session label is outside the allowed prefixes",
             ));
         }
+        // Starting a program, or typing into a new terminal, is writing to it.
         if matches!(
             op.name,
             "blocks_splitBeside" | "sessions_create" | "windows_create"
-        ) && (obj.get("command").is_some_and(|v| !v.is_null())
+        ) && (["command", "initialInput"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
             || ["layout", "initialWindows", "initial_windows"]
                 .iter()
                 .filter_map(|k| obj.get(*k))
@@ -570,6 +573,16 @@ impl RexDispatcher {
             && !self.waived(op.name)
         {
             return Err(ToolError::denied("launching a command requires rex:write"));
+        }
+        // `terminals_run` needs rex:write for its scope and opens a pane, which is layout.
+        if op.name == t::TerminalsRun::NAME
+            && !self
+                .principal
+                .policy
+                .has_scope(rex_policy::Scope::RexLayout)
+            && !self.waived(op.name)
+        {
+            return Err(ToolError::denied("opening a pane requires rex:layout"));
         }
         // Permission checks above run on the raw arguments, so a denied caller sees
         // PolicyDenied (and can ask for approval) before any argument is parsed.
@@ -812,6 +825,113 @@ impl RexDispatcher {
             .map(str::to_owned)
     }
 
+    /// `terminals_run`: open a pane that keeps its output after the program exits, wait for the
+    /// exit, read the end of the output, then close the pane unless asked to keep it.
+    async fn run_command(
+        &self,
+        host: &str,
+        client: &rex_client::RexHostClient,
+        args: t::RunArgs,
+        timeout: Option<Duration>,
+    ) -> Result<t::RunResult, ToolError> {
+        let mut terminal = args.terminal;
+        match (&args.script, &terminal.command) {
+            (Some(script), None) => {
+                terminal.command = Some(vec!["sh".into(), "-c".into(), script.clone()]);
+            }
+            (None, Some(_)) => {}
+            _ => {
+                return Err(ToolError::invalid_input(
+                    "rex_terminals_run: pass exactly one of `command` and `script`",
+                ));
+            }
+        }
+        let keep_open = terminal.keep_open.unwrap_or(false);
+        // Rex would close the pane when the program exits, taking its output with it.
+        terminal.keep_open = Some(true);
+        let layout = terminal.layout(args.label.as_deref());
+        let focus = args.focus.unwrap_or(false);
+        let session_id = args.session_id.to_string();
+
+        let created = if args.new_window.unwrap_or(false) {
+            let payload = json!({ "session_id": session_id, "layout": layout, "focus": focus });
+            client
+                .call("session.new_window", Some(payload), timeout)
+                .await?
+        } else {
+            let anchor = match args.anchor_id {
+                Some(anchor) => Some(anchor),
+                None if host == "local" => {
+                    let here = self.resolve_here().await;
+                    (here["sessionId"].as_str() == Some(session_id.as_str()))
+                        .then(|| here["blockId"].as_str().map(str::to_owned))
+                        .flatten()
+                }
+                None => None,
+            };
+            let (direction, side) = args.placement.unwrap_or(t::Placement::Below).split();
+            let mut payload = json!({
+                "session_id": session_id,
+                "direction": direction,
+                "side": side,
+                "layout": layout,
+                "focus": focus,
+            });
+            if let Some(anchor) = anchor {
+                payload["anchor_id"] = Value::String(anchor);
+            }
+            if let Some(ratio) = args.ratio {
+                payload["ratio"] = json!(ratio);
+            }
+            client
+                .call("session.new_split", Some(payload), timeout)
+                .await?
+        };
+        let block_id = created["block_ids"][0]
+            .as_str()
+            .ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::RexInvalidResponse,
+                    "Rex created the pane but returned no block ID",
+                )
+            })?
+            .to_owned();
+
+        let exit_code = client
+            .wait_for_exit(&session_id, &block_id, args.timeout_ms.duration())
+            .await?;
+        let tail = client
+            .read_tail(
+                &session_id,
+                &block_id,
+                Some(args.max_bytes.unwrap_or(RUN_TAIL_BYTES)),
+                timeout,
+            )
+            .await?;
+        let mut lines = tail.line_strings();
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        let closed = exit_code.is_some() && !keep_open;
+        if closed {
+            client
+                .call(
+                    "block.close",
+                    Some(json!({ "session_id": session_id, "block_id": block_id })),
+                    timeout,
+                )
+                .await?;
+        }
+        Ok(t::RunResult {
+            timed_out: exit_code.is_none(),
+            exit_code,
+            output: lines.join("\n"),
+            truncated: tail.truncated,
+            block_id,
+            closed,
+        })
+    }
+
     async fn dispatch_composed(
         &self,
         name: &str,
@@ -823,20 +943,13 @@ impl RexDispatcher {
         match name {
             t::SessionsCreate::NAME => {
                 let args = parse_input::<t::SessionsCreate>(obj)?;
-                let mut payload = to_snake_payload(obj, &["host", "requestTimeoutMs", "cwd"]);
-                if let Some(cwd) = &args.cwd
-                    && !payload.contains_key("initial_windows")
-                {
+                let mut skip = vec!["host", "requestTimeoutMs"];
+                skip.extend(TERMINAL_OPTION_KEYS);
+                let mut payload = to_snake_payload(obj, &skip);
+                if !args.terminal.is_empty() && !payload.contains_key("initial_windows") {
                     payload.insert(
                         "initial_windows".to_owned(),
-                        json!([{
-                            "layout": {
-                                "block": {
-                                    "flavor": "com.superlogical.terminal.shell",
-                                    "options": { "cwd": cwd }
-                                }
-                            }
-                        }]),
+                        json!([{ "layout": args.terminal.layout(None) }]),
                     );
                 }
                 let res = client
@@ -851,32 +964,10 @@ impl RexDispatcher {
             }
             t::BlocksSplitBeside::NAME => {
                 let args = parse_input::<t::BlocksSplitBeside>(obj)?;
-                let (direction, side) = match args.placement {
-                    t::Placement::Right => ("horizontal", "after"),
-                    t::Placement::Left => ("horizontal", "before"),
-                    t::Placement::Below => ("vertical", "after"),
-                    t::Placement::Above => ("vertical", "before"),
-                };
-                let layout = if let Some(explicit) = args.layout {
-                    Value::Object(explicit)
-                } else {
-                    let mut opts = Map::new();
-                    if let Some(cwd) = args.cwd {
-                        opts.insert("cwd".to_owned(), Value::String(cwd));
-                    }
-                    if let Some(cmd) = args.command {
-                        opts.insert("command".to_owned(), json!(cmd));
-                    }
-                    let mut block = json!({
-                        "flavor": "com.superlogical.terminal.shell",
-                    });
-                    if let Some(label) = args.label {
-                        block["label"] = Value::String(label);
-                    }
-                    if !opts.is_empty() {
-                        block["options"] = Value::Object(opts);
-                    }
-                    json!({ "block": block })
+                let (direction, side) = args.placement.split();
+                let layout = match args.layout {
+                    Some(explicit) => Value::Object(explicit),
+                    None => args.terminal.layout(args.label.as_deref()),
                 };
                 let mut payload = json!({
                     "session_id": args.session_id,
@@ -900,6 +991,28 @@ impl RexDispatcher {
                     .call("session.new_split", Some(payload), timeout)
                     .await?;
                 emit::<t::BlocksSplitBeside>(RexResponse(res))
+            }
+            t::WindowsCreate::NAME => {
+                let args = parse_input::<t::WindowsCreate>(obj)?;
+                let layout = match args.layout {
+                    Some(explicit) => Value::Object(explicit),
+                    None => args.terminal.layout(None),
+                };
+                let mut payload = json!({ "session_id": args.session_id, "layout": layout });
+                if let Some(label) = args.label {
+                    payload["window_label"] = Value::String(label);
+                }
+                if let Some(focus) = args.focus {
+                    payload["focus"] = json!(focus);
+                }
+                let res = client
+                    .call("session.new_window", Some(payload), timeout)
+                    .await?;
+                emit::<t::WindowsCreate>(RexResponse(res))
+            }
+            t::TerminalsRun::NAME => {
+                let args = parse_input::<t::TerminalsRun>(obj)?;
+                emit::<t::TerminalsRun>(self.run_command(host, client, args, timeout).await?)
             }
             t::TerminalsMark::NAME => {
                 let args = parse_input::<t::TerminalsMark>(obj)?;
@@ -1091,13 +1204,34 @@ fn req_str<'a>(
         .ok_or_else(|| ToolError::invalid_input(format!("missing required string `{camel}`")))
 }
 
+/// True when a Rex layout starts a program or types into its terminal.
 fn contains_command(value: &Value) -> bool {
     match value {
-        Value::Object(obj) => obj.contains_key("command") || obj.values().any(contains_command),
+        Value::Object(obj) => {
+            obj.contains_key("command")
+                || obj.contains_key("initial_input")
+                || obj.values().any(contains_command)
+        }
         Value::Array(items) => items.iter().any(contains_command),
         _ => false,
     }
 }
+
+/// Arguments that become a terminal's options rather than fields of Rex's request.
+const TERMINAL_OPTION_KEYS: &[&str] = &[
+    "cwd",
+    "command",
+    "shell",
+    "login",
+    "interactive",
+    "keepOpen",
+    "initialInput",
+    "pathPrepend",
+    "size",
+];
+
+/// Default size of the output `terminals_run` returns.
+const RUN_TAIL_BYTES: usize = 16 * 1024;
 
 fn to_snake_payload(obj: &Map<String, Value>, skip: &[&str]) -> Map<String, Value> {
     let mut out = Map::new();

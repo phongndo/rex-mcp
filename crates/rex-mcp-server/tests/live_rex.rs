@@ -426,3 +426,71 @@ async fn an_approved_call_runs_once_and_remember_grants_the_session() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn run_returns_exit_codes_and_output_for_quick_and_slow_programs() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, block| async move {
+        let run = |args: Value| {
+            let live = live.clone();
+            async move { live.full.dispatch("terminals_run", args).await.unwrap() }
+        };
+        // A program that exits at once still reports its code and keeps its output.
+        for (script, code) in [("true", 0), ("false", 1), ("printf 'a\\nb\\n'; exit 7", 7)] {
+            let r = run(json!({
+                "sessionId": session, "anchorId": block, "script": script, "timeoutMs": 10000,
+            }))
+            .await;
+            assert_eq!(r["exitCode"], code, "{script}: {r}");
+            assert_eq!(r["closed"], true, "{script}");
+            if code == 7 {
+                assert_eq!(r["output"], "a\nb", "{r}");
+            }
+        }
+        // `command` runs without a shell line, and keepOpen leaves the pane to read.
+        let kept = run(json!({
+            "sessionId": session, "anchorId": block, "command": ["echo", "kept"],
+            "keepOpen": true, "timeoutMs": 10000,
+        }))
+        .await;
+        assert_eq!((&kept["exitCode"], &kept["closed"]), (&json!(0), &json!(false)));
+        let tail = live
+            .full
+            .dispatch(
+                "terminals_readTail",
+                json!({ "sessionId": session, "blockId": kept["blockId"] }),
+            )
+            .await
+            .unwrap();
+        assert!(tail["lines"].to_string().contains("kept"), "{tail}");
+        // A program still running at the deadline keeps running in its pane.
+        let slow = run(json!({
+            "sessionId": session, "anchorId": block, "script": "sleep 30",
+            "timeoutMs": 300,
+        }))
+        .await;
+        assert_eq!(slow["timedOut"], true, "{slow}");
+        assert_eq!(slow["closed"], false);
+        let process = live
+            .full
+            .dispatch(
+                "terminals_process",
+                json!({ "sessionId": session, "blockId": slow["blockId"] }),
+            )
+            .await
+            .unwrap();
+        assert!(process.to_string().contains("sleep"), "{process}");
+        // The sandboxed grant can run commands only in sessions it owns.
+        let denied = live
+            .sandboxed
+            .dispatch(
+                "terminals_run",
+                json!({ "sessionId": session, "script": "true", "timeoutMs": 1000 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.is(rex_mcp_server::ErrorCode::PolicyDenied), "{denied}");
+    })
+    .await;
+}
