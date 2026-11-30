@@ -72,6 +72,13 @@ impl OperationSpec {
             }
         }
         let mut output_schema = schema::output_schema::<T::Output>();
+        // A tool that returns Rex's response unchanged advertises Rex's own schema for it.
+        if std::any::TypeId::of::<T::Output>() == std::any::TypeId::of::<schema::RexResponse>()
+            && let Some(method) = result_method(T::NAME, T::KIND)
+            && let Some(rex_schema) = rex_output_schema(&method)
+        {
+            output_schema = rex_schema;
+        }
         // MCP requires an object root; unions of objects are objects too.
         if T::STRUCTURED && output_schema.get("type").is_none() {
             output_schema["type"] = json!("object");
@@ -175,6 +182,103 @@ pub fn shared_error_docs() -> Value {
         REX_API_GROUP: error_list(REX_API_ERRORS),
         COMMON_GROUP: error_list(COMMON_ERRORS),
     })
+}
+
+/// The Rex method whose response a tool returns unchanged, if it returns one method's response.
+fn result_method(name: &str, kind: OperationKind) -> Option<String> {
+    match kind {
+        OperationKind::ControlMethod(method) => Some(method.to_owned()),
+        OperationKind::BlockMethod(method) => Some(format!("{TERMINAL_METHODS}.{method}")),
+        OperationKind::Composed => match name {
+            "blocks_splitBeside" => Some("session.new_split".to_owned()),
+            "windows_create" => Some("session.new_window".to_owned()),
+            "sessions_create" => Some("session.create".to_owned()),
+            _ => None,
+        },
+    }
+}
+
+/// The namespace of the terminal block's methods.
+const TERMINAL_METHODS: &str = "com.superlogical.terminal";
+
+/// A snapshot of the output schemas Rex's `help.all` reports, refreshed with
+/// `scripts/update-rex-schemas.sh`.
+static REX_OUTPUT_SCHEMAS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../schemas/rex-output-schemas.json"))
+        .expect("the Rex output schema snapshot is valid JSON")
+});
+
+/// Rex's output schema for `method`, opened up for fields newer Rex versions add.
+fn rex_output_schema(method: &str) -> Option<Value> {
+    let snapshot = &*REX_OUTPUT_SCHEMAS;
+    let mut schema = snapshot["methods"].get(method)?.clone();
+    allow_new_fields(&mut schema);
+    let defs = match schema.as_object_mut() {
+        Some(obj) => obj
+            .remove("$defs")
+            .or_else(|| obj.remove("definitions"))
+            .unwrap_or(Value::Null),
+        None => Value::Null,
+    };
+    schema.as_object_mut()?.remove("$schema");
+    inline_refs(&mut schema, &defs, &mut Vec::new());
+    let version = snapshot["rex_version"].as_str().unwrap_or("unknown");
+    schema["description"] = json!(format!(
+        "Rex's `{method}` response, unchanged, with snake_case fields (as of Rex {version}; newer versions may add fields)."
+    ));
+    Some(schema)
+}
+
+/// Replaces each local `$ref` with the definition it names, since some MCP clients can't follow
+/// references. A definition that contains itself, such as a layout tree, is written out once
+/// and then described in words.
+fn inline_refs(value: &mut Value, defs: &Value, open: &mut Vec<String>) {
+    match value {
+        Value::Object(obj) => {
+            if let Some(name) = obj
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.rsplit('/').next())
+                .map(str::to_owned)
+            {
+                obj.remove("$ref");
+                if open.contains(&name) {
+                    obj.insert(
+                        "description".into(),
+                        json!(format!("Another {name}, with the same fields.")),
+                    );
+                    return;
+                }
+                if let Some(Value::Object(def)) = defs.get(&name) {
+                    for (key, field) in def {
+                        obj.entry(key.clone()).or_insert_with(|| field.clone());
+                    }
+                }
+                open.push(name);
+                obj.values_mut().for_each(|v| inline_refs(v, defs, open));
+                open.pop();
+                return;
+            }
+            obj.values_mut().for_each(|v| inline_refs(v, defs, open));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| inline_refs(v, defs, open)),
+        _ => {}
+    }
+}
+
+/// Removes `additionalProperties: false` at every depth: Rex closes its schemas, but a newer Rex
+/// may add fields, and rex-mcp passes them through.
+fn allow_new_fields(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+                obj.remove("additionalProperties");
+            }
+            obj.values_mut().for_each(allow_new_fields);
+        }
+        Value::Array(items) => items.iter_mut().for_each(allow_new_fields),
+        _ => {}
+    }
 }
 
 static CATALOG: LazyLock<Vec<OperationSpec>> = LazyLock::new(crate::tools::catalog_specs);

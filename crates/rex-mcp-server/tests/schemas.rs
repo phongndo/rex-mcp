@@ -207,3 +207,52 @@ fn compact_descriptions_list_shared_errors_once() {
         );
     }
 }
+
+/// Tools that return Rex's response unchanged advertise Rex's schema for it, open to fields a
+/// newer Rex adds. Only `api_call`, which can call any method, and `server_help`, whose result
+/// Rex doesn't describe, keep the generic description.
+#[test]
+fn passthrough_results_carry_rex_schemas() {
+    fn closed(v: &Value) -> bool {
+        match v {
+            Value::Object(o) => {
+                o.get("additionalProperties") == Some(&Value::Bool(false)) || o.values().any(closed)
+            }
+            Value::Array(a) => a.iter().any(closed),
+            _ => false,
+        }
+    }
+    let catalog = build_catalog();
+    for op in &catalog {
+        let desc = op.output_schema["description"].as_str().unwrap_or_default();
+        if desc.starts_with("Rex's response, unchanged") {
+            assert!(
+                matches!(op.name, "api_call" | "server_help"),
+                "{} has no Rex schema",
+                op.name
+            );
+            continue;
+        }
+        if desc.starts_with("Rex's `") {
+            assert!(!closed(&op.output_schema), "{}: closed schema", op.name);
+        }
+    }
+    let view = catalog
+        .iter()
+        .find(|op| op.name == "sessions_view")
+        .unwrap();
+    assert!(
+        view.output_schema["properties"]["windows"].is_object(),
+        "{}",
+        view.output_schema
+    );
+    let split = catalog
+        .iter()
+        .find(|op| op.name == "blocks_splitBeside")
+        .unwrap();
+    assert!(
+        split.output_schema["required"]
+            .to_string()
+            .contains("block_ids")
+    );
+}

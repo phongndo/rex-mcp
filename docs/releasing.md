@@ -13,6 +13,14 @@ gh run watch
 
 The workflow runs on `main` only and releases the version in `Cargo.toml`.
 
+Before a release, refresh the snapshot of Rex's output schemas from an up-to-date Rex server, and commit any change:
+
+```sh
+scripts/update-rex-schemas.sh
+```
+
+The tools that return Rex's responses unchanged advertise these schemas. A test fails if a tool's Rex method is missing from the snapshot.
+
 ## What the workflow does
 
 | Job | What happens |
