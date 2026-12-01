@@ -771,3 +771,40 @@ async fn an_event_between_two_waits_is_not_lost() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_dropped_run_still_closes_its_pane_once_the_program_exits() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, _| async move {
+        let count = |live: Arc<Live>, session: String| async move {
+            let listed = live
+                .full
+                .dispatch("sessions_listBlocks", json!({ "sessionId": session }))
+                .await
+                .expect("list blocks");
+            listed["blocks"].as_array().map_or(0, Vec::len)
+        };
+        let before = count(live.clone(), session.clone()).await;
+        // Dropped while the program runs, as when a sibling call in a script throws.
+        let run = live.full.dispatch(
+            "terminals_run",
+            json!({ "sessionId": session, "script": "sleep 1", "newWindow": true, "timeoutMs": 30000 }),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), run)
+                .await
+                .is_err(),
+            "the run finished before it could be dropped"
+        );
+        assert!(count(live.clone(), session.clone()).await > before, "the pane opened");
+        for _ in 0..50 {
+            if count(live.clone(), session.clone()).await == before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the dropped run's pane was never closed");
+    })
+    .await;
+}

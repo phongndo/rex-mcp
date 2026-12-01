@@ -1141,10 +1141,25 @@ impl RexDispatcher {
             let message = format!("{} (the command's pane is {block_id})", e.message);
             ToolError::new(e.code, message).with("blockId", block_id.clone())
         };
+        let wait = args.timeout_ms.duration();
+        // If this call is dropped before it finishes (a cancelled request, or a sibling call
+        // that failed in a script), the pane would stay open: finish the job in the background.
+        let mut tidy = RunPaneGuard {
+            client: client.clone(),
+            session_id: session_id.clone(),
+            block_id: block_id.clone(),
+            deadline: tokio::time::Instant::now() + wait,
+            keep_open,
+            armed: true,
+        };
         let exit_code = client
-            .wait_for_exit(&session_id, &block_id, args.timeout_ms.duration())
+            .wait_for_exit(&session_id, &block_id, wait)
             .await
-            .map_err(in_pane)?;
+            .map_err(|e| {
+                // An error names the pane for the caller to look at: leave it.
+                tidy.armed = false;
+                in_pane(e)
+            })?;
         let tail = client
             .read_tail(
                 &session_id,
@@ -1153,12 +1168,17 @@ impl RexDispatcher {
                 timeout,
             )
             .await
-            .map_err(in_pane)?;
+            .map_err(|e| {
+                // An error names the pane for the caller to look at: leave it.
+                tidy.armed = false;
+                in_pane(e)
+            })?;
         let mut lines = tail.line_strings();
         while lines.last().is_some_and(|l| l.trim().is_empty()) {
             lines.pop();
         }
-        // Closing is tidying up: if it fails, the exit code and output still stand.
+        // Closing is tidying up: if it fails, the exit code and output still stand. The guard
+        // stays on until the close is done, so a call dropped during it still closes the pane.
         let closed = exit_code.is_some()
             && !keep_open
             && client
@@ -1169,6 +1189,7 @@ impl RexDispatcher {
                 )
                 .await
                 .is_ok();
+        tidy.armed = false;
         Ok(t::RunResult {
             timed_out: exit_code.is_none(),
             exit_code,
@@ -1579,6 +1600,41 @@ fn contains_command(value: &Value) -> bool {
     }
 }
 
+/// Closes a `terminals_run` pane whose call was dropped before it finished: once its program exits
+/// within the call's own timeout, unless it was asked to stay open. A program still running at
+/// the deadline keeps its pane, as a timed-out run does.
+struct RunPaneGuard {
+    client: rex_client::RexHostClient,
+    session_id: String,
+    block_id: String,
+    deadline: tokio::time::Instant,
+    keep_open: bool,
+    armed: bool,
+}
+
+impl Drop for RunPaneGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.keep_open {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let client = self.client.clone();
+        let (session_id, block_id) = (self.session_id.clone(), self.block_id.clone());
+        let deadline = self.deadline;
+        runtime.spawn(async move {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Some(_)) = client
+                .wait_for_exit(&session_id, &block_id, remaining)
+                .await
+            {
+                let payload = json!({ "session_id": session_id, "block_id": block_id });
+                let _ = client.call("block.close", Some(payload), None).await;
+            }
+        });
+    }
+}
 /// Rex events that carry text a program copied, or the user selected, in a terminal.
 pub(crate) const COPIED_TEXT_EVENTS: [&str; 2] = ["clipboard_written", "selection_copied"];
 
