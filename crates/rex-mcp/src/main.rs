@@ -98,6 +98,9 @@ enum Command {
         /// Permission preset: readonly, sandboxed, operator or full
         #[arg(long, default_value = "full")]
         preset: String,
+        /// Rex hosts the agent may use, comma-separated (include "local"), or "*" [default: the preset's]
+        #[arg(long)]
+        hosts: Option<String>,
         /// Rex server address (socket path or URL) [default: $REX_SERVER or the local socket]
         #[arg(long)]
         server: Option<String>,
@@ -599,17 +602,19 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Stdio {
             mode,
             preset,
+            hosts,
             server,
             audit_log,
             approvals,
             auth_store,
         } => {
-            let (preset_val, _) = parse_policy(&preset, None)?;
+            let (preset_val, grant) = parse_policy(&preset, hosts.as_deref())?;
             let cfg = make_rex_config(server.as_deref())?;
             let ambient = cfg.ambient.clone();
             let pool = Arc::new(RexRuntimePool::new(cfg));
             let policy = PolicyEngine::new(OwnershipRegistry::new(), make_audit(audit_log)?);
             let mut principal = Principal::local_stdio(preset_val);
+            principal.policy.hosts = grant.hosts;
             principal.policy.approvals = approvals;
             let mut handler = RexMcpHandler::new(mode.into(), pool, policy, principal, ambient);
             if approvals {

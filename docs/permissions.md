@@ -27,7 +27,7 @@ Defaults:
 
 - `rex-mcp stdio` uses `full`, because a local process can already reach your Rex socket.
 - `pair`, `connect` and `auth token create` use `sandboxed`.
-- Pass `--preset` to choose another, and `--hosts` to allow specific Rex hosts (or `*`).
+- Pass `--preset` to choose another, and `--hosts` to allow specific Rex hosts, comma-separated, or `*`. Include `local` in the list to keep the local server: `--preset readonly --hosts local,z` reads both machines. `stdio`, `pair`, `connect` and `auth token create` all take both flags.
 
 A `sandboxed` grant owns the sessions it creates and the panes inside them. It can't see, read or type into anything else. Labels resolve only to sessions it may use, so another session's label reads as not found. Some operations always need an unrestricted grant, because they would reach beyond those sessions. One example is `tunnels_forward`, which opens a port on the server's machine.
 
