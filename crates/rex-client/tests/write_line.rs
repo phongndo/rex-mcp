@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use rex_client::{CONTROL_SUBPROTOCOL, RexConfig, RexError, RexHostClient};
+use rex_client::{CONTROL_SUBPROTOCOL, InputStep, RexConfig, RexError, RexHostClient};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_hdr_async;
@@ -77,6 +77,20 @@ async fn serve(socket: tokio::net::TcpStream, failing_return: bool, writes: Writ
                         }
                     }
                     other => panic!("unexpected block method {other}"),
+                }
+            }
+            // Input events: the pane "closes" after the second one, as when Enter ends the
+            // program.
+            "block.event" => {
+                let p = &req["payload"];
+                let block = p["block_id"].as_str().unwrap().to_owned();
+                let mut log = writes.lock().unwrap();
+                let seen = log.iter().filter(|(b, _)| *b == block).count();
+                if seen >= 2 {
+                    json!({ "error": { "code": "not_found", "status": 404, "message": "block not found" } })
+                } else {
+                    log.push((block, p["event"]["type"].as_str().unwrap().to_owned()));
+                    json!({ "payload": {} })
                 }
             }
             other => panic!("unexpected Rex method {other}"),
@@ -188,4 +202,34 @@ async fn a_failed_return_says_the_line_was_typed() {
     assert!(message.contains("sendKeys"), "{message}");
     // Return was tried twice, and the line was not typed again.
     assert_eq!(data_of(&writes, "block:one"), ["make deploy", "\r", "\r"]);
+}
+
+#[tokio::test]
+async fn input_that_closes_its_pane_is_not_an_error() {
+    let (config, writes) = fake_rex(false).await;
+    let client = RexHostClient::new(config);
+    let events = vec![
+        InputStep::Event(json!({ "type": "paste", "payload": { "text": "/exit" } })),
+        InputStep::Event(
+            json!({ "type": "key", "payload": { "key": "enter", "action": "press" } }),
+        ),
+        InputStep::Event(
+            json!({ "type": "key", "payload": { "key": "enter", "action": "release" } }),
+        ),
+    ];
+    client
+        .send_input(SESSION, "block:one", events, None)
+        .await
+        .unwrap();
+    assert_eq!(data_of(&writes, "block:one"), ["paste", "key"]);
+    // A pane that is gone before anything is sent is still an error.
+    let gone = vec![InputStep::Event(
+        json!({ "type": "paste", "payload": { "text": "x" } }),
+    )];
+    assert!(
+        client
+            .send_input(SESSION, "block:one", gone, None)
+            .await
+            .is_err()
+    );
 }

@@ -732,7 +732,19 @@ impl RexDispatcher {
                 let mut payload = to_snake_payload(&obj, &["host", "requestTimeoutMs"]);
                 adapt_control_payload(op.name, &mut payload)?;
                 let payload_opt = (!payload.is_empty()).then_some(Value::Object(payload));
+                // Input events wait for the pane's input turn, like every other input.
+                let turn = match (op.name, payload_opt.as_ref()) {
+                    ("blocks_sendEvent", Some(p)) => match (
+                        p.get("session_id").and_then(Value::as_str),
+                        p.get("block_id").and_then(Value::as_str),
+                    ) {
+                        (Some(sid), Some(bid)) => Some(client.input_turn(sid, bid).await),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let res = client.call(method, payload_opt, timeout).await?;
+                drop(turn);
                 // Hosts named by label resolve through the local host list: drop the cached
                 // routes when it changes.
                 if method == "hosts.remove" && host == "local" {
@@ -753,6 +765,12 @@ impl RexDispatcher {
                     inner.insert("files".to_owned(), files);
                 }
                 let args_opt = (!inner.is_empty()).then_some(Value::Object(inner));
+                // Typed text waits for the pane's input turn, like every other input.
+                let _turn = if op.name == "terminals_write" {
+                    Some(client.input_turn(sid, bid).await)
+                } else {
+                    None
+                };
                 client
                     .call_block_method(sid, bid, short_method, args_opt, timeout)
                     .await?
@@ -1346,16 +1364,18 @@ impl RexDispatcher {
                         ToolError::invalid_input(format!("rex_terminals_sendKeys: {e}"))
                     })?;
                 let b = &args.target;
-                for press in &presses {
-                    for action in ["press", "release"] {
-                        let payload = json!({
-                            "session_id": b.session_id,
-                            "block_id": b.block_id,
-                            "event": press.event(action),
-                        });
-                        client.call("block.event", Some(payload), timeout).await?;
-                    }
-                }
+                // In the pane's input turn, so the keys never land inside another call's input,
+                // such as between an agent prompt's paste and its Enter.
+                let steps = presses
+                    .iter()
+                    .flat_map(|press| {
+                        ["press", "release"]
+                            .map(|action| rex_client::InputStep::Event(press.event(action)))
+                    })
+                    .collect();
+                client
+                    .send_input(&b.session_id, &b.block_id, steps, timeout)
+                    .await?;
                 emit::<t::TerminalsSendKeys>(t::KeysSent {
                     sent: presses.len(),
                 })

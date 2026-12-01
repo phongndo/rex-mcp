@@ -27,8 +27,8 @@ pub use data::{
 pub use error::RexError;
 pub use follow::{FollowAlignment, FollowCursor, FollowStep, fingerprint, follow_step};
 pub use pool::{
-    DEFAULT_MAX_FILE_BYTES, RexDownloadedFile, RexEventWait, RexFileInfo, RexFollowResult,
-    RexHostClient, RexPasteFile, RexRuntimePool, RexUploadFile,
+    DEFAULT_MAX_FILE_BYTES, InputStep, InputTurn, RexDownloadedFile, RexEventWait, RexFileInfo,
+    RexFollowResult, RexHostClient, RexPasteFile, RexRuntimePool, RexUploadFile,
 };
 pub use text::{
     MarkAlignment, OutputMatch, OutputPattern, RexMarkStore, RexTerminalMark, RexTerminalText,

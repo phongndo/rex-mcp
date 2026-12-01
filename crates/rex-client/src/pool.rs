@@ -159,6 +159,24 @@ pub struct RexHostClient {
 /// A terminal: its session and block IDs.
 type BlockKey = (String, String);
 
+/// A terminal's turn to take input, from [`RexHostClient::input_turn`]. Input from others
+/// waits until it is dropped.
+pub struct InputTurn(
+    #[allow(dead_code, reason = "held for its drop, which ends the turn")]
+    tokio::sync::OwnedMutexGuard<()>,
+);
+
+/// One step of input for [`RexHostClient::send_input`].
+#[derive(Clone, Debug)]
+pub enum InputStep {
+    /// A Rex `block.event` event, such as a paste or a key press.
+    Event(Value),
+    /// Wait until the terminal prints nothing for this long (or four times as long at most),
+    /// for a program that takes a moment before the next input counts: some TUIs ignore an
+    /// Enter that arrives right after a paste.
+    Settle(Duration),
+}
+
 /// The outcome of [`RexHostClient::wait_for_event`].
 #[derive(Clone, Debug)]
 pub enum RexEventWait {
@@ -461,6 +479,92 @@ impl RexHostClient {
         done_rx
             .await
             .map_err(|_| RexError::ConnectionLost("the line was not typed".into()))?
+    }
+
+    /// Sends input to a terminal in order, as one piece: under the same per-terminal lock as
+    /// `write_line`, so input to one terminal never interleaves, and in its own task, so once
+    /// sending starts it finishes even if the caller stops waiting. A caller that gives up
+    /// before its turn sends nothing. If the pane closes partway, such as after an Enter that
+    /// ends its program, the rest is dropped without an error.
+    pub async fn send_input(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        steps: Vec<InputStep>,
+        timeout: Option<Duration>,
+    ) -> Result<(), RexError> {
+        let turn = self.input_turn(session_id, block_id).await;
+        self.send_input_in_turn(turn, session_id, block_id, steps, timeout)
+            .await
+    }
+
+    /// Waits for this terminal's turn to take input: until it is dropped, nothing else sent
+    /// through [`send_input`](Self::send_input), `write_line` or another turn reaches the
+    /// terminal. Hold it to check a terminal's state and act on it with nothing in between.
+    pub async fn input_turn(&self, session_id: &str, block_id: &str) -> InputTurn {
+        InputTurn(self.line_lock(session_id, block_id).lock_owned().await)
+    }
+
+    /// Like [`send_input`](Self::send_input), in a turn the caller already holds.
+    pub async fn send_input_in_turn(
+        &self,
+        turn: InputTurn,
+        session_id: &str,
+        block_id: &str,
+        steps: Vec<InputStep>,
+        timeout: Option<Duration>,
+    ) -> Result<(), RexError> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let this = self.clone();
+        let (session_id, block_id) = (session_id.to_owned(), block_id.to_owned());
+        tokio::spawn(async move {
+            let _turn = turn;
+            if done_tx.is_closed() {
+                return;
+            }
+            let mut result = Ok(());
+            let mut sent = 0;
+            for step in steps {
+                let event = match step {
+                    InputStep::Event(event) => event,
+                    InputStep::Settle(quiet) => {
+                        // At most four times as long, including opening the data stream.
+                        let cap = quiet * 4;
+                        let settle = this.wait_for_quiet(&session_id, &block_id, quiet, cap);
+                        if !matches!(tokio::time::timeout(cap, settle).await, Ok(Ok(_))) {
+                            tokio::time::sleep(quiet).await;
+                        }
+                        continue;
+                    }
+                };
+                let payload =
+                    json!({ "session_id": session_id, "block_id": block_id, "event": event });
+                if let Err(e) = this
+                    .control
+                    .call("block.event", Some(payload), timeout)
+                    .await
+                {
+                    // The input so far can end the program and close its pane, as `/exit` and
+                    // Enter do; with nothing left to send to, that is not a failure.
+                    if sent > 0 && matches!(e, RexError::NotFound(_) | RexError::BlockClosed(_)) {
+                        break;
+                    }
+                    result = Err(if sent == 0 {
+                        e
+                    } else {
+                        RexError::ConnectionLost(format!(
+                            "only the first {sent} input events were sent ({e}); look at the terminal before sending them again"
+                        ))
+                    });
+                    break;
+                }
+                sent += 1;
+            }
+            let _ = done_tx.send(result);
+        });
+        done_rx
+            .await
+            .map_err(|_| RexError::ConnectionLost("the input was not sent".into()))?
     }
 
     fn line_lock(&self, session_id: &str, block_id: &str) -> Arc<tokio::sync::Mutex<()>> {
