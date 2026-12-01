@@ -8,6 +8,7 @@ pub mod handler;
 pub mod http;
 pub mod keys;
 pub mod schema;
+mod suggest;
 pub mod tools;
 mod tunnels;
 mod webhook_delivery;

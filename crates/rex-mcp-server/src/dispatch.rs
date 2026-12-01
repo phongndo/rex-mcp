@@ -211,7 +211,21 @@ impl RexDispatcher {
             .catalog
             .iter()
             .find(|o| o.name == bare)
-            .ok_or_else(|| ToolError::invalid_input(format!("unknown operation `{raw_name}`")))?;
+            .ok_or_else(|| {
+                let near = crate::suggest::similar(
+                    bare,
+                    self.catalog
+                        .iter()
+                        .filter(|o| self.principal.policy.has_scope(o.scope))
+                        .map(|o| o.name),
+                );
+                let near: Vec<String> = near.iter().map(|n| format!("rex_{n}")).collect();
+                let near: Vec<&str> = near.iter().map(String::as_str).collect();
+                ToolError::invalid_input(format!(
+                    "unknown operation `{raw_name}`{}",
+                    crate::suggest::did_you_mean(&near)
+                ))
+            })?;
         // One canonical camelCase map feeds the permission checks, the approval record and the
         // handler, so no alias can name a different target than the one that was authorized.
         let mut obj = match args {

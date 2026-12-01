@@ -51,12 +51,46 @@ pub fn parse_input<T: RexTool>(args: &Map<String, Value>) -> Result<T::Input, To
     serde_path_to_error::deserialize(Value::Object(normalized)).map_err(|e| {
         let path = e.path().to_string();
         let inner = e.into_inner();
+        let hint = unknown_keys_hint::<T>(args);
         if path.is_empty() || path == "." {
-            ToolError::invalid_input(format!("rex_{}: {inner}", T::NAME))
+            ToolError::invalid_input(format!("rex_{}: {inner}{hint}", T::NAME))
         } else {
-            ToolError::invalid_input(format!("rex_{}: `{path}`: {inner}", T::NAME))
+            ToolError::invalid_input(format!("rex_{}: `{path}`: {inner}{hint}", T::NAME))
         }
     })
+}
+
+/// For a call that failed to parse: the keys it passed that the tool doesn't take, which are
+/// usually a guessed name for a missing one (`pattern` for `match`).
+fn unknown_keys_hint<T: RexTool>(args: &Map<String, Value>) -> String {
+    let known = crate::suggest::schema_keys(&crate::schema::input_schema::<T::Input>());
+    if known.is_empty() {
+        return String::new();
+    }
+    // A few are enough to show what went wrong; more would only cost time and text.
+    let unknown: Vec<&String> = args
+        .keys()
+        .filter(|k| !known.contains(*k) && !known.contains(&snake_to_camel(k)))
+        .take(3)
+        .collect();
+    if unknown.is_empty() {
+        return String::new();
+    }
+    let mut hint: String = unknown
+        .iter()
+        .map(|k| {
+            let near = crate::suggest::similar(k, known.iter().map(String::as_str));
+            format!(
+                ". It doesn't take `{k}`{}",
+                crate::suggest::did_you_mean(&near)
+            )
+        })
+        .collect();
+    if !hint.contains("did you mean") {
+        let all: Vec<&str> = known.iter().map(String::as_str).collect();
+        hint.push_str(&format!("; its arguments: {}", all.join(", ")));
+    }
+    hint
 }
 
 /// Rewrites top-level canonical snake_case keys to camelCase, once, before any permission check,

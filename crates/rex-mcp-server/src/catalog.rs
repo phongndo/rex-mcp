@@ -402,7 +402,17 @@ pub fn describe_operation(
 ) -> Value {
     let bare = name.strip_prefix("rex_").unwrap_or(name);
     let Some(op) = ops.iter().find(|o| o.name == bare) else {
-        return json!({ "error": format!("unknown tool `{name}`") });
+        let near = crate::suggest::similar(
+            bare,
+            ops.iter()
+                .filter(|o| principal.policy.has_scope(o.scope))
+                .map(|o| o.name),
+        );
+        let near: Vec<String> = near.iter().map(|n| format!("rex_{n}")).collect();
+        let near: Vec<&str> = near.iter().map(String::as_str).collect();
+        return json!({
+            "error": format!("unknown tool `{name}`{}", crate::suggest::did_you_mean(&near))
+        });
     };
     if !principal.policy.has_scope(op.scope) {
         return json!({
