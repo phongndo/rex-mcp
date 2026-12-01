@@ -456,6 +456,8 @@ pub struct ReadTailArgs {
     /// Size of the terminal tail to read (default 65536).
     #[schemars(range(min = 1))]
     pub max_bytes: Option<usize>,
+    /// Drop blank padding and an empty input box, as for reading an agent's reply.
+    pub trim: Option<bool>,
     #[serde(flatten)]
     pub options: CallOptions,
 }
@@ -1541,7 +1543,7 @@ tools! {
         errors: [RexBlockClosed], rex_api: true, structured: true,
     }
     TerminalsReadTail = "terminals_readTail" {
-        "Read the trailing lines of a terminal cheaply without fetching full scrollback.",
+        "Read a terminal's trailing lines without fetching full scrollback; `trim` drops a TUI's blank padding and empty input box.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
         input: ReadTailArgs, output: ReadTailResult,

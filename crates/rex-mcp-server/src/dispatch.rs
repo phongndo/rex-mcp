@@ -1445,8 +1445,13 @@ impl RexDispatcher {
                 let text = client
                     .read_tail(&b.session_id, &b.block_id, args.max_bytes, timeout)
                     .await?;
+                let lines = text.line_strings();
                 emit::<t::TerminalsReadTail>(t::ReadTailResult {
-                    lines: text.line_strings(),
+                    lines: if args.trim.unwrap_or(false) {
+                        trim_screen(&lines)
+                    } else {
+                        lines
+                    },
                     truncated: text.truncated,
                 })
             }
@@ -1620,6 +1625,44 @@ fn contains_command(value: &Value) -> bool {
     }
 }
 
+/// How many of the last non-blank lines of a screen count as a TUI's input area, where
+/// `trim_screen` drops borders.
+const INPUT_AREA_LINES: usize = 6;
+
+/// A terminal's lines without trailing spaces or the runs of blank lines a full-screen program
+/// pads with, and, in its last few lines, the borders TUIs draw around their input box and an
+/// empty input line. Box-drawing lines higher up, such as a table in a reply, stay.
+fn trim_screen(lines: &[String]) -> Vec<String> {
+    let is_frame = |c: char| ('\u{2500}'..='\u{259f}').contains(&c);
+    let lines: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
+    let mut area_start = lines.len();
+    let mut counted = 0;
+    while area_start > 0 && counted < INPUT_AREA_LINES {
+        area_start -= 1;
+        if !lines[area_start].is_empty() {
+            counted += 1;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i >= area_start && !line.is_empty() {
+            let inner = line.trim_matches(|c: char| c.is_whitespace() || is_frame(c));
+            // A border, or an input line with nothing typed in it.
+            if inner.is_empty() || matches!(inner, ">" | "❯" | "›" | "$") {
+                continue;
+            }
+        }
+        if line.is_empty() && out.last().is_none_or(String::is_empty) {
+            continue;
+        }
+        out.push((*line).to_owned());
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out
+}
+
 /// Closes a `terminals_run` pane whose call was dropped before it finished: once its program exits
 /// within the call's own timeout, unless it was asked to stay open. A program still running at
 /// the deadline keeps its pane, as a timed-out run does.
@@ -1760,4 +1803,68 @@ fn to_snake_payload(obj: &Map<String, Value>, skip: &[&str]) -> Map<String, Valu
         out.insert(t::camel_to_snake(k), v.clone());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimmed_screens_drop_padding_and_the_empty_input_box() {
+        let screen: Vec<String> = [
+            "> what is 2+2?",
+            "",
+            "",
+            "  4   ",
+            "",
+            "",
+            "",
+            "╭──────────────╮",
+            "│ >            │",
+            "╰──────────────╯",
+            "  ? for shortcuts",
+            "",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            trim_screen(&screen),
+            ["> what is 2+2?", "", "  4", "", "  ? for shortcuts"]
+        );
+        // Text inside a box is kept.
+        assert_eq!(trim_screen(&["│ > draft │".to_owned()]), ["│ > draft │"]);
+        // A table in the reply keeps its borders; only the input area loses them.
+        let reply: Vec<String> = [
+            "┌───┬───┐",
+            "│ a │ b │",
+            "└───┴───┘",
+            "done.",
+            "",
+            "line 1",
+            "line 2",
+            "line 3",
+            "────────",
+            "❯",
+            "────────",
+            "  status",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            trim_screen(&reply),
+            [
+                "┌───┬───┐",
+                "│ a │ b │",
+                "└───┴───┘",
+                "done.",
+                "",
+                "line 1",
+                "line 2",
+                "line 3",
+                "  status"
+            ]
+        );
+    }
 }
