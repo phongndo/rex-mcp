@@ -22,7 +22,8 @@ Workflow:
 6. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
 7. Failures carry a stable error code. In Code Mode they throw a RexToolError: switch on `e.code` (also `e._tag`), e.g. RexSessionNotFound, RexTerminalExited, RexConnectionLost, PolicyDenied; `e.message` starts with "<code>: ". In tools mode the error text starts with the same prefix. rex_describe lists each tool's outputSchema and error codes.
 8. ApprovalRequired: {approvalId, ...} means your grant may ask the user. Tell the user the approvalId, then call rex_approvals_wait({ approvalId, timeoutMs }); it runs the original call once if approved. Never retry the original call.
-9. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal."#;
+9. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal.
+10. Agents such as Claude Code report their status to Rex (working, blocked, done, idle). To run and steer them, use the agents tools rather than reading the screen: rex_agents_start opens one; rex_agents_act sends a prompt (paste) or a named action (approve, deny, interrupt, trust) and confirms the status changed, and with `finish` waits for the turn to end; rex_agents_waitFor returns the first agents to reach states such as blocked or done, with a cursor to pass back as `after`; read its reply with rex_terminals_readTail and `trim: true`."#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {
@@ -131,6 +132,8 @@ impl OperationSpec {
                 | "terminals_write"
                 | "terminals_writeLine"
                 | "terminals_run"
+                | "agents_start"
+                | "agents_act"
                 | "terminals_sendKeys"
                 | "layers_create"
                 | "terminals_pasteFiles"

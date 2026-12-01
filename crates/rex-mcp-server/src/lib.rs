@@ -1,5 +1,6 @@
 //! Dual-mode (`codemode` / `tools`) and dual-transport (`stdio` / Streamable HTTP) MCP server for Rex.
 
+mod agents;
 pub mod catalog;
 pub mod dispatch;
 pub mod error;

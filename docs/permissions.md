@@ -8,8 +8,8 @@ Every client of rex-mcp has a grant: a set of scopes, the Rex hosts it may use, 
 |---|---|
 | `rex:read` | Listing sessions, reading terminals, waiting and following, and subscribing to events |
 | `rex:layout` | Creating windows, splitting, floating panes, moving, focusing, resizing and labelling |
-| `rex:write` | Typing and pressing keys in terminals, running commands, pasting files, and tunnels to dev servers |
-| `rex:files` | Reading files, listing directories, and reading text copied in terminals: clipboard copies and the text of clipboard and selection events |
+| `rex:write` | Typing and pressing keys in terminals, running commands, starting and steering agents, pasting files, and tunnels to dev servers |
+| `rex:files` | Reading files, listing directories, reading text copied in terminals (clipboard copies and the text of clipboard and selection events), and reading the commands agents report for resuming their sessions |
 | `rex:session:admin` | Creating and destroying sessions, closing panes and windows, and clearing terminals |
 | `rex:client` | Controlling connected Rex apps |
 | `rex:server:admin` | Stopping or reloading the Rex server, changing its host list, and raw Rex API calls |

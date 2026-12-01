@@ -9,6 +9,7 @@ use rex_codemode::{ToolDispatcher, ToolFailure};
 use rex_policy::{ActionRequest, AuditEntry, PolicyEngine, Principal, SessionRule};
 use serde_json::{Map, Value, json};
 
+use crate::agents;
 use crate::catalog::{OperationKind, OperationSpec, describe_operation, search_operations};
 use crate::error::{ErrorCode, ToolError};
 use crate::schema::{Bool, RexResponse};
@@ -617,8 +618,9 @@ impl RexDispatcher {
         {
             return Err(ToolError::denied("launching a command requires rex:write"));
         }
-        // `terminals_run` needs rex:write for its scope and opens a pane, which is layout.
-        if op.name == t::TerminalsRun::NAME
+        // `terminals_run` and `agents_start` need rex:write for their scope and open a pane,
+        // which is layout.
+        if matches!(op.name, t::TerminalsRun::NAME | t::AgentsStart::NAME)
             && !self
                 .principal
                 .policy
@@ -922,7 +924,23 @@ impl RexDispatcher {
         .into_iter()
         .filter_map(|(key, q)| q.map(|q| (key, q)))
         .collect();
-        if session_query.is_none() && block_queries.is_empty() && window_queries.is_empty() {
+        // `blockIds` (agents_waitFor) names several panes: each name is pinned like `blockId`.
+        let list_queries: Vec<(usize, String)> = obj
+            .get("blockIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let q = v.as_str()?.trim();
+                (!q.is_empty() && !q.starts_with("block:")).then(|| (i, q.to_owned()))
+            })
+            .collect();
+        if session_query.is_none()
+            && block_queries.is_empty()
+            && window_queries.is_empty()
+            && list_queries.is_empty()
+        {
             return Ok(());
         }
         // Resolving reads Rex, so only for a grant that could read this host at all.
@@ -985,7 +1003,7 @@ impl RexDispatcher {
         // it first. Otherwise leave the names alone: the permission check denies the call, and no
         // lookup reveals what the session holds.
         if let Some(sid) = session.as_deref()
-            && (!block_queries.is_empty() || !window_queries.is_empty())
+            && (!block_queries.is_empty() || !window_queries.is_empty() || !list_queries.is_empty())
             && self.principal.policy.sessions != SessionRule::All
         {
             let label = match self.principal.policy.sessions.prefixes() {
@@ -1033,6 +1051,30 @@ impl RexDispatcher {
                 ));
             };
             obj.insert(key.to_owned(), Value::String(id));
+        }
+        if let Some(session) = session.clone() {
+            for (index, query) in list_queries {
+                let result = resolve("block", query.clone(), Some(session.clone())).await?;
+                let id = match result["status"].as_str() {
+                    Some("resolved") => result["target"]["block_id"].as_str().map(str::to_owned),
+                    Some("ambiguous") => {
+                        let candidates =
+                            result["candidates"].as_array().cloned().unwrap_or_default();
+                        return Err(ToolError::invalid_input(format!(
+                            "`{query}` matches several blocks; pass one of their IDs: {}",
+                            describe_candidates(&candidates, "block_id")
+                        )));
+                    }
+                    _ => None,
+                };
+                let Some(id) = id else {
+                    return Err(ToolError::new(
+                        ErrorCode::RexNotFound,
+                        format!("no block in the session matches `{query}`"),
+                    ));
+                };
+                obj["blockIds"][index] = Value::String(id);
+            }
         }
         Ok(())
     }
@@ -1218,6 +1260,558 @@ impl RexDispatcher {
         })
     }
 
+    /// The sessions on this host the grant may read, for agents tools called without one.
+    async fn readable_sessions(
+        &self,
+        op_name: &str,
+        host: &str,
+        client: &rex_client::RexHostClient,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<String>, ToolError> {
+        let op = self
+            .catalog
+            .iter()
+            .find(|o| o.name == op_name)
+            .expect("dispatched operations are in the catalog");
+        let listed = client.call("session.list", None, timeout).await?;
+        Ok(listed["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| self.may_use_session(op, host, s))
+            .filter_map(|s| s["session_id"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    /// `agents_list`: the panes in one session, or every session the grant may read, whose
+    /// program reports a status. A failed read fails the call rather than leaving an agent
+    /// out; only panes and sessions that closed meanwhile are skipped.
+    async fn list_agents(
+        &self,
+        op_name: &str,
+        host: &str,
+        client: &rex_client::RexHostClient,
+        args: t::AgentsListArgs,
+        timeout: Option<Duration>,
+    ) -> Result<t::AgentList, ToolError> {
+        let explicit = args.session_id.is_some();
+        let sessions = match args.session_id {
+            Some(session) => vec![session],
+            None => {
+                self.readable_sessions(op_name, host, client, timeout)
+                    .await?
+            }
+        };
+        let mut blocks = Vec::new();
+        for session in sessions {
+            match agents::terminal_blocks(client, &session, timeout).await {
+                Ok(found) => blocks.extend(found.into_iter().map(|(b, l)| (session.clone(), b, l))),
+                // A session closed since it was listed simply has no agents.
+                Err(e) if !explicit && closed_meanwhile(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let may_read_commands = self.principal.policy.has_scope(rex_policy::Scope::RexFiles);
+        let include_all = args.include_all.unwrap_or(false);
+        let mut agents = Vec::new();
+        for (_, read) in agents::read_states(client, &blocks, timeout).await {
+            let mut agent = match read {
+                Ok(agent) => agent,
+                Err(e) if closed_meanwhile(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            if agent.state == t::AgentStatus::None && agent.app.is_none() && !include_all {
+                continue;
+            }
+            agents::add_resume(client, &mut agent, may_read_commands, timeout).await;
+            agents.push(agent);
+        }
+        Ok(t::AgentList { agents })
+    }
+
+    /// For a grant limited to session label prefixes: checks again that it may use these
+    /// sessions, since one may have been renamed out of its prefixes during a wait, before
+    /// their state is returned or input is sent. A rename doesn't change what an ownership or
+    /// unrestricted grant may use.
+    async fn recheck_sessions(
+        &self,
+        op_name: &str,
+        host: &str,
+        sessions: &[String],
+        timeout: Option<Duration>,
+    ) -> Result<(), ToolError> {
+        if self.principal.policy.sessions.prefixes().is_none() || self.waived(op_name) {
+            return Ok(());
+        }
+        let op = self
+            .catalog
+            .iter()
+            .find(|o| o.name == op_name)
+            .expect("dispatched operations are in the catalog");
+        let mut checked = std::collections::BTreeSet::new();
+        for sid in sessions {
+            if !checked.insert(sid.as_str()) {
+                continue;
+            }
+            let label = self.current_session_label(host, sid, timeout).await;
+            self.policy
+                .check(
+                    &self.principal,
+                    &ActionRequest {
+                        operation: op.name,
+                        required_scope: op.scope,
+                        is_mutation: op.is_mutation,
+                        host,
+                        session_id: Some(sid),
+                        session_label: label.as_deref(),
+                        block_id: None,
+                    },
+                )
+                .map_err(|e| ToolError::denied(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// `agents_start`: open a pane running the agent's program, then wait for its first status
+    /// report, or for its screen to settle without one.
+    async fn start_agent(
+        &self,
+        client: &rex_client::RexHostClient,
+        args: t::AgentsStartArgs,
+        timeout: Option<Duration>,
+    ) -> Result<t::AgentStarted, ToolError> {
+        if args.terminal.command.as_ref().is_none_or(Vec::is_empty) {
+            return Err(ToolError::invalid_input(
+                "rex_agents_start: `command` is required, such as [\"claude\"]",
+            ));
+        }
+        let session_id = args.session_id.to_string();
+        // Before the pane exists, so its first report can't slip past the wait.
+        client.control().ensure_attached(&session_id).await?;
+        let cursor = agents::cursor_now(client).await?;
+        let layout = args.terminal.layout(args.label.as_deref());
+        let focus = args.focus.unwrap_or(false);
+        let created = match &args.anchor_id {
+            None => {
+                let payload = json!({ "session_id": session_id, "layout": layout, "focus": focus });
+                client
+                    .call("session.new_window", Some(payload), timeout)
+                    .await?
+            }
+            Some(anchor) => {
+                let (direction, side) = args.placement.unwrap_or(t::Placement::Right).split();
+                let mut payload = json!({
+                    "session_id": session_id,
+                    "anchor_id": anchor,
+                    "direction": direction,
+                    "side": side,
+                    "layout": layout,
+                    "focus": focus,
+                });
+                if let Some(ratio) = args.ratio {
+                    payload["ratio"] = json!(if side == "after" { 1.0 - ratio } else { ratio });
+                }
+                client
+                    .call("session.new_split", Some(payload), timeout)
+                    .await?
+            }
+        };
+        let block_id = created["block_ids"][0]
+            .as_str()
+            .ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::RexInvalidResponse,
+                    "Rex created the pane but returned no block ID",
+                )
+            })?
+            .to_owned();
+        let window_id = created["window_id"].as_str().map(str::to_owned);
+        // From here the program is running: an error names its pane.
+        let in_pane = |e: ToolError| {
+            let message = format!("{} (the agent's pane is {block_id})", e.message);
+            ToolError::new(e.code, message).with("blockId", block_id.clone())
+        };
+        let wait = args
+            .timeout_ms
+            .unwrap_or(crate::schema::Millis(30_000))
+            .duration();
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut watch = agents::Watch::start(
+            client,
+            vec![session_id.clone()],
+            vec![(session_id.clone(), block_id.clone(), args.label.clone())],
+            None,
+            Some(cursor),
+            false,
+            timeout,
+        )
+        .await
+        .map_err(in_pane)?;
+        if watch.agents[&block_id].state == t::AgentStatus::None {
+            // Some programs, such as Codex at its folder trust question, report nothing until
+            // answered: stop waiting once the screen has been quiet for a while.
+            let settled = async {
+                tokio::time::sleep(START_QUIET).await;
+                let _ = client
+                    .wait_for_quiet(&session_id, &block_id, START_QUIET, wait)
+                    .await;
+            };
+            tokio::select! {
+                waited = watch.wait_until(client, deadline, timeout, |_, a| {
+                    a.state != t::AgentStatus::None
+                }) => { waited.map_err(in_pane)?; }
+                () = settled => {}
+            }
+        }
+        if watch.agents[&block_id].state == t::AgentStatus::None {
+            // Read again for the process name, which picks its profile before it reports.
+            watch
+                .reread(client, &block_id, timeout)
+                .await
+                .map_err(in_pane)?;
+        }
+        let mut agent = watch.agents.remove(&block_id).expect("watched");
+        let may_read_commands = self.principal.policy.has_scope(rex_policy::Scope::RexFiles);
+        agents::add_resume(client, &mut agent, may_read_commands, timeout).await;
+        Ok(t::AgentStarted { window_id, agent })
+    }
+
+    /// `agents_waitFor`.
+    async fn wait_for_agents(
+        &self,
+        op_name: &str,
+        host: &str,
+        client: &rex_client::RexHostClient,
+        args: t::AgentsWaitForArgs,
+        timeout: Option<Duration>,
+    ) -> Result<t::AgentWait, ToolError> {
+        if args.session_id.is_none() && args.block_ids.is_some() {
+            return Err(ToolError::invalid_input(
+                "rex_agents_waitFor: `blockIds` needs `sessionId`",
+            ));
+        }
+        let listed = match &args.session_id {
+            Some(session) => vec![session.clone()],
+            None => {
+                self.readable_sessions(op_name, host, client, timeout)
+                    .await?
+            }
+        };
+        // Attach and take the event position before listing panes, so a pane that starts and
+        // reports in between is still seen.
+        let mut sessions = Vec::new();
+        for session in listed {
+            match client.control().ensure_attached(&session).await {
+                Ok(()) => sessions.push(session),
+                Err(e) => {
+                    let e = ToolError::from(e);
+                    // Without `sessionId`, a session closed since it was listed has no agents.
+                    if !(args.session_id.is_none() && closed_meanwhile(&e)) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let start = agents::cursor_now(client).await?;
+        let (targets, adopt) = match (&args.session_id, args.block_ids) {
+            (Some(session), Some(ids)) => (
+                agent_targets(client, session, ids, "agents_waitFor", timeout).await?,
+                false,
+            ),
+            (Some(session), None) => {
+                let blocks = agents::terminal_blocks(client, session, timeout).await?;
+                let targets = blocks
+                    .into_iter()
+                    .map(|(b, l)| (session.clone(), b, l))
+                    .collect();
+                (targets, true)
+            }
+            (None, _) => {
+                let mut targets = Vec::new();
+                let mut open = Vec::new();
+                for session in sessions {
+                    match agents::terminal_blocks(client, &session, timeout).await {
+                        Ok(found) => {
+                            targets.extend(found.into_iter().map(|(b, l)| (session.clone(), b, l)));
+                            open.push(session);
+                        }
+                        Err(e) if closed_meanwhile(&e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                sessions = open;
+                (targets, true)
+            }
+        };
+        let deadline = tokio::time::Instant::now() + args.timeout_ms.duration();
+        let mut watch = agents::Watch::start(
+            client,
+            sessions,
+            targets,
+            args.after.as_deref(),
+            Some(start),
+            adopt,
+            timeout,
+        )
+        .await?;
+        let already = if args.after.is_none() {
+            watch.matching(&args.states)
+        } else {
+            watch.changed_into(&args.states)
+        };
+        let result = if !already.is_empty() {
+            t::AgentWait {
+                timed_out: false,
+                agents: watch.states_of(&already),
+                cursor: watch.cursor(),
+                gap: watch.gap,
+            }
+        } else {
+            let states = args.states;
+            let waited = watch
+                .wait_until(client, deadline, timeout, |_, a| states.contains(&a.state))
+                .await?;
+            match waited {
+                agents::Waited::Matched(blocks) => t::AgentWait {
+                    timed_out: false,
+                    agents: watch.states_of(&blocks),
+                    cursor: watch.cursor(),
+                    gap: watch.gap,
+                },
+                agents::Waited::TimedOut => t::AgentWait {
+                    timed_out: true,
+                    agents: Vec::new(),
+                    cursor: watch.cursor(),
+                    gap: watch.gap,
+                },
+            }
+        };
+        let sessions: Vec<String> = result.agents.iter().map(|a| a.session_id.clone()).collect();
+        self.recheck_sessions(op_name, host, &sessions, timeout)
+            .await?;
+        Ok(result)
+    }
+
+    /// `agents_act`.
+    async fn act_on_agent(
+        &self,
+        op_name: &str,
+        host: &str,
+        client: &rex_client::RexHostClient,
+        args: t::AgentsActArgs,
+        timeout: Option<Duration>,
+    ) -> Result<t::AgentActed, ToolError> {
+        if args.action.is_some() && args.keys.is_some() {
+            return Err(ToolError::invalid_input(
+                "rex_agents_act: pass `action` or `keys`, not both",
+            ));
+        }
+        let parse = |keys: &[String]| {
+            keys.iter()
+                .map(|k| crate::keys::parse(k))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ToolError::invalid_input(format!("rex_agents_act: {e}")))
+        };
+        let mut keys = parse(args.keys.as_deref().unwrap_or_default())?;
+        if args.paste.is_none() && keys.is_empty() && args.action.is_none() {
+            return Err(ToolError::invalid_input(
+                "rex_agents_act: pass `paste`, `action`, `keys`, or a combination",
+            ));
+        }
+        if keys.len() > MAX_KEYS {
+            return Err(ToolError::invalid_input(format!(
+                "rex_agents_act: `keys` takes at most {MAX_KEYS} keys"
+            )));
+        }
+        let session_id = args.target.session_id.to_string();
+        let target = agent_targets(
+            client,
+            &session_id,
+            vec![args.target.block_id.to_string()],
+            "agents_act",
+            timeout,
+        )
+        .await?;
+        // The pane's ID as Rex resolved it, which differs from what was passed for a label.
+        let (block_id, label) = (target[0].1.clone(), target[0].2.clone());
+        let deadline = tokio::time::Instant::now() + args.timeout_ms.duration();
+        let mut watch = Box::pin(agents::Watch::start(
+            client,
+            vec![session_id.clone()],
+            target,
+            None,
+            None,
+            false,
+            timeout,
+        ))
+        .await?;
+        if watch.agents[&block_id].state == t::AgentStatus::Exited {
+            return Err(ToolError::new(
+                ErrorCode::RexBlockClosed,
+                format!("{block_id} has exited; there is nothing to send input to"),
+            ));
+        }
+        let finish = args.finish;
+        let not_sent = |watch: &mut agents::Watch| t::AgentActed {
+            sent: false,
+            confirmed: false,
+            finished: finish.map(|_| false),
+            cursor: watch.cursor(),
+            agent: watch.agents.remove(&block_id).expect("watched"),
+        };
+
+        if let Some(when) = &args.when
+            && !when.contains(&watch.agents[&block_id].state)
+        {
+            let waited = Box::pin(watch.wait_until(client, deadline, timeout, |_, a| {
+                when.contains(&a.state) || a.state == t::AgentStatus::Exited
+            }))
+            .await?;
+            // An agent that quit has nothing to send input to, whatever `when` names.
+            if matches!(waited, agents::Waited::TimedOut)
+                || watch.agents[&block_id].state == t::AgentStatus::Exited
+            {
+                return Ok(not_sent(&mut watch));
+            }
+        }
+
+        // A program can report `blocked` before its prompt takes keys: let the screen settle
+        // first. The cap covers opening the data stream too.
+        let settle = args
+            .settle_ms
+            .map_or(AGENT_SETTLE, crate::schema::Millis::duration);
+        if !settle.is_zero() {
+            let cap =
+                (settle * 4).min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let quiet = client.wait_for_quiet(&session_id, &block_id, settle, cap);
+            let _ = tokio::time::timeout(cap, quiet).await;
+        }
+
+        // From here until the input is sent, nothing else types into the pane: check its state
+        // again, and start counting changes, with nothing in between. The prompt waited for can
+        // be gone by now, answered by someone else, or the agent can have quit.
+        let turn = client.input_turn(&session_id, &block_id).await;
+        self.recheck_sessions(op_name, host, std::slice::from_ref(&session_id), timeout)
+            .await?;
+        watch = Box::pin(agents::Watch::start(
+            client,
+            vec![session_id.clone()],
+            vec![(session_id.clone(), block_id.clone(), label)],
+            None,
+            None,
+            false,
+            timeout,
+        ))
+        .await?;
+        let before = watch.agents[&block_id].clone();
+        if before.state == t::AgentStatus::Exited
+            || args
+                .when
+                .as_ref()
+                .is_some_and(|when| !when.contains(&before.state))
+        {
+            return Ok(not_sent(&mut watch));
+        }
+        if let Some(action) = &args.action {
+            keys = parse(&agents::action_keys(&before, action)?)?;
+        }
+        let clear = if args.clear_input.unwrap_or(false) {
+            parse(&agents::action_keys(&before, "clear")?)?
+        } else {
+            Vec::new()
+        };
+        let steps = agents::input_steps(
+            &clear,
+            args.paste.as_deref(),
+            args.submit.unwrap_or(true),
+            &keys,
+        );
+        client
+            .send_input_in_turn(turn, &session_id, &block_id, steps, timeout)
+            .await?;
+
+        let finished_states = agents::finished_states(&before);
+        let stops = [
+            t::AgentStatus::Blocked,
+            t::AgentStatus::Error,
+            t::AgentStatus::Exited,
+        ];
+        let before_key = agents::seen_key(&before);
+        let expect = args.expect.clone();
+        // A program that hasn't reported yet can still confirm with its first report, if it is
+        // a known agent (Codex reports nothing at its trust question); a plain terminal can't.
+        let can_confirm = before.state != t::AgentStatus::None
+            || expect.is_some()
+            || before.reported
+            || agents::profile_for(before.app.as_deref(), before.process.as_deref()).is_some();
+        // Input an agent accepts changes its state within moments, unless it was busy, or the
+        // caller named a state to wait for that it isn't in yet.
+        let bounded = before.state != t::AgentStatus::Working
+            && expect
+                .as_ref()
+                .is_none_or(|states| states.contains(&before.state));
+        let confirm_by = if bounded {
+            deadline.min(tokio::time::Instant::now() + CONFIRM_WINDOW)
+        } else {
+            deadline
+        };
+        // A change counts, including a second prompt right after the first. Without `expect`
+        // any change confirms; with it, a change into one of its states does, and stopping at
+        // blocked, error or exited ends the wait unconfirmed.
+        let confirmed = if can_confirm {
+            // Once it has moved, coming back to where it was counts too: done, working, done
+            // is a whole new turn.
+            let mut moved = false;
+            let waited = Box::pin(watch.wait_until(client, confirm_by, timeout, |_, a| {
+                moved |= agents::seen_key(a) != before_key;
+                moved
+                    && expect
+                        .as_ref()
+                        .is_none_or(|s| s.contains(&a.state) || stops.contains(&a.state))
+            }))
+            .await?;
+            let now = watch.agents[&block_id].state;
+            let matched = matches!(waited, agents::Waited::Matched(_));
+            matched && expect.as_ref().is_none_or(|s| s.contains(&now))
+        } else {
+            false
+        };
+        // Waits only wake on a change, so once the input is confirmed, a finished state is this
+        // turn's: the agent left the state the input found it in. That holds for OpenCode too,
+        // which finishes on idle, where it also starts.
+        let finished = match args.finish {
+            Some(true) if confirmed => {
+                let now = watch.agents[&block_id].state;
+                if stops.contains(&now) && !finished_states.contains(&now) {
+                    Some(false)
+                } else if finished_states.contains(&now) {
+                    Some(true)
+                } else {
+                    let waited = Box::pin(watch.wait_until(client, deadline, timeout, |_, a| {
+                        stops.contains(&a.state) || finished_states.contains(&a.state)
+                    }))
+                    .await?;
+                    let end = watch.agents[&block_id].state;
+                    Some(
+                        matches!(waited, agents::Waited::Matched(_))
+                            && finished_states.contains(&end),
+                    )
+                }
+            }
+            Some(true) => Some(false),
+            _ => None,
+        };
+        self.recheck_sessions(op_name, host, std::slice::from_ref(&session_id), timeout)
+            .await?;
+        Ok(t::AgentActed {
+            sent: true,
+            confirmed,
+            finished,
+            cursor: watch.cursor(),
+            agent: watch.agents.remove(&block_id).expect("watched"),
+        })
+    }
+
     async fn dispatch_composed(
         &self,
         name: &str,
@@ -1384,6 +1978,27 @@ impl RexDispatcher {
                 let args = parse_input::<t::TerminalsRun>(obj)?;
                 emit::<t::TerminalsRun>(self.run_command(host, client, args, timeout).await?)
             }
+            // Boxed: the agents handlers are large futures, and inlining them all into this
+            // match would make every dispatch future large enough to overflow a stack.
+            t::AgentsList::NAME => {
+                let args = parse_input::<t::AgentsList>(obj)?;
+                let listed = Box::pin(self.list_agents(name, host, client, args, timeout));
+                emit::<t::AgentsList>(listed.await?)
+            }
+            t::AgentsStart::NAME => {
+                let args = parse_input::<t::AgentsStart>(obj)?;
+                emit::<t::AgentsStart>(Box::pin(self.start_agent(client, args, timeout)).await?)
+            }
+            t::AgentsWaitFor::NAME => {
+                let args = parse_input::<t::AgentsWaitFor>(obj)?;
+                let waited = Box::pin(self.wait_for_agents(name, host, client, args, timeout));
+                emit::<t::AgentsWaitFor>(waited.await?)
+            }
+            t::AgentsAct::NAME => {
+                let args = parse_input::<t::AgentsAct>(obj)?;
+                let acted = Box::pin(self.act_on_agent(name, host, client, args, timeout));
+                emit::<t::AgentsAct>(acted.await?)
+            }
             t::TerminalsMark::NAME => {
                 let args = parse_input::<t::TerminalsMark>(obj)?;
                 let b = &args.target;
@@ -1505,11 +2120,15 @@ impl RexDispatcher {
                         cursor,
                         gap,
                     } => {
-                        let copied = event
-                            .view()
-                            .is_some_and(|v| COPIED_TEXT_EVENTS.contains(&v.name));
-                        if copied && !may_read_copies {
-                            withhold_copied_text(&mut event.payload);
+                        let name = event.view().map(|v| v.name.to_owned());
+                        let name = name.as_deref().unwrap_or("");
+                        if !may_read_copies {
+                            if COPIED_TEXT_EVENTS.contains(&name) {
+                                withhold_copied_text(&mut event.payload);
+                            }
+                            if RESUME_COMMAND_EVENTS.contains(&name) {
+                                withhold_resume_commands(&mut event.payload);
+                            }
                         }
                         t::EventWait::Arrived(t::EventArrived {
                             timed_out: Bool,
@@ -1625,6 +2244,69 @@ fn contains_command(value: &Value) -> bool {
     }
 }
 
+/// The panes to watch in a session: each given as a block ID, a label or the end of an ID. A
+/// full ID that is no longer a pane stays, and reads as exited.
+async fn agent_targets(
+    client: &rex_client::RexHostClient,
+    session_id: &str,
+    ids: Vec<String>,
+    tool: &str,
+    timeout: Option<Duration>,
+) -> Result<Vec<(String, String, Option<String>)>, ToolError> {
+    if ids.is_empty() {
+        return Err(ToolError::invalid_input(format!(
+            "rex_{tool}: `blockIds` needs at least one block"
+        )));
+    }
+    let blocks = agents::terminal_blocks(client, session_id, timeout).await?;
+    let mut targets = Vec::new();
+    for id in ids {
+        let id = if id.starts_with("block:") {
+            id
+        } else {
+            let found = client
+                .call(
+                    "target.resolve",
+                    Some(json!({ "kinds": ["block"], "queries": [id],
+                                 "scope": { "session": session_id } })),
+                    timeout,
+                )
+                .await?;
+            let result = &found["results"][0];
+            match result["status"].as_str() {
+                Some("resolved") => result["target"]["block_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                Some("ambiguous") => {
+                    let candidates = result["candidates"].as_array().cloned().unwrap_or_default();
+                    return Err(ToolError::invalid_input(format!(
+                        "rex_{tool}: `{id}` matches several blocks; pass one of their IDs: {}",
+                        describe_candidates(&candidates, "block_id")
+                    )));
+                }
+                _ => {
+                    return Err(ToolError::new(
+                        ErrorCode::RexNotFound,
+                        format!("no block in session {session_id} matches `{id}`"),
+                    ));
+                }
+            }
+        };
+        let found = blocks.iter().find(|(b, _)| *b == id);
+        // A pane that is gone stays, and reads as exited; one in another session is refused.
+        if found.is_none() && client.session_for_block(&id).await?.is_some() {
+            return Err(ToolError::new(
+                ErrorCode::RexNotFound,
+                format!("{id} is not a terminal in session {session_id}"),
+            ));
+        }
+        let label = found.and_then(|(_, l)| l.clone());
+        targets.push((session_id.to_owned(), id, label));
+    }
+    Ok(targets)
+}
+
 /// How many of the last non-blank lines of a screen count as a TUI's input area, where
 /// `trim_screen` drops borders.
 const INPUT_AREA_LINES: usize = 6;
@@ -1698,8 +2380,48 @@ impl Drop for RunPaneGuard {
         });
     }
 }
+
+/// How long `agents_act` waits for input to change an agent's state, when it wasn't busy,
+/// before saying it wasn't confirmed.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+/// How long `agents_act` waits for a quiet screen before sending, unless told otherwise.
+const AGENT_SETTLE: Duration = Duration::from_millis(300);
+/// How long a just-started agent's screen must be quiet before `agents_start` stops waiting for
+/// its first report.
+const START_QUIET: Duration = Duration::from_secs(3);
+
+/// A pane or session that closed between being listed and being read: skipped by the calls
+/// that look at many, rather than failing them.
+fn closed_meanwhile(e: &ToolError) -> bool {
+    e.is(ErrorCode::RexNotFound)
+        || e.is(ErrorCode::RexBlockClosed)
+        || e.is(ErrorCode::RexSessionNotFound)
+}
+
 /// Rex events that carry text a program copied, or the user selected, in a terminal.
 pub(crate) const COPIED_TEXT_EVENTS: [&str; 2] = ["clipboard_written", "selection_copied"];
+
+/// Rex events that carry a command a program reported for resuming it, which can hold a secret
+/// such as a token passed as a flag.
+pub(crate) const RESUME_COMMAND_EVENTS: [&str; 1] = ["program_resume_changed"];
+
+/// Removes resume commands from a `program_resume_changed` event, however Rex nests it, for
+/// grants without `rex:files`. The rest of each record stays.
+fn withhold_resume_commands(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            if obj.remove("command").is_some() {
+                obj.insert(
+                    "command_withheld".into(),
+                    json!("reading resume commands needs rex:files"),
+                );
+            }
+            obj.values_mut().for_each(withhold_resume_commands);
+        }
+        Value::Array(items) => items.iter_mut().for_each(withhold_resume_commands),
+        _ => {}
+    }
+}
 
 /// Removes the text from a clipboard or selection event, however Rex nests it, for grants
 /// without `rex:files`: copies can hold secrets, so reading them needs the scope that reading
@@ -1866,5 +2588,30 @@ mod tests {
                 "  status"
             ]
         );
+    }
+
+    #[test]
+    fn resume_commands_are_withheld_however_deeply_rex_nests_them() {
+        let mut event = json!({
+            "type": "session_event",
+            "payload": { "session_id": "session:s", "event": { "type": "block_event", "payload": {
+                "block_id": "block:a", "name": "program_resume_changed",
+                "payload": { "records": [
+                    { "program": "claude", "command": ["claude", "--token", "s3cret"], "cwd": "/w" },
+                ] },
+            } } },
+        });
+        withhold_resume_commands(&mut event);
+        let text = event.to_string();
+        assert!(!text.contains("s3cret"), "{text}");
+        let record = event
+            .pointer("/payload/event/payload/payload/records/0")
+            .unwrap();
+        assert_eq!(
+            record["command_withheld"],
+            "reading resume commands needs rex:files"
+        );
+        assert_eq!(record["program"], "claude");
+        assert_eq!(record["cwd"], "/w");
     }
 }

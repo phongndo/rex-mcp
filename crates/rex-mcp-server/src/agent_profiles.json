@@ -1,0 +1,51 @@
+{
+  "claude-code": {
+    "names": ["claude"],
+    "actions": {
+      "approve": {
+        "keys": ["enter"],
+        "notWhenMsg": "trust this folder",
+        "instead": "this is the folder trust question, where enter picks \"No, exit\": use action trust"
+      },
+      "trust": { "keys": ["down", "enter"] },
+      "interrupt": { "keys": ["esc"] },
+      "clear": { "keys": ["ctrl+u"] }
+    },
+    "finished": ["done"]
+  },
+  "codex": {
+    "names": ["codex"],
+    "actions": {
+      "trust": { "keys": ["enter"] },
+      "interrupt": { "keys": ["esc"] },
+      "clear": { "keys": ["ctrl+u"] }
+    },
+    "finished": ["done"]
+  },
+  "opencode": {
+    "names": ["opencode"],
+    "actions": {
+      "interrupt": { "keys": ["esc"] },
+      "clear": { "keys": ["ctrl+u"] }
+    },
+    "finished": ["done", "idle"]
+  },
+  "pi": {
+    "names": ["pi"],
+    "actions": {
+      "interrupt": { "keys": ["esc"] },
+      "clear": { "keys": ["ctrl+u"] }
+    },
+    "finished": ["done"]
+  },
+  "fx": {
+    "names": ["fx"],
+    "actions": {
+      "approve": { "keys": ["enter"] },
+      "deny": { "keys": ["esc"] },
+      "interrupt": { "keys": ["ctrl+c"] },
+      "clear": { "keys": ["ctrl+u"] }
+    },
+    "finished": ["done"]
+  }
+}

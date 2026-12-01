@@ -179,6 +179,73 @@ Floating layers are identified by `layerId`, which `sessions_view` lists under e
 
 `terminals_clipboardRead` needs `rex:files`, like reading a file, because copies can hold secrets. For the same reason, a grant without `rex:files` gets `clipboard_written` and `selection_copied` events from `events_waitFor` without their `text`, replaced by `text_withheld`. Its webhooks don't receive those events at all.
 
+## Agents
+
+An agent is a pane whose program reports what it is doing with OSC 7501, the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status): `idle`, `working`, `done`, `blocked` (waiting for the user, with a `kind` such as `permission` and a `msg`) or `error`. Claude Code, Codex, OpenCode, Pi, fx and Antigravity all report it. rex-mcp adds two states of its own: `none` when the program has reported nothing, and `exited` when it exited, quit back to its shell, or its pane closed.
+
+The agents tools read those reports, so you don't have to read the screen. What differs between programs, such as which keys approve a prompt, comes from [profiles](#agent-profiles), not from code.
+
+| Operation | Does |
+|---|---|
+| `agents_start` | Opens the agent's program in a new window (or beside `anchorId`) and waits for its first report, or for its screen to settle without one. A question it asks at startup, such as Claude Code's folder trust question, comes back as `blocked`. |
+| `agents_act` | Sends input and confirms it took effect: waits for a state (`when`), clears the input line, pastes a prompt and presses Enter, and/or does a named `action` or presses `keys`, then waits for the status to change (`expect`). With `finish`, it also waits for the turn to end. |
+| `agents_waitFor` | Returns the agents in one of `states`, waiting for the first to get there, and a `cursor`. |
+| `agents_list` | Lists the agents of a session, or of every session the grant may read. |
+| `terminals_resumeRecords` | The commands programs reported with OSC 7577 to resume them, such as `claude --resume <id>`. |
+
+```ts
+const { sessionId } = here;
+const a = await tools.rex_agents_start({ sessionId, cwd: "/work/task-1", command: ["claude"], label: "task-1" });
+if (a.agent.state === "blocked" && a.agent.actions.includes("trust")) {
+  await tools.rex_agents_act({ sessionId, blockId: "task-1", action: "trust", timeoutMs: 30000 });
+}
+await tools.rex_agents_act({ sessionId, blockId: "task-1", paste: "Fix the failing test.",
+  when: ["idle", "done"], expect: ["working"], timeoutMs: 60000 });
+let after;
+for (;;) {
+  const w = await tools.rex_agents_waitFor({ sessionId, states: ["blocked", "done", "exited"], after, timeoutMs: 600000 });
+  after = w.cursor;
+  for (const agent of w.agents) {
+    if (agent.state === "blocked" && agent.kind === "permission") {
+      // agent.msg says what it asks, such as "approve Bash: git commit …".
+      await tools.rex_agents_act({ sessionId, blockId: agent.blockId, action: "approve", when: ["blocked"], timeoutMs: 30000 });
+    }
+  }
+  if (w.agents.some(x => x.state === "done")) break;
+}
+const { lines } = await tools.rex_terminals_readTail({ sessionId, blockId: "task-1", trim: true, maxBytes: 16384 });
+```
+
+- **Act, then confirm.** Sending a prompt, approving, denying and interrupting are all `agents_act` with different input. Named actions (`approve`, `deny`, `interrupt`, `trust`, `clear`) use the keys the agent's profile gives, and each agent lists its own in `actions`; `keys` sends any others. `clearInput` empties the input line first, so text left there isn't sent with the prompt. The result says whether the input was `sent` and `confirmed`.
+  - **Sending.** Input waits for the screen to be quiet for `settleMs` (300 ms by default), since a program can report `blocked` before its prompt takes keys. Then, holding the pane's input turn, it looks at the agent again: if the prompt it waited for is gone (answered by someone else) or the agent quit, nothing is sent and `sent` is false. A paste goes in as a real paste, so a TUI takes it whole, and Enter follows once it settles. Input to one pane never interleaves with other input to it, from `agents_act`, `terminals_sendKeys`, `terminals_write`, `terminals_writeLine` or `blocks_sendEvent`, and once sending starts it finishes even if the call is cancelled.
+  - **Confirming.** Any change of state confirms the input, including a second permission prompt right after the first, and an agent that goes back to where it was (done, working, done). With `expect`, the change has to end in one of its states, and stopping at `blocked`, `error` or `exited` instead ends the wait unconfirmed. An agent that wasn't `working` must change within 15 seconds, or `confirmed` is false and the call returns: the input probably wasn't taken, so look at the screen before sending it again. So does an `expect` state the agent is already in, which nothing can confirm. A known agent that hasn't reported a status yet, such as Codex at its trust question, gets the same 15 seconds for its first report; a plain terminal returns `confirmed: false` at once.
+- **Whole turns.** `finish: true` waits until the agent finishes the turn the input started: `done`, or the states its profile names (OpenCode goes back to `idle`). It stops early at `blocked`, `error` or `exited`, with `finished: false`, so a permission prompt never waits out the timeout.
+- **Waiting.** Without `after`, `agents_waitFor` returns every watched agent already in one of `states`. With the `cursor` of an earlier result as `after`, it returns only agents whose state changed since (a cursor from `agents_act` knows only that agent, so pass one from `agents_waitFor` when watching several), including between the calls, even if it ended where it started (a whole turn from done to done): the events since the cursor are replayed. A program reporting the same state again doesn't wake it, but a second permission prompt does. Without `sessionId` it watches every session the grant may read. `blockIds` takes block IDs, labels or ID ends; without it, the wait watches every pane that reports a status, including ones that start during the wait; a plain terminal whose program exits isn't one. A pane that moves to another session stops being watched in this one. `gap: true` means changes may have been missed, and the result comes from a fresh look. `previousState` shows the change: `working` then `idle` without `done` usually means it was interrupted.
+- **Exits.** An agent whose program exits, quits back to the shell it was started from, or whose pane closes becomes `exited`, with `exitCode` when Rex knows it. Another program taking the foreground, such as an editor the agent opens, isn't an exit, even though the agent's status goes away meanwhile. A pane kept open after its program exits reads as `exited`, with its exit code. A pane that is gone reads as `exited` once. A program that clears its status as it quits, as Claude Code does, reads as `exited` only to a wait that sees it go; a later look shows `none`.
+- **Results.** Read the reply from the screen with `terminals_readTail` and `trim: true`, which removes trailing spaces and runs of blank lines, and in the last few lines the borders and empty prompt of the input box, the same way for every program. Box-drawing higher up, such as a table in the reply, stays. Read it after the turn finishes; `truncated: true` says there was more than `maxBytes`. A full-screen program keeps only what fits on its screen, so a reply that scrolled away inside it can't be read back; ask such an agent to write long output to a file. rex-mcp doesn't read programs' own transcript files, whose locations and formats change between versions; for the full conversation, open the session with its `resume` command.
+- **Resuming.** `resume` is the command the agent reported for resuming its session, such as `claude --resume <id>` with its directory: the record Rex would resume, or else the agent's own newest report. `trusted` says whether Rex would run it without asking. It can hold a secret, so it needs `rex:files`; other grants get `resumeWithheld`. Older Rex servers, such as 0.1.0-preview.21, have no resume records.
+- **Scope.** Each call works on one host. Labels in `blockIds` are resolved to IDs before the call is checked, like `blockId`. For a grant limited to session label prefixes, a session renamed out of them during a wait ends the call with `PolicyDenied`, before any state is returned or input sent.
+
+### Agent profiles
+
+A profile, keyed by the `app` a program reports (or its process name before it reports), gives the keys for its named actions and the states that end a turn. Profiles are data about other programs' keys, so they stay small: rex-mcp ships only keys that were tried, adds no other kinds of program knowledge, and would rather Rex's status protocol carried how to answer a prompt. rex-mcp ships profiles for Claude Code, Codex, OpenCode, Pi and fx, with only keys that were tried. `clear` is `ctrl+u` everywhere. Add or replace profiles in `~/.config/rex-mcp/agents.json` (or `$XDG_CONFIG_HOME/rex-mcp/agents.json`, or the file `$REX_MCP_AGENT_PROFILES` names); one for a program replaces the built-in one:
+
+```json
+{
+  "my-agent": {
+    "names": ["my-agent"],
+    "actions": {
+      "approve": { "keys": ["y"] },
+      "deny": { "keys": ["n"] },
+      "interrupt": { "keys": ["ctrl+c"] }
+    },
+    "finished": ["done", "idle"]
+  }
+}
+```
+
+An action can refuse a prompt it would answer wrongly: Claude Code's `approve` has `"notWhenMsg": "trust this folder"`, since Enter on that question picks "No, exit".
+
 ## Following a terminal
 
 `terminals_follow` returns the complete lines a terminal printed since a cursor. Call it without `cursor` to get a starting point. Then pass back the returned `cursor` with `timeoutMs` to wait for more.

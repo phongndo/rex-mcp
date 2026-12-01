@@ -772,6 +772,184 @@ async fn an_event_between_two_waits_is_not_lost() {
     .await;
 }
 
+/// The agents tools drive a program that reports its status with OSC 7501, here a stand-in for
+/// a coding agent: start it, send prompts, approve its permission prompt, wait on two of them
+/// with a cursor, and see it exit.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn agents_tools_drive_a_program_that_reports_its_status() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, _| async move {
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_agent.sh");
+        let call = |name: &'static str, args: Value| {
+            let live = live.clone();
+            // Boxed: each call is a large future, and this test makes many of them.
+            Box::pin(async move { live.full.dispatch(name, args).await.unwrap_or_else(|e| panic!("{name}: {e}")) })
+        };
+        let started = call(
+            "agents_start",
+            json!({ "sessionId": session, "command": ["sh", fake], "label": "agent-a" }),
+        )
+        .await;
+        assert_eq!(started["agent"]["state"], "idle", "{started}");
+        assert_eq!(started["agent"]["app"], "fake-agent");
+        let a = started["agent"]["blockId"].as_str().unwrap().to_owned();
+
+        // A cursor this process didn't hand out means events may have been missed: the wait
+        // says so and answers from a fresh look at every agent instead.
+        let stale = call(
+            "agents_waitFor",
+            json!({ "sessionId": session, "blockIds": [a], "states": ["idle"],
+                    "after": "0123abcd:1", "timeoutMs": 2000 }),
+        )
+        .await;
+        assert_eq!(stale["gap"], true, "{stale}");
+        assert_eq!(stale["agents"][0]["blockId"], a.as_str(), "{stale}");
+
+        // A prompt is pasted, submitted, and confirmed by the status that follows.
+        let acted = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "hello there",
+                    "when": ["idle", "done"], "expect": ["done"], "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!((acted["sent"].as_bool(), acted["confirmed"].as_bool()), (Some(true), Some(true)), "{acted}");
+
+        // A permission prompt shows as blocked, with what it waits for.
+        let asked = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "please ask first",
+                    "when": ["idle", "done"], "expect": ["blocked"], "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(asked["agent"]["kind"], "permission", "{asked}");
+        assert_eq!(asked["agent"]["msg"], "approve: rm -rf build");
+        let waited = call(
+            "agents_waitFor",
+            json!({ "sessionId": session, "states": ["blocked"], "timeoutMs": 5000 }),
+        )
+        .await;
+        assert_eq!(waited["agents"][0]["blockId"], a.as_str(), "{waited}");
+        let approved = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "keys": ["enter"],
+                    "when": ["blocked"], "expect": ["done"], "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(approved["confirmed"], true, "{approved}");
+
+        // Approving one prompt that leads straight to another is still a confirmed change.
+        call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "do it twice",
+                    "when": ["idle", "done"], "expect": ["blocked"], "timeoutMs": 10000 }),
+        )
+        .await;
+        let first = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "keys": ["enter"],
+                    "when": ["blocked"], "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(first["confirmed"], true, "{first}");
+        assert_eq!(first["agent"]["msg"], "approve: rm -rf dist", "{first}");
+        call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "keys": ["enter"],
+                    "when": ["blocked"], "expect": ["done"], "timeoutMs": 10000 }),
+        )
+        .await;
+
+        // A whole turn between two waits (done, working, done) still counts as a change.
+        let done = call(
+            "agents_waitFor",
+            json!({ "sessionId": session, "blockIds": [a], "states": ["done"], "timeoutMs": 2000 }),
+        )
+        .await;
+        assert_eq!(done["agents"][0]["state"], "done", "{done}");
+        let more = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "one more",
+                    "expect": ["done"], "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(more["confirmed"], true, "{more}");
+        let again = call(
+            "agents_waitFor",
+            json!({ "sessionId": session, "blockIds": [a], "states": ["done"],
+                    "after": done["cursor"], "timeoutMs": 3000 }),
+        )
+        .await;
+        assert_eq!(again["timedOut"], false, "the finished turn was missed: {again}");
+
+        // Two agents: a fresh wait returns every one already done, and a wait after its cursor
+        // only the next to finish.
+        let second = call(
+            "agents_start",
+            json!({ "sessionId": session, "command": ["sh", fake], "label": "agent-b" }),
+        )
+        .await;
+        let b = second["agent"]["blockId"].as_str().unwrap().to_owned();
+        let now = call(
+            "agents_waitFor",
+            json!({ "sessionId": session, "blockIds": [a, b], "states": ["done"], "timeoutMs": 1000 }),
+        )
+        .await;
+        assert_eq!(now["agents"].as_array().unwrap().len(), 1, "{now}");
+        call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": b, "paste": "second", "expect": ["working"], "timeoutMs": 5000 }),
+        )
+        .await;
+        let next = call(
+            "agents_waitFor",
+            json!({ "sessionId": session, "blockIds": [a, b], "states": ["done"],
+                    "after": now["cursor"], "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(next["agents"][0]["blockId"], b.as_str(), "{next}");
+
+        let listed = call("agents_list", json!({ "sessionId": session })).await;
+        assert_eq!(listed["agents"].as_array().unwrap().len(), 2, "{listed}");
+
+        // The reply is the end of its screen.
+        let reply = call(
+            "terminals_readTail",
+            json!({ "sessionId": session, "blockId": b, "trim": true }),
+        )
+        .await;
+        assert!(reply.to_string().contains("REPLY: second"), "{reply}");
+
+        // A prompt can wait for the whole turn; `clear` works without a profile.
+        let turn = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": b, "paste": "third", "clearInput": true,
+                    "finish": true, "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(turn["finished"], true, "{turn}");
+
+        // Exiting is a state too, and a wait on a quiet agent times out as a result.
+        let exited = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": b, "paste": "/exit", "expect": ["exited"], "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(exited["agent"]["state"], "exited", "{exited}");
+        let quiet = call(
+            "agents_waitFor",
+            json!({ "sessionId": session, "blockIds": [a], "states": ["exited"], "timeoutMs": 300 }),
+        )
+        .await;
+        assert_eq!(quiet["timedOut"], true);
+
+        // A sandboxed grant sees none of another grant's agents.
+        let theirs = live.sandboxed.dispatch("agents_list", json!({})).await.unwrap();
+        assert_eq!(theirs["agents"], json!([]));
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
 async fn a_dropped_run_still_closes_its_pane_once_the_program_exits() {
@@ -805,6 +983,78 @@ async fn a_dropped_run_still_closes_its_pane_once_the_program_exits() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the dropped run's pane was never closed");
+    })
+    .await;
+}
+
+/// Input an agent never takes (a paste into a TUI that wasn't ready) comes back unconfirmed
+/// within seconds, not after the whole timeout.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn input_an_agent_never_takes_is_reported_unconfirmed_without_waiting_out_the_timeout() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, _| async move {
+        // Reports idle once, then ignores everything.
+        let deaf = r"printf '\033]7501;state=idle:app=deaf-agent\033\\'; exec sleep 120";
+        let started = live
+            .full
+            .dispatch(
+                "agents_start",
+                json!({ "sessionId": session, "command": ["sh", "-c", deaf] }),
+            )
+            .await
+            .expect("start");
+        assert_eq!(started["agent"]["state"], "idle", "{started}");
+        let block = started["agent"]["blockId"].as_str().unwrap().to_owned();
+        let begun = std::time::Instant::now();
+        let acted = live
+            .full
+            .dispatch(
+                "agents_act",
+                json!({ "sessionId": session, "blockId": block, "paste": "hello",
+                        "finish": true, "timeoutMs": 120000 }),
+            )
+            .await
+            .expect("act");
+        let took = begun.elapsed();
+        assert_eq!(
+            (&acted["sent"], &acted["confirmed"], &acted["finished"]),
+            (&json!(true), &json!(false), &json!(false)),
+            "{acted}"
+        );
+        assert!(
+            took > Duration::from_secs(14) && took < Duration::from_secs(30),
+            "{took:?}"
+        );
+    })
+    .await;
+}
+
+/// A plain terminal that exits isn't an agent: a session-wide wait for agents to exit
+/// ignores it.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_plain_terminal_exiting_is_not_an_agent_exiting() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, _| async move {
+        let wait = live.full.dispatch(
+            "agents_waitFor",
+            json!({ "sessionId": session, "states": ["exited"], "timeoutMs": 4000 }),
+        );
+        let run = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            live.full
+                .dispatch(
+                    "terminals_run",
+                    json!({ "sessionId": session, "script": "sleep 0.5", "newWindow": true,
+                            "keepOpen": true, "timeoutMs": 10000 }),
+                )
+                .await
+        };
+        let (waited, ran) = tokio::join!(wait, run);
+        assert_eq!(ran.expect("run")["exitCode"], 0);
+        let waited = waited.expect("wait");
+        assert_eq!(waited["timedOut"], true, "{waited}");
     })
     .await;
 }

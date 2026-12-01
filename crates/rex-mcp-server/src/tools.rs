@@ -1433,6 +1433,223 @@ pub struct Unsubscribed {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Agents: programs that report their status with OSC 7501
+// ---------------------------------------------------------------------------------------------
+
+/// An agent's state, as its program reports it; none if it reports nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatus {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+    None,
+    Exited,
+}
+
+/// The command that resumes an agent's session, such as ["claude", "--resume", "<id>"], and
+/// the directory it runs in, as its program reported them with OSC 7577.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResume {
+    pub program: Option<String>,
+    pub command: Vec<String>,
+    pub cwd: Option<String>,
+    /// Rex would run it without asking.
+    pub trusted: bool,
+}
+
+/// A pane whose program reports its status, and that status.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentState {
+    pub session_id: String,
+    pub block_id: String,
+    pub label: Option<String>,
+    pub state: AgentStatus,
+    /// The state before: `working` then `idle` usually means interrupted.
+    pub previous_state: Option<AgentStatus>,
+    /// With `blocked`: permission, question or auth.
+    pub kind: Option<String>,
+    /// A line from the program.
+    pub msg: Option<String>,
+    /// The program's name for itself.
+    pub app: Option<String>,
+    pub progress: Option<u64>,
+    pub updated_at: Option<String>,
+    pub exit_code: Option<i64>,
+    /// Named actions for rex_agents_act.
+    pub actions: Vec<String>,
+    /// Its tasks.
+    pub tasks: Vec<AgentTask>,
+    /// How to resume its session. Needs rex:files.
+    pub resume: Option<AgentResume>,
+    pub resume_withheld: Option<String>,
+    /// The process that last reported its status, to tell when it quits back to a shell.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub owner_pid: Option<i64>,
+    /// The terminal's foreground process name, which identifies a program before it reports.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub process: Option<String>,
+    /// Its program has reported a status at some point, which makes the pane an agent rather
+    /// than a terminal whose program merely exited.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub reported: bool,
+}
+
+/// A task an agent reports as a child record, such as a subagent.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTask {
+    pub id: String,
+    pub state: AgentStatus,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsListArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID. Without it, every
+    /// session the grant may read.
+    pub session_id: Option<String>,
+    /// Also list panes whose program reports no status (state `none`).
+    pub include_all: Option<bool>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentList {
+    pub agents: Vec<AgentState>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsStartArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// The agent's program and how its terminal starts. `command` is required, such as
+    /// ["claude", "--model", "sonnet"].
+    #[serde(flatten)]
+    pub terminal: TerminalOptions,
+    /// The pane's label, which later calls can use instead of its ID.
+    pub label: Option<String>,
+    /// Open the agent beside this block instead of in a new window.
+    pub anchor_id: Option<String>,
+    /// Where to put the pane beside `anchorId`. Defaults to right.
+    pub placement: Option<Placement>,
+    /// Fraction of the split the new pane gets, between 0 and 1. Only with `anchorId`.
+    pub ratio: Option<f64>,
+    /// Focus the new pane. Defaults to false.
+    pub focus: Option<bool>,
+    /// How long to wait for the program's first status report, in milliseconds (default 30000,
+    /// at most 600000). A program that reports nothing is still started: its state is `none`.
+    pub timeout_ms: Option<Millis>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStarted {
+    /// The new pane's window, when it opened in a new window.
+    pub window_id: Option<String>,
+    pub agent: AgentState,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsWaitForArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID. Without it, every
+    /// session on the host the grant may read.
+    pub session_id: Option<String>,
+    /// The agents to watch: block IDs, labels or ID ends, in `sessionId`. Defaults to every
+    /// pane that reports a status, including ones that start reporting during the wait.
+    pub block_ids: Option<Vec<String>>,
+    /// The states to wait for, such as ["blocked", "done", "exited"].
+    #[schemars(length(min = 1))]
+    pub states: Vec<AgentStatus>,
+    /// The `cursor` from an earlier result: wait only for agents whose state changed since it,
+    /// including between the calls. Without it, agents already in one of `states` return at once.
+    pub after: Option<String>,
+    /// How long to wait, in milliseconds (at most 600000).
+    pub timeout_ms: Millis,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentWait {
+    /// True when no watched agent reached one of `states` in time.
+    pub timed_out: bool,
+    /// Every watched agent in one of `states`: all of them that already were, or the one whose
+    /// change arrived. Empty when it timed out.
+    pub agents: Vec<AgentState>,
+    /// Pass back as `after` to wait for the next change without missing any.
+    pub cursor: String,
+    /// True when some changes may have been missed. The result then comes from a fresh look
+    /// at every watched agent.
+    pub gap: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsActArgs {
+    #[serde(flatten)]
+    pub target: BlockTarget,
+    /// A named action from the agent's `actions`, such as approve or interrupt, instead of
+    /// `keys`.
+    pub action: Option<String>,
+    /// Empty the input line before pasting.
+    pub clear_input: Option<bool>,
+    /// Text to paste, such as a prompt, sent as a real paste.
+    pub paste: Option<String>,
+    /// Press Enter after `paste`. Defaults to true.
+    pub submit: Option<bool>,
+    /// Keys to press after any paste, as rex_terminals_sendKeys takes them.
+    pub keys: Option<Vec<String>>,
+    /// Wait for one of these states before sending, such as ["idle", "done"] for a prompt.
+    pub when: Option<Vec<AgentStatus>>,
+    /// States that confirm the input took effect, such as ["working"]. Default: any change,
+    /// within 15 s unless the agent was working.
+    pub expect: Option<Vec<AgentStatus>>,
+    /// Quiet time before sending, in milliseconds (default 300; 0 sends at once).
+    pub settle_ms: Option<Millis>,
+    /// Then wait for the turn to end; stops early at blocked, error or exited.
+    pub finish: Option<bool>,
+    /// Total wait for `when`, the confirmation and `finish`, in milliseconds (at most 600000).
+    pub timeout_ms: Millis,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentActed {
+    /// True when the input was sent. False when the agent never reached `when` in time, left
+    /// it again, or quit before the input's turn came.
+    pub sent: bool,
+    /// True when the agent reached a state in `expect`, or changed state. False means the
+    /// input may not have been taken: look at the screen before sending it again.
+    pub confirmed: bool,
+    /// With `finish`: true when it finished the turn, false when it stopped at blocked, error
+    /// or exited, or ran out of time.
+    pub finished: Option<bool>,
+    /// The agent's state at the end.
+    pub agent: AgentState,
+    /// Pass as `after` to rex_agents_waitFor on this agent to continue without missing a change.
+    pub cursor: String,
+}
+
+// ---------------------------------------------------------------------------------------------
 // The catalog
 // ---------------------------------------------------------------------------------------------
 
@@ -1916,6 +2133,41 @@ tools! {
         errors: [], rex_api: false, structured: true,
     }
     // --- Events, Webhooks, Targets, Hosts, Clients, Server, Creators ---
+    TerminalsResumeRecords = "terminals_resumeRecords" {
+        "List the commands that programs in a terminal reported with OSC 7577 for resuming them, such as `claude --resume <session id>` with its directory. The record a restart would use is marked chosen. A command can hold a secret, so this needs rex:files.",
+        scope: RexFiles, mutation: false, destructive: false,
+        kind: BlockMethod("program_resume_records"),
+        input: BlockArgs, output: RexResponse,
+        errors: [], rex_api: true, structured: false,
+    }
+    AgentsList = "agents_list" {
+        "List agents: panes whose program reports its status with OSC 7501, such as Claude Code, with each one's state (idle, working, done, blocked, error), what it waits for, its message, and how to resume its session. One session, or every session the grant may read.",
+        scope: RexRead, mutation: false, destructive: false,
+        kind: Composed,
+        input: AgentsListArgs, output: AgentList,
+        errors: [], rex_api: true, structured: true,
+    }
+    AgentsStart = "agents_start" {
+        "Start an agent's program, such as [\"claude\"], in a new pane (a new window unless `anchorId`), and wait for its first status report. Returns its state; a prompt it shows at startup, such as a folder trust question, comes back as `blocked` with its message.",
+        scope: RexWrite, mutation: true, destructive: true,
+        kind: Composed,
+        input: AgentsStartArgs, output: AgentStarted,
+        errors: [RexBlockClosed], rex_api: true, structured: true,
+    }
+    AgentsWaitFor = "agents_waitFor" {
+        "Wait until any agent of a session (or of every session) is in one of `states`, such as [\"blocked\", \"done\", \"exited\"]. Returns every watched agent already there, or the first to get there, and a `cursor`: pass it back as `after` to get only agents that changed since, without missing any.",
+        scope: RexRead, mutation: false, destructive: false,
+        kind: Composed,
+        input: AgentsWaitForArgs, output: AgentWait,
+        errors: [], rex_api: true, structured: true,
+    }
+    AgentsAct = "agents_act" {
+        "Send an agent input and confirm it took effect: wait for a state (`when`), paste text and press Enter, or do a named `action` or press `keys`; then wait for a state change (`expect`), and with `finish` for the turn to end.",
+        scope: RexWrite, mutation: true, destructive: true,
+        kind: Composed,
+        input: AgentsActArgs, output: AgentActed,
+        errors: [RexBlockClosed], rex_api: true, structured: true,
+    }
     EventsWaitFor = "events_waitFor" {
         "Wait for a Rex event matching optional type, sessionId, and blockId filters. Resolves to { timedOut: false, event, cursor, gap } or { timedOut: true, cursor, gap }. Pass `cursor` back as `after` to get the next matching event without missing any that arrived between calls; `gap: true` means some may have been missed.",
         scope: RexRead, mutation: false, destructive: false,
