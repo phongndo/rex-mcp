@@ -215,9 +215,16 @@ fn compact_descriptions_list_shared_errors_once() {
             .sum()
     };
     let (full, compact) = (size(false), size(true));
+    // Every tool shares the common codes, so leaving them out of each one saves at least that
+    // much per tool. (A ratio of the totals would instead depend on how big the tools are.)
+    let common = rex_mcp_server::catalog::shared_error_docs()["common"]
+        .to_string()
+        .len();
     assert!(
-        compact * 2 < full,
-        "compact descriptions ({compact} bytes) should be under half the full ones ({full} bytes)"
+        full - compact >= ops.len() * common,
+        "compact descriptions ({compact} bytes) should save at least the {common}-byte common \
+         error list in each of the {} tools, compared with the full ones ({full} bytes)",
+        ops.len()
     );
     for op in &ops {
         let desc = describe_operation(&ops, &principal, op.name, true);
