@@ -7,9 +7,9 @@ use url::Url;
 
 use crate::RexError;
 
-/// Supported Rex control API revision range (`preview.21` speaks 18; `preview.23` speaks 19).
+/// Supported Rex control API revision range (`preview.21` speaks 18; `preview.25` speaks 24).
 pub const REX_API_MIN_REVISION: u32 = 18;
-pub const REX_API_MAX_REVISION: u32 = 19;
+pub const REX_API_MAX_REVISION: u32 = 24;
 
 /// Where a Rex server listens.
 #[derive(Clone, Debug, PartialEq, Eq)]

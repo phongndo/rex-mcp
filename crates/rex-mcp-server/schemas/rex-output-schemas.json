@@ -1,5 +1,5 @@
 {
-  "api_revision": 18,
+  "api_revision": 24,
   "methods": {
     "block.close": {
       "additionalProperties": false,
@@ -933,6 +933,84 @@
       },
       "type": "object"
     },
+    "client.undo_close": {
+      "additionalProperties": false,
+      "properties": {
+        "block_id": {
+          "description": "The reopened block, or the focused block of the reopened window. For a session that came back, it is the focused block of its active window. Left out if that window has no focused block.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session that holds what came back, or the session that came back. It may not be the session the client is showing.",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "The window that holds the reopened block, or the reopened window. It is that session's active window. For a session that came back, it is the session's active window, and is left out if the session has none.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "com.superlogical.fs.download_begin": {
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "description": "How many files, directories and symbolic links the tar will hold in all.",
+          "type": "integer"
+        },
+        "expires_in_ms": {
+          "description": "How long the ticket stays valid after the server issues it, in milliseconds. A download whose stream has not arrived by then is given up.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "roots": {
+          "description": "How many top-level entries the tar will hold.",
+          "type": "integer"
+        },
+        "size": {
+          "description": "How many bytes of file content the tar will hold.",
+          "type": "integer"
+        },
+        "ticket": {
+          "description": "The single-use ticket for the download's data stream.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket",
+        "expires_in_ms",
+        "roots",
+        "entries",
+        "size"
+      ],
+      "type": "object"
+    },
+    "com.superlogical.fs.upload_begin": {
+      "additionalProperties": false,
+      "properties": {
+        "expires_in_ms": {
+          "description": "How long the ticket stays valid after the server issues it, in milliseconds. An upload whose stream has not arrived by then is given up.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "The absolute path of the destination, for showing to people.",
+          "type": "string"
+        },
+        "ticket": {
+          "description": "The single-use ticket for the upload's data stream.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ticket",
+        "expires_in_ms",
+        "path"
+      ],
+      "type": "object"
+    },
     "com.superlogical.onboarding.set_step": {
       "additionalProperties": false,
       "properties": {
@@ -1541,6 +1619,86 @@
       ],
       "type": "object"
     },
+    "com.superlogical.terminal.program_resume_records": {
+      "additionalProperties": false,
+      "properties": {
+        "records": {
+          "description": "The terminal's records, newest report first. An empty array when it has none, including when the terminal doesn't support Program Resume.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "chosen": {
+                "description": "True for the one record a restart of the terminal would resume. Left out for the others.",
+                "type": "boolean"
+              },
+              "command": {
+                "description": "The command that starts the program again, as a list of arguments that begins with the program. It can hold a secret, such as a token passed as a flag, so don't log it.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cwd": {
+                "description": "The directory to run the command in. Left out when it isn't known, and the program then starts where a new shell would.",
+                "type": "string"
+              },
+              "owner": {
+                "additionalProperties": false,
+                "description": "The process the record belongs to. name is empty if the process exited before the server read its name.",
+                "properties": {
+                  "name": {
+                    "description": "The process's name, found the same way as name in the result of process. Compare it as well as pid, because the system reuses process IDs.",
+                    "type": "string"
+                  },
+                  "pid": {
+                    "description": "The process ID.",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "pid",
+                  "name"
+                ],
+                "type": "object"
+              },
+              "program": {
+                "description": "The last element of the command's program, such as claude. Show it to name the record.",
+                "type": "string"
+              },
+              "reported_at": {
+                "description": "The time the report gave, as an RFC 3339 timestamp.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "rule": {
+                "description": "The name of the rule that trusts the record, such as claude. Set only when trusted is true.",
+                "type": "string"
+              },
+              "trusted": {
+                "description": "True if Rex would run the command without asking the user first, because a trust rule names it exactly. Left out for a record that isn't trusted.",
+                "type": "boolean"
+              },
+              "untrusted_reason": {
+                "description": "Why Rex doesn't trust the record. 'wrapped': its process runs under a program, such as bwrap, that running the command alone would leave out. 'no_rule': no trust rule names the command. 'program_differs': its process isn't the program the command starts. 'flag_not_listed': its process was started with a flag the rule doesn't list. 'flag_value': a flag's values don't fit the rule. 'flags_differ': the command's flags aren't the ones its process was started with. 'dir_not_allowed': the command would start outside the directories the rule allows. 'launch_unreadable': the server couldn't read its process's command line. 'config_incomplete': init.lua failed before it finished loading, so nothing is trusted. Treat a value you don't know as not trusted, for a reason you can't name. Left out when there is no reason to give.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "owner",
+              "program",
+              "reported_at",
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "records"
+      ],
+      "type": "object"
+    },
     "com.superlogical.terminal.program_status": {
       "additionalProperties": false,
       "properties": {
@@ -1880,6 +2038,36 @@
       "required": [
         "ticket",
         "expires_in_ms"
+      ],
+      "type": "object"
+    },
+    "focus_history.reverse": {
+      "additionalProperties": false,
+      "properties": {
+        "block_id": {
+          "description": "The block focus moved to.",
+          "type": "string"
+        },
+        "cursor": {
+          "description": "Pass this as cursor in the next call to keep stepping back.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reversed": {
+          "description": "Whether the call moved focus. False means no place the request allows was left to go back to, and the other fields are left out.",
+          "type": "boolean"
+        },
+        "session_id": {
+          "description": "The session that holds the block focus moved to. It may not be the session the client is showing.",
+          "type": "string"
+        },
+        "window_id": {
+          "description": "The window that holds the block focus moved to. It is that session's active window.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reversed"
       ],
       "type": "object"
     },
@@ -2889,7 +3077,7 @@
           "type": "string"
         },
         "rex_version": {
-          "description": "The version of Rex the server runs, as rex version prints it, such as 0.0.1780750825-g9a754d.",
+          "description": "The version of Rex the server runs, as rex version prints it, such as 1.2.0-snapshot.214.",
           "type": "string"
         }
       },
@@ -3210,6 +3398,13 @@
                       "array"
                     ]
                   },
+                  "tiled_zoomed_block_id": {
+                    "description": "The block of the tiled layer zoomed to fill the window, if any. Focus can be on it or in a floating layer. Draw it over the whole window, behind the floating layers. Layouts keep their normal sizes.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "window_id": {
                     "description": "The window's ID.",
                     "type": [
@@ -3218,7 +3413,7 @@
                     ]
                   },
                   "zoomed_block_id": {
-                    "description": "The block zoomed to fill the window, if any. Layouts keep their normal sizes, so draw this block over the whole window.",
+                    "description": "The focused block, if it is zoomed to fill the window. If it equals tiled_zoomed_block_id, draw it as that field says. Otherwise it is in a floating layer, so draw it over the whole window, in front of every layer. Layouts keep their normal sizes.",
                     "type": [
                       "string",
                       "null"
@@ -3323,7 +3518,7 @@
           "type": "object"
         },
         "attached_sessions": {
-          "description": "The sessions attached from attach_session_ids, in the order requested. Sessions that don't exist are left out.",
+          "description": "The sessions attached from attach_session_ids, in the order requested. Sessions that don't exist are left out, and so may be sessions that are being destroyed.",
           "items": {
             "additionalProperties": false,
             "properties": {
@@ -3551,6 +3746,13 @@
                             "array"
                           ]
                         },
+                        "tiled_zoomed_block_id": {
+                          "description": "The block of the tiled layer zoomed to fill the window, if any. Focus can be on it or in a floating layer. Draw it over the whole window, behind the floating layers. Layouts keep their normal sizes.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "window_id": {
                           "description": "The window's ID.",
                           "type": [
@@ -3559,7 +3761,7 @@
                           ]
                         },
                         "zoomed_block_id": {
-                          "description": "The block zoomed to fill the window, if any. Layouts keep their normal sizes, so draw this block over the whole window.",
+                          "description": "The focused block, if it is zoomed to fill the window. If it equals tiled_zoomed_block_id, draw it as that field says. Otherwise it is in a floating layer, so draw it over the whole window, in front of every layer. Layouts keep their normal sizes.",
                           "type": [
                             "string",
                             "null"
@@ -3648,7 +3850,7 @@
         },
         "selected_session": {
           "additionalProperties": false,
-          "description": "The session the server chose and attached. Null if you sent attach_session_ids or there are no sessions.",
+          "description": "The session the server chose and attached. Null if you sent attach_session_ids, or if no session could be attached.",
           "properties": {
             "session": {
               "additionalProperties": false,
@@ -3874,6 +4076,13 @@
                           "array"
                         ]
                       },
+                      "tiled_zoomed_block_id": {
+                        "description": "The block of the tiled layer zoomed to fill the window, if any. Focus can be on it or in a floating layer. Draw it over the whole window, behind the floating layers. Layouts keep their normal sizes.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "window_id": {
                         "description": "The window's ID.",
                         "type": [
@@ -3882,7 +4091,7 @@
                         ]
                       },
                       "zoomed_block_id": {
-                        "description": "The block zoomed to fill the window, if any. Layouts keep their normal sizes, so draw this block over the whole window.",
+                        "description": "The focused block, if it is zoomed to fill the window. If it equals tiled_zoomed_block_id, draw it as that field says. Otherwise it is in a floating layer, so draw it over the whole window, in front of every layer. Layouts keep their normal sizes.",
                         "type": [
                           "string",
                           "null"
@@ -5137,6 +5346,26 @@
       ],
       "type": "object"
     },
+    "session.transfer_window": {
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "description": "The revision of the session the window left, after it left.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "to_revision": {
+          "description": "The revision of the destination session, after the window arrived.",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "revision",
+        "to_revision"
+      ],
+      "type": "object"
+    },
     "session.view": {
       "additionalProperties": false,
       "properties": {
@@ -5341,6 +5570,13 @@
                   "array"
                 ]
               },
+              "tiled_zoomed_block_id": {
+                "description": "The block of the tiled layer zoomed to fill the window, if any. Focus can be on it or in a floating layer. Draw it over the whole window, behind the floating layers. Layouts keep their normal sizes.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "window_id": {
                 "description": "The window's ID.",
                 "type": [
@@ -5349,7 +5585,7 @@
                 ]
               },
               "zoomed_block_id": {
-                "description": "The block zoomed to fill the window, if any. Layouts keep their normal sizes, so draw this block over the whole window.",
+                "description": "The focused block, if it is zoomed to fill the window. If it equals tiled_zoomed_block_id, draw it as that field says. Otherwise it is in a floating layer, so draw it over the whole window, in front of every layer. Layouts keep their normal sizes.",
                 "type": [
                   "string",
                   "null"
@@ -5613,5 +5849,5 @@
       "type": "object"
     }
   },
-  "rex_version": "0.1.0-preview.21"
+  "rex_version": "0.1.0-preview.25"
 }
