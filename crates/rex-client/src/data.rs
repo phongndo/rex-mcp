@@ -501,8 +501,16 @@ pub struct RexByteDownload {
     max_bytes: u64,
     received: u64,
     stall: Duration,
-    pending: Bytes,
-    done: bool,
+    phase: DownloadPhase,
+}
+
+/// Where a download is.
+enum DownloadPhase {
+    /// Bytes still arrive. `pending` is what was received and not yet read; `eof` says Rex sent
+    /// its end-of-file frame, after which only its Close may come.
+    Streaming { pending: Bytes, eof: bool },
+    /// Rex confirmed the whole file. Nothing is left to read.
+    Done,
 }
 
 impl RexByteDownload {
@@ -519,46 +527,52 @@ impl RexByteDownload {
             max_bytes,
             received: 0,
             stall,
-            pending: Bytes::new(),
-            done: false,
+            phase: DownloadPhase::Streaming {
+                pending: Bytes::new(),
+                eof: false,
+            },
         })
     }
 
+    /// Receives frames until a chunk of the file, or the end of the download.
     async fn fill(&mut self) -> Result<(), RexError> {
-        let mut saw_eof = false;
+        let DownloadPhase::Streaming { pending, eof } = &mut self.phase else {
+            return Ok(());
+        };
+        let (ws, block_id) = (&mut self.ws, self.block_id.as_str());
+        let (received, max_bytes) = (&mut self.received, self.max_bytes);
+        let mut done = false;
         // Keepalive frames do not count as file progress or reset this deadline.
         let next = async {
             loop {
-                match self
-                    .ws
+                match ws
                     .next()
                     .await
                     .transpose()
                     .map_err(|e| RexError::ConnectionLost(e.to_string()))?
                 {
-                    Some(Message::Binary(chunk)) if !saw_eof && chunk.is_empty() => saw_eof = true,
-                    Some(Message::Binary(chunk)) if !saw_eof => {
-                        self.received = self.received.saturating_add(chunk.len() as u64);
-                        if self.received > self.max_bytes {
-                            let _ = self
-                                .ws
+                    Some(Message::Binary(chunk)) if !*eof && chunk.is_empty() => *eof = true,
+                    Some(Message::Binary(chunk)) if !*eof => {
+                        *received = received.saturating_add(chunk.len() as u64);
+                        if *received > max_bytes {
+                            let _ = ws
                                 .send(Message::Close(Some(CloseFrame {
                                     code: CloseCode::Library(4001),
                                     reason: "transfer exceeded max_bytes".into(),
                                 })))
                                 .await;
                             return Err(RexError::TransferTooLarge {
-                                max_bytes: self.max_bytes.try_into().unwrap_or(usize::MAX),
+                                max_bytes: max_bytes.try_into().unwrap_or(usize::MAX),
                             });
                         }
-                        self.pending = chunk;
+                        *pending = chunk;
                         return Ok(());
                     }
                     Some(Message::Close(frame)) => {
                         let code = frame.as_ref().map(|f| u16::from(f.code));
                         let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
-                        classify_download_close(&self.block_id, saw_eof, code, reason)?;
-                        self.done = true;
+                        classify_download_close(block_id, *eof, code, reason)?;
+                        done = true;
                         return Ok(());
                     }
                     Some(Message::Ping(_) | Message::Pong(_)) => {}
@@ -575,21 +589,30 @@ impl RexByteDownload {
                 }
             }
         };
-        with_stall_timeout(self.stall, next).await
+        with_stall_timeout(self.stall, next).await?;
+        if done {
+            self.phase = DownloadPhase::Done;
+        }
+        Ok(())
     }
 
     /// Reads at most `limit` bytes. A successful final page includes a verified EOF and Close 1000.
     pub async fn read_page(&mut self, limit: usize) -> Result<(Vec<u8>, bool), RexError> {
         let mut out = Vec::new();
         loop {
-            if self.pending.is_empty() && !self.done {
-                self.fill().await?;
+            match &mut self.phase {
+                DownloadPhase::Done => return Ok((out, true)),
+                // Received bytes run out before the page is full, or as it fills: the next
+                // frame may be the end, which belongs on this page.
+                DownloadPhase::Streaming { pending, .. } if pending.is_empty() => {
+                    self.fill().await?;
+                }
+                DownloadPhase::Streaming { .. } if out.len() == limit => return Ok((out, false)),
+                DownloadPhase::Streaming { pending, .. } => {
+                    let count = (limit - out.len()).min(pending.len());
+                    out.extend_from_slice(&pending.split_to(count));
+                }
             }
-            if self.done || out.len() == limit {
-                return Ok((out, self.done));
-            }
-            let count = (limit - out.len()).min(self.pending.len());
-            out.extend_from_slice(&self.pending.split_to(count));
         }
     }
 }
@@ -1015,5 +1038,154 @@ mod terminal_activity_tests {
             .expect("the idle terminal stream stayed open after its receiver was dropped")
             .unwrap();
         assert!(closed);
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::Response;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    use super::*;
+
+    /// What the fake Rex sends after its WELCOME.
+    #[derive(Clone)]
+    enum Frame {
+        Data(usize),
+        Eof,
+        Close(u16),
+        Ping,
+    }
+
+    /// Serves one bytes stream that sends `frames`, numbering data bytes 0, 1, 2, ...
+    async fn fake_rex(frames: Vec<Frame>) -> RexEndpoint {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = RexEndpoint::Url(format!("ws://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let callback = |_: &_, mut response: Response| {
+                response.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    DATA_SUBPROTOCOL_BYTES.parse().unwrap(),
+                );
+                Ok(response)
+            };
+            let mut ws = accept_hdr_async(socket, callback).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            let mut welcome = vec![0u8; 32];
+            welcome[0] = MSG_WELCOME;
+            welcome[24] = 1;
+            ws.send(Message::Binary(welcome.into())).await.unwrap();
+            let mut next = 0u8;
+            for frame in frames {
+                let message = match frame {
+                    Frame::Data(n) => Message::Binary(
+                        (0..n)
+                            .map(|_| {
+                                next = next.wrapping_add(1);
+                                next
+                            })
+                            .collect::<Vec<u8>>()
+                            .into(),
+                    ),
+                    Frame::Eof => Message::Binary(Vec::new().into()),
+                    Frame::Ping => Message::Ping(Vec::new().into()),
+                    Frame::Close(code) => Message::Close(Some(CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: "".into(),
+                    })),
+                };
+                if ws.send(message).await.is_err() {
+                    return;
+                }
+            }
+            while ws.next().await.is_some_and(|m| m.is_ok()) {}
+        });
+        endpoint
+    }
+
+    /// Reads `frames` in pages of `limit`, as `(page length, done)` until done, or an error tag.
+    async fn pages(frames: &[Frame], limit: usize, max_bytes: u64) -> String {
+        let endpoint = fake_rex(frames.to_vec()).await;
+        let ticket = URL_SAFE_NO_PAD.encode([7u8; 16]);
+        let mut download = RexByteDownload::open(
+            &endpoint,
+            "block:1",
+            &ticket,
+            max_bytes,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut seen = Vec::new();
+        let mut expected_byte = 0u8;
+        for _ in 0..64 {
+            match download.read_page(limit).await {
+                Ok((bytes, done)) => {
+                    for b in &bytes {
+                        expected_byte = expected_byte.wrapping_add(1);
+                        assert_eq!(*b, expected_byte, "bytes arrive in order");
+                    }
+                    seen.push(format!("{}{}", bytes.len(), if done { "!" } else { "" }));
+                    if done {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    seen.push(e.tag().to_owned());
+                    break;
+                }
+            }
+        }
+        seen.join(",")
+    }
+
+    #[tokio::test]
+    async fn pages_of_every_size_end_with_the_confirmed_end() {
+        use Frame::*;
+        let file = [Data(5), Ping, Data(3), Data(1), Eof, Close(1000)];
+        let mut got = Vec::new();
+        for limit in 1..=10 {
+            got.push(format!("{limit}: {}", pages(&file, limit, 100).await));
+        }
+        assert_eq!(
+            got.join("\n"),
+            "1: 1,1,1,1,1,1,1,1,1!\n\
+             2: 2,2,2,2,1!\n\
+             3: 3,3,3!\n\
+             4: 4,4,1!\n\
+             5: 5,4!\n\
+             6: 6,3!\n\
+             7: 7,2!\n\
+             8: 8,1!\n\
+             9: 9!\n\
+             10: 9!"
+        );
+        // Nothing at all, and a file whose end was never confirmed.
+        assert_eq!(pages(&[Eof, Close(1000)], 4, 100).await, "0!");
+        assert_eq!(
+            pages(&[Data(2), Close(1000)], 4, 100).await,
+            "RexTransferIncomplete"
+        );
+        assert_eq!(
+            pages(&[Data(2), Eof, Close(4000)], 1, 100).await,
+            "1,RexBlockClosed"
+        );
+        // Over the limit.
+        assert_eq!(
+            pages(&[Data(3), Data(3), Eof, Close(1000)], 2, 4).await,
+            "2,RexTransferTooLarge"
+        );
+        // Data after the end of file.
+        assert_eq!(
+            pages(&[Data(1), Eof, Data(1), Close(1000)], 4, 100).await,
+            "RexDataStreamFailed"
+        );
     }
 }

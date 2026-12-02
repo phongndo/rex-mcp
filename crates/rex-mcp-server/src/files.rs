@@ -42,6 +42,19 @@ struct Cursor {
     completed: Option<std::time::Instant>,
 }
 
+/// Where a download cursor's transfer is.
+enum Transfer {
+    /// Reading from Rex, which holds the transfer's slots until it ends.
+    Streaming {
+        input: RexByteDownload,
+        /// The offset the next page starts at.
+        next_offset: u64,
+        _slot: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    },
+    /// Rex sent the whole file. Only the last page is left, kept to answer a retry.
+    Completed,
+}
+
 struct PageRequest {
     offset: u64,
     reply: oneshot::Sender<Result<ReadFileResult, ToolError>>,
@@ -256,7 +269,7 @@ impl FileTransfers {
         info: RexFileInfo,
         stream: RexByteDownload,
         page_len: usize,
-        mut next_offset: u64,
+        next_offset: u64,
         slot: (OwnedSemaphorePermit, OwnedSemaphorePermit),
     ) {
         let (calls, mut requests) = mpsc::channel::<PageRequest>(1);
@@ -286,10 +299,13 @@ impl FileTransfers {
         let registry = Arc::downgrade(&self.cursors);
 
         tokio::spawn(async move {
-            let mut slot = Some(slot);
-            let mut last: Option<(u64, ReadFileResult)> = None;
-            let mut input: Option<RexByteDownload> = Some(stream);
+            let mut transfer = Transfer::Streaming {
+                input: stream,
+                next_offset,
+                _slot: slot,
+            };
             // Retain the last delivered page so a lost continuation reply can be retried by offset.
+            let mut last: Option<(u64, ReadFileResult)> = None;
             let mut idle = tokio::time::Instant::now() + CURSOR_IDLE;
             while tokio::time::Instant::now() < idle {
                 let Ok(Some(call)) = tokio::time::timeout_at(idle, requests.recv()).await else {
@@ -302,28 +318,36 @@ impl FileTransfers {
                     let _ = call.reply.send(Ok(result.clone()));
                     continue;
                 }
-                if next_offset != call.offset || input.is_none() {
+                let Transfer::Streaming {
+                    input, next_offset, ..
+                } = &mut transfer
+                else {
+                    let _ = call
+                        .reply
+                        .send(Err(ToolError::invalid_input("unexpected download offset")));
+                    continue;
+                };
+                if *next_offset != call.offset {
                     let _ = call
                         .reply
                         .send(Err(ToolError::invalid_input("unexpected download offset")));
                     continue;
                 }
-                let download = input.as_mut().expect("active download");
-                match download.read_page(page_len).await {
+                match input.read_page(page_len).await {
                     Ok((bytes, done)) => {
                         idle = tokio::time::Instant::now() + CURSOR_IDLE;
                         let result = page(&info, &bytes, call.offset, (!done).then_some(id));
-                        next_offset += bytes.len() as u64;
+                        *next_offset += bytes.len() as u64;
                         last = Some((call.offset, result.clone()));
                         if done {
-                            input = None;
+                            // Ending the stream frees its transfer slots.
+                            transfer = Transfer::Completed;
                             if let Some(entries) = registry.upgrade()
                                 && let Some(cursor) =
                                     entries.lock().expect("cursor lock").get_mut(&id)
                             {
                                 cursor.completed = Some(std::time::Instant::now());
                             }
-                            drop(slot.take());
                         }
                         let _ = call.reply.send(Ok(result));
                     }
