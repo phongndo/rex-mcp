@@ -1,7 +1,7 @@
 mod database;
 
 use database::Database;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -982,8 +982,13 @@ const SPENT_TOKEN_RETENTION_SECS: i64 = 24 * 3600;
 
 /// Drops credentials that can never be used again, so the store doesn't grow with every
 /// refresh: used or expired pairing and authorization codes, and tokens a day past their
-/// expiry. A replaced refresh token is kept until it expires, so presenting it again still
-/// revokes its family; and a legacy record stays while a newer family is named after it.
+/// expiry.
+///
+/// A grant's refresh tokens go together, once none of the grant's tokens is active: presenting
+/// a replaced one revokes the grant (see `rotate_refresh`), and a thief who keeps refreshing
+/// keeps the grant alive, so its rightful holder's old token must still be recognized however
+/// old it is. The cost is one record per refresh while a grant is in use. Call this after
+/// minting, so the grant being refreshed counts as active.
 fn prune_spent(state: &mut PersistedState, now: i64) {
     state
         .pairing_codes
@@ -991,17 +996,18 @@ fn prune_spent(state: &mut PersistedState, now: i64) {
     state
         .auth_codes
         .retain(|_, c| !c.consumed && c.expires_at_unix > now);
-    let named: std::collections::HashSet<String> = state
+    let active_grants: HashSet<String> = state
         .tokens
         .values()
-        .filter_map(|t| t.principal_id.strip_prefix("legacy:"))
-        .map(str::to_owned)
+        .filter(|t| t.is_active(now))
+        .map(StoredToken::grant_id)
         .collect();
     let before = state.tokens.len();
-    state.tokens.retain(|id, t| {
-        t.expires_at_unix
-            .is_none_or(|expires| expires + SPENT_TOKEN_RETENTION_SECS > now)
-            || named.contains(id)
+    state.tokens.retain(|_, t| {
+        let listed = t
+            .expires_at_unix
+            .is_none_or(|expires| expires + SPENT_TOKEN_RETENTION_SECS > now);
+        listed || t.kind == TokenKind::OAuthRefresh && active_grants.contains(&t.grant_id())
     });
     if state.tokens.len() != before {
         state.rebuild_token_index();
@@ -1084,7 +1090,6 @@ fn mint_oauth_pair(
     audience: Option<String>,
 ) -> OAuthTokenPair {
     let now = now_unix();
-    prune_spent(state, now);
     let access_ttl = 3600u64;
     let refresh_ttl = 30 * 24 * 3600i64;
     let access_raw = format!("rex_at_{}", random_b64(32));
@@ -1119,6 +1124,7 @@ fn mint_oauth_pair(
         expires_at_unix: Some(now + refresh_ttl),
         revoked: false,
     });
+    prune_spent(state, now);
 
     OAuthTokenPair {
         access_token: access_raw,
@@ -1257,18 +1263,75 @@ mod tests {
                 .all(|t| t.kind != TokenKind::OAuthAccess)
         );
 
-        // Past the refresh tokens' too: only the bearer token and the named legacy record stay.
+        // While a grant has an active token, its refresh tokens stay, the legacy record its
+        // family is named after among them.
+        assert!(state.tokens.contains_key("rt_legacy"));
+        assert_eq!(state.tokens.len(), 2 + 4);
+
+        // Past the refresh tokens' expiry too: whole grants go, and only the bearer token stays.
         prune_spent(
             &mut state,
             now + 31 * 24 * 3600 + SPENT_TOKEN_RETENTION_SECS,
         );
-        let mut left: Vec<_> = state.tokens.keys().cloned().collect();
-        left.sort();
-        assert_eq!(left, ["rt_legacy", "tok_forever"]);
+        let left: Vec<_> = state.tokens.keys().cloned().collect();
+        assert_eq!(left, ["tok_forever"]);
         assert_eq!(
             state.token_ids.len(),
-            2,
+            1,
             "the hash index follows the pruning"
+        );
+    }
+
+    #[test]
+    fn an_old_refresh_token_still_revokes_a_grant_that_was_kept_refreshing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(dir.path().join("auth.json")).unwrap();
+        let policy = GrantPolicy::from_preset(Preset::ReadOnly);
+        let first = store
+            .db
+            .update(|state| {
+                Ok(mint_oauth_pair(
+                    state,
+                    "grant:a",
+                    Some("client"),
+                    "a",
+                    policy,
+                    None,
+                ))
+            })
+            .unwrap();
+        // A thief refreshes with the stolen token, and goes on refreshing.
+        let stolen = store
+            .exchange_refresh_token(&first.refresh_token, None)
+            .unwrap();
+        // Forty days on: the first pair long expired, and the thief's current access token
+        // expired too, as it is whenever a client refreshes.
+        let now = now_unix();
+        store
+            .db
+            .update(|state| {
+                let current = state.token_ids[&sha256_hex(stolen.refresh_token.as_bytes())].clone();
+                for token in state.tokens.values_mut().filter(|t| t.id != current) {
+                    token.created_at_unix = now - 40 * 24 * 3600;
+                    token.expires_at_unix = Some(now - 10 * 24 * 3600);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let latest = store
+            .exchange_refresh_token(&stolen.refresh_token, None)
+            .unwrap();
+        assert!(store.verify_bearer(&latest.access_token, None).is_ok());
+
+        // The rightful client comes back with the token the thief replaced.
+        assert!(
+            store
+                .exchange_refresh_token(&first.refresh_token, None)
+                .is_err()
+        );
+        assert!(
+            store.verify_bearer(&latest.access_token, None).is_err(),
+            "replaying a replaced refresh token revokes the grant"
         );
     }
 
