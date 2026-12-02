@@ -1651,14 +1651,9 @@ impl RexDispatcher {
                 format!("{block_id} has exited; there is nothing to send input to"),
             ));
         }
-        let finish = args.finish;
-        let not_sent = |watch: &mut agents::Watch| t::AgentActed {
-            sent: false,
-            confirmed: false,
-            finished: finish.map(|_| false),
-            cursor: watch.cursor(),
-            agent: watch.agents.remove(&block_id).expect("watched"),
-        };
+        let wait_for_finish = args.finish == Some(true);
+        let not_sent =
+            |watch: &mut agents::Watch| Acted::NotSent.output(wait_for_finish, watch, &block_id);
 
         if let Some(when) = &args.when
             && !when.contains(&watch.agents[&block_id].state)
@@ -1758,7 +1753,7 @@ impl RexDispatcher {
         // A change counts, including a second prompt right after the first. Without `expect`
         // any change confirms; with it, a change into one of its states does, and stopping at
         // blocked, error or exited ends the wait unconfirmed.
-        let confirmed = if can_confirm {
+        let confirmed = can_confirm && {
             // Once it has moved, coming back to where it was counts too: done, working, done
             // is a whole new turn.
             let mut moved = false;
@@ -1773,43 +1768,35 @@ impl RexDispatcher {
             let now = watch.agents[&block_id].state;
             let matched = matches!(waited, agents::Waited::Matched(_));
             matched && expect.as_ref().is_none_or(|s| s.contains(&now))
-        } else {
-            false
         };
-        // Waits only wake on a change, so once the input is confirmed, a finished state is this
-        // turn's: the agent left the state the input found it in. That holds for OpenCode too,
-        // which finishes on idle, where it also starts.
-        let finished = match args.finish {
-            Some(true) if confirmed => {
-                let now = watch.agents[&block_id].state;
-                if stops.contains(&now) && !finished_states.contains(&now) {
-                    Some(false)
-                } else if finished_states.contains(&now) {
-                    Some(true)
-                } else {
-                    let waited = Box::pin(watch.wait_until(client, deadline, timeout, |_, a| {
-                        stops.contains(&a.state) || finished_states.contains(&a.state)
-                    }))
-                    .await?;
-                    let end = watch.agents[&block_id].state;
-                    Some(
-                        matches!(waited, agents::Waited::Matched(_))
-                            && finished_states.contains(&end),
-                    )
-                }
+        let acted = if !confirmed {
+            Acted::Unconfirmed
+        } else if !wait_for_finish {
+            Acted::Confirmed { finished: None }
+        } else {
+            // Waits only wake on a change, so once the input is confirmed, a finished state is
+            // this turn's: the agent left the state the input found it in. That holds for
+            // OpenCode too, which finishes on idle, where it also starts.
+            let now = watch.agents[&block_id].state;
+            let finished = if finished_states.contains(&now) {
+                true
+            } else if stops.contains(&now) {
+                false
+            } else {
+                let waited = Box::pin(watch.wait_until(client, deadline, timeout, |_, a| {
+                    stops.contains(&a.state) || finished_states.contains(&a.state)
+                }))
+                .await?;
+                let end = watch.agents[&block_id].state;
+                matches!(waited, agents::Waited::Matched(_)) && finished_states.contains(&end)
+            };
+            Acted::Confirmed {
+                finished: Some(finished),
             }
-            Some(true) => Some(false),
-            _ => None,
         };
         self.recheck_sessions(op_name, host, std::slice::from_ref(&session_id), timeout)
             .await?;
-        Ok(t::AgentActed {
-            sent: true,
-            confirmed,
-            finished,
-            cursor: watch.cursor(),
-            agent: watch.agents.remove(&block_id).expect("watched"),
-        })
+        Ok(acted.output(wait_for_finish, &mut watch, &block_id))
     }
 
     async fn dispatch_composed(
@@ -2381,6 +2368,47 @@ impl Drop for RunPaneGuard {
     }
 }
 
+/// How an `agents_act` call ended. Each case holds only what can be true of it: nothing sent
+/// can't be confirmed, and only confirmed input can have finished a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acted {
+    /// The agent never reached `when` in time, left it, or quit before the input's turn.
+    NotSent,
+    /// Sent, but no change in the agent showed it took the input.
+    Unconfirmed,
+    /// Sent and taken. `finished` is whether the turn then finished, when asked to wait for it.
+    Confirmed { finished: Option<bool> },
+}
+
+impl Acted {
+    /// `(sent, confirmed, finished)` as the tool reports them. With `finish`, input that wasn't
+    /// sent or confirmed didn't finish a turn; without it, `finished` is absent.
+    fn flags(self, wait_for_finish: bool) -> (bool, bool, Option<bool>) {
+        let unfinished = wait_for_finish.then_some(false);
+        match self {
+            Acted::NotSent => (false, false, unfinished),
+            Acted::Unconfirmed => (true, false, unfinished),
+            Acted::Confirmed { finished } => (true, true, finished),
+        }
+    }
+
+    fn output(
+        self,
+        wait_for_finish: bool,
+        watch: &mut agents::Watch,
+        block_id: &str,
+    ) -> t::AgentActed {
+        let (sent, confirmed, finished) = self.flags(wait_for_finish);
+        t::AgentActed {
+            sent,
+            confirmed,
+            finished,
+            cursor: watch.cursor(),
+            agent: watch.agents.remove(block_id).expect("watched"),
+        }
+    }
+}
+
 /// How long `agents_act` waits for input to change an agent's state, when it wasn't busy,
 /// before saying it wasn't confirmed.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(15);
@@ -2530,6 +2558,42 @@ fn to_snake_payload(obj: &Map<String, Value>, skip: &[&str]) -> Map<String, Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_act_outcome_reports_only_consistent_flags() {
+        use Acted::*;
+        // Without `finish`, `finished` is absent whatever happened.
+        for acted in [NotSent, Unconfirmed, Confirmed { finished: None }] {
+            assert_eq!(acted.flags(false).2, None, "{acted:?}");
+        }
+        assert_eq!(NotSent.flags(true), (false, false, Some(false)));
+        assert_eq!(Unconfirmed.flags(true), (true, false, Some(false)));
+        assert_eq!(
+            Confirmed {
+                finished: Some(true)
+            }
+            .flags(true),
+            (true, true, Some(true))
+        );
+        // No outcome is confirmed without being sent, or finished without being confirmed.
+        for wait in [false, true] {
+            for acted in [
+                NotSent,
+                Unconfirmed,
+                Confirmed { finished: None },
+                Confirmed {
+                    finished: Some(false),
+                },
+                Confirmed {
+                    finished: Some(true),
+                },
+            ] {
+                let (sent, confirmed, finished) = acted.flags(wait);
+                assert!(sent || !confirmed);
+                assert!(confirmed || finished != Some(true));
+            }
+        }
+    }
 
     #[test]
     fn trimmed_screens_drop_padding_and_the_empty_input_box() {
