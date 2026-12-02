@@ -356,8 +356,9 @@ pub struct IssuedToken {
 #[derive(Clone, Debug, Serialize)]
 pub struct TokenSummary {
     pub id: String,
-    /// The grant it belongs to, the same for every token refreshed from it. Revoking by this
-    /// ID works after the token itself is pruned.
+    /// What revoking it revokes: its grant, the same for every token refreshed from it, or for
+    /// a credential from before grants had IDs, its OAuth client (`oauth:<client>`). Revoking
+    /// by this ID works after the token itself is pruned.
     pub grant_id: String,
     pub label: String,
     pub kind: TokenKind,
@@ -950,7 +951,7 @@ impl AuthStore {
                 .values()
                 .map(|t| TokenSummary {
                     id: t.id.clone(),
-                    grant_id: t.grant_id(),
+                    grant_id: revocation_scope(&state.tokens, t),
                     label: t.label.clone(),
                     kind: t.kind,
                     scopes: t
@@ -977,7 +978,7 @@ impl AuthStore {
                 None => state
                     .tokens
                     .values()
-                    .find(|t| t.grant_id() == id)
+                    .find(|t| revocation_scope(&state.tokens, t) == id)
                     .map(|t| t.id.clone())
                     .ok_or_else(|| AuthError::NotFound(id.to_owned()))?,
             };
@@ -1416,6 +1417,42 @@ mod tests {
             store.verify_bearer(&latest.access_token, None).is_err(),
             "replaying the old token revokes what its client was given since"
         );
+    }
+
+    #[test]
+    fn a_legacy_clients_listed_id_still_revokes_it_after_its_access_token_is_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(dir.path().join("auth.json")).unwrap();
+        let now = now_unix();
+        store
+            .db
+            .update(|state| {
+                let mut access = legacy_refresh("at_old", "access", now - 3 * 24 * 3600, false);
+                access.kind = TokenKind::OAuthAccess;
+                state.insert_token(access);
+                state.insert_token(legacy_refresh("rt_new", "new", now + 24 * 3600, false));
+                Ok(())
+            })
+            .unwrap();
+        let listed = store.list_tokens().unwrap();
+        let ids: Vec<_> = listed.iter().map(|t| t.grant_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["oauth:client", "oauth:client"],
+            "one ID for the whole client"
+        );
+
+        // Refreshing prunes the old access token; the listed ID still names the client.
+        let latest = store.exchange_refresh_token("new", None).unwrap();
+        assert!(
+            store
+                .list_tokens()
+                .unwrap()
+                .iter()
+                .all(|t| t.id != "at_old")
+        );
+        store.revoke_token("oauth:client").unwrap();
+        assert!(store.verify_bearer(&latest.access_token, None).is_err());
     }
 
     #[test]
