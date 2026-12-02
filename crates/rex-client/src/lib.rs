@@ -131,6 +131,35 @@ mod tests {
     }
 
     #[test]
+    fn apc_parser_counts_oversized_and_unterminated_sequences_as_output() {
+        let nonce = 7u64;
+        // A sequence with our prefix but far too long to be a message, a real one, then a
+        // foreign one that never ends.
+        let oversized = format!("\x1b_rex1;{nonce};{}\x1b\\", "a".repeat(10_000));
+        let ours = format!("\x1b_rex1;{nonce};{{\"type\":\"child_exited\",\"exit_code\":3}}\x1b\\");
+        let unterminated = format!("\x1b_G{}", "b".repeat(10_000));
+        let stream = format!("x{oversized}y{ours}z{unterminated}");
+        let bytes = stream.as_bytes();
+        for size in (1..=64).chain([4097, bytes.len()]) {
+            let mut parser = TerminalStreamParser::new(nonce);
+            let mut total_out = 0;
+            let mut exits = Vec::new();
+            for piece in bytes.chunks(size) {
+                let (out, ex) = parser.push(piece);
+                total_out += out;
+                exits.extend(ex);
+            }
+            // Every byte but our message's is output, counted as it arrives: nothing is held
+            // back waiting for a terminator that never comes.
+            assert_eq!(
+                (total_out, exits),
+                (bytes.len() - ours.len(), vec![3]),
+                "pieces of {size}"
+            );
+        }
+    }
+
+    #[test]
     fn mark_alignment_and_output_matching() {
         let before = RexTerminalText::from_tail("old pass\n$ ", 11, false);
         let mark = RexTerminalMark::from_text(&before);

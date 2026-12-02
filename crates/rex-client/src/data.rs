@@ -133,48 +133,81 @@ struct RexApcEnvelope {
 /// across arbitrary WebSocket chunk boundaries.
 pub struct TerminalStreamParser {
     prefix: Vec<u8>,
-    /// The body of the APC sequence being read, without its `ESC _` and `ESC \`.
-    buf: Vec<u8>,
     state: ParseState,
 }
 
 /// Where the parser is between two bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum ParseState {
     /// Program output.
     Text,
     /// An ESC in program output, which may start an APC sequence.
     Esc,
-    /// Inside an APC sequence.
-    Apc,
-    /// An ESC inside an APC sequence, which may end it.
-    ApcEsc,
+    /// Inside an APC sequence. `esc` when its last byte was an ESC, which may end it.
+    Apc { body: ApcBody, esc: bool },
+}
+
+/// The body of the APC sequence being read: what follows its `ESC _`.
+#[derive(Debug, PartialEq, Eq)]
+enum ApcBody {
+    /// It could still be a Rex message on this channel: kept, to parse when it ends. Never
+    /// longer than the channel's prefix and `MAX_MESSAGE_BYTES`.
+    Ours(Vec<u8>),
+    /// It can't be: counted as program output as it arrives, and not kept.
+    Foreign,
 }
 
 const ESC: u8 = 0x1b;
+
+/// The longest Rex message kept after the channel prefix. Rex's messages are short JSON
+/// objects; a longer sequence is program output.
+const MAX_MESSAGE_BYTES: usize = 4096;
+
+impl ApcBody {
+    /// Adds one body byte, and returns how many bytes that turned into program output.
+    fn push(&mut self, prefix: &[u8], b: u8) -> usize {
+        let ApcBody::Ours(buf) = self else {
+            return 1;
+        };
+        buf.push(b);
+        let could_be_ours = match prefix.get(buf.len() - 1) {
+            Some(&expected) => b == expected,
+            None => buf.len() <= prefix.len() + MAX_MESSAGE_BYTES,
+        };
+        if could_be_ours {
+            return 0;
+        }
+        // The `ESC _` and everything kept turn out to be program output.
+        let flushed = 2 + buf.len();
+        *self = ApcBody::Foreign;
+        flushed
+    }
+}
 
 impl TerminalStreamParser {
     pub fn new(channel_nonce: u64) -> Self {
         Self {
             prefix: format!("rex1;{channel_nonce};").into_bytes(),
-            buf: Vec::new(),
             state: ParseState::Text,
         }
     }
 
-    /// Feeds raw stream bytes and returns `(program_output_bytes, parsed_exit_codes)`.
+    /// Feeds raw stream bytes and returns `(program_output_bytes, parsed_exit_codes)`. Every
+    /// byte is counted as output once, except those of this channel's own messages; a sequence
+    /// that could still be one is counted when it turns out not to be.
     pub fn push(&mut self, chunk: &[u8]) -> (usize, Vec<i64>) {
+        let Self { prefix, state } = self;
         let mut output_bytes = 0usize;
         let mut exits = Vec::new();
         let mut i = 0;
 
         while i < chunk.len() {
-            match self.state {
+            match state {
                 ParseState::Text => match chunk[i..].iter().position(|&b| b == ESC) {
                     Some(rel) => {
                         output_bytes += rel;
                         i += rel + 1;
-                        self.state = ParseState::Esc;
+                        *state = ParseState::Esc;
                     }
                     None => {
                         output_bytes += chunk.len() - i;
@@ -184,35 +217,38 @@ impl TerminalStreamParser {
                 ParseState::Esc => {
                     if chunk[i] == b'_' {
                         i += 1;
-                        self.state = ParseState::Apc;
+                        *state = ParseState::Apc {
+                            body: ApcBody::Ours(Vec::new()),
+                            esc: false,
+                        };
                     } else {
                         // Not an APC start: the ESC was program output. The byte after it is
                         // read again as text.
                         output_bytes += 1;
-                        self.state = ParseState::Text;
+                        *state = ParseState::Text;
                     }
                 }
-                ParseState::Apc => {
+                ParseState::Apc { body, esc } => {
                     let b = chunk[i];
                     i += 1;
-                    if b == ESC {
-                        self.state = ParseState::ApcEsc;
-                    } else {
-                        self.buf.push(b);
-                    }
-                }
-                ParseState::ApcEsc => {
-                    let b = chunk[i];
-                    i += 1;
-                    if b == b'\\' {
-                        output_bytes += self.finish_apc(&mut exits);
-                        self.state = ParseState::Text;
+                    if !*esc {
+                        if b == ESC {
+                            *esc = true;
+                        } else {
+                            output_bytes += body.push(prefix, b);
+                        }
+                    } else if b == b'\\' {
+                        output_bytes += match body {
+                            ApcBody::Ours(buf) => finish_apc(prefix, buf, &mut exits),
+                            ApcBody::Foreign => 2,
+                        };
+                        *state = ParseState::Text;
                     } else {
                         // Not the terminator: the ESC is part of the body.
-                        self.buf.push(ESC);
+                        output_bytes += body.push(prefix, ESC);
                         if b != ESC {
-                            self.buf.push(b);
-                            self.state = ParseState::Apc;
+                            output_bytes += body.push(prefix, b);
+                            *esc = false;
                         }
                     }
                 }
@@ -221,23 +257,22 @@ impl TerminalStreamParser {
 
         (output_bytes, exits)
     }
+}
 
-    /// Handles a complete APC sequence: a Rex message on this channel yields its exit code, and
-    /// anything else (another nonce, another program's APC) counts as program output, which this
-    /// returns.
-    fn finish_apc(&mut self, exits: &mut Vec<i64>) -> usize {
-        let body = std::mem::take(&mut self.buf);
-        let Some(json) = body.strip_prefix(self.prefix.as_slice()) else {
-            return 2 + body.len() + 2;
-        };
-        if let Ok(msg) = serde_json::from_slice::<RexApcEnvelope>(json)
-            && msg.kind == "child_exited"
-            && let Some(code) = msg.exit_code
-        {
-            exits.push(code);
-        }
-        0
+/// Handles a complete APC sequence that could have been a Rex message: one on this channel
+/// yields its exit code, and anything else (a short foreign APC, or only part of the prefix)
+/// counts as program output, which this returns.
+fn finish_apc(prefix: &[u8], body: &[u8], exits: &mut Vec<i64>) -> usize {
+    let Some(json) = body.strip_prefix(prefix) else {
+        return 2 + body.len() + 2;
+    };
+    if let Ok(msg) = serde_json::from_slice::<RexApcEnvelope>(json)
+        && msg.kind == "child_exited"
+        && let Some(code) = msg.exit_code
+    {
+        exits.push(code);
     }
+    0
 }
 
 /// Opens a `rex.data.terminal.v1` data stream using a ticket from `data.connect` and streams
