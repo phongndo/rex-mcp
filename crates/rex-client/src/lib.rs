@@ -126,8 +126,9 @@ mod tests {
         // A lone ESC, an ESC before another ESC, and an ESC inside a foreign APC body.
         let (out, exits) = parser.push(b"a\x1bb\x1b\x1b[0m\x1b_x\x1by\x1b\\z");
         assert_eq!(exits, Vec::<i64>::new());
-        // "a", ESC, "b", ESC ESC, "[0m": 8; the foreign APC whole: 2 + 3 + 2; then "z".
-        assert_eq!(out, 8 + 7 + 1);
+        // "a", ESC, "b", ESC ESC, "[0m": 8. The APC "ESC _ x" is abandoned at the next ESC: 3.
+        // Then ESC "y", ESC "\\" and "z": 5.
+        assert_eq!(out, 8 + 3 + 5);
     }
 
     #[test]
@@ -135,12 +136,12 @@ mod tests {
         let nonce = 7u64;
         // A sequence with our prefix but far too long to be a message, a real one, then a
         // foreign one that never ends.
-        let oversized = format!("\x1b_rex1;{nonce};{}\x1b\\", "a".repeat(10_000));
+        let oversized = format!("\x1b_rex1;{nonce};{}\x1b\\", "a".repeat(70_000));
         let ours = format!("\x1b_rex1;{nonce};{{\"type\":\"child_exited\",\"exit_code\":3}}\x1b\\");
         let unterminated = format!("\x1b_G{}", "b".repeat(10_000));
         let stream = format!("x{oversized}y{ours}z{unterminated}");
         let bytes = stream.as_bytes();
-        for size in (1..=64).chain([4097, bytes.len()]) {
+        for size in (1..=64).chain([4097, 65_537, bytes.len()]) {
             let mut parser = TerminalStreamParser::new(nonce);
             let mut total_out = 0;
             let mut exits = Vec::new();
@@ -154,6 +155,31 @@ mod tests {
             assert_eq!(
                 (total_out, exits),
                 (bytes.len() - ours.len(), vec![3]),
+                "pieces of {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unfinished_sequence_does_not_hide_the_exit_after_it() {
+        let nonce = 7u64;
+        // A program dies partway through an image sequence; then Rex reports the exit.
+        let unfinished = format!("\x1b_Gf=100;{}", "c".repeat(5_000));
+        let ours = format!("\x1b_rex1;{nonce};{{\"type\":\"child_exited\",\"exit_code\":9}}\x1b\\");
+        let stream = format!("{unfinished}{ours}");
+        let bytes = stream.as_bytes();
+        for size in (1..=64).chain([bytes.len()]) {
+            let mut parser = TerminalStreamParser::new(nonce);
+            let mut total_out = 0;
+            let mut exits = Vec::new();
+            for piece in bytes.chunks(size) {
+                let (out, ex) = parser.push(piece);
+                total_out += out;
+                exits.extend(ex);
+            }
+            assert_eq!(
+                (total_out, exits),
+                (unfinished.len(), vec![9]),
                 "pieces of {size}"
             );
         }

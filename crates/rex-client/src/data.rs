@@ -143,7 +143,9 @@ enum ParseState {
     Text,
     /// An ESC in program output, which may start an APC sequence.
     Esc,
-    /// Inside an APC sequence. `esc` when its last byte was an ESC, which may end it.
+    /// Inside an APC sequence. `esc` when its last byte was an ESC, which ends it: with `\`
+    /// as its terminator, or else, as in a terminal's parser, abandoned for a new escape
+    /// sequence. A sequence a program never finishes so can't hide what follows it.
     Apc { body: ApcBody, esc: bool },
 }
 
@@ -159,9 +161,10 @@ enum ApcBody {
 
 const ESC: u8 = 0x1b;
 
-/// The longest Rex message kept after the channel prefix. Rex's messages are short JSON
-/// objects; a longer sequence is program output.
-const MAX_MESSAGE_BYTES: usize = 4096;
+/// The longest Rex message kept after the channel prefix; a longer sequence is program output.
+/// Rex's in-band messages are short JSON objects (`child_exited` and its exit code). Rex
+/// documents no limit, so this leaves a wide margin while keeping the buffer bounded.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 impl ApcBody {
     /// Adds one body byte, and returns how many bytes that turned into program output.
@@ -244,12 +247,14 @@ impl TerminalStreamParser {
                         };
                         *state = ParseState::Text;
                     } else {
-                        // Not the terminator: the ESC is part of the body.
-                        output_bytes += body.push(prefix, ESC);
-                        if b != ESC {
-                            output_bytes += body.push(prefix, b);
-                            *esc = false;
-                        }
+                        // Not the terminator: the sequence is abandoned, and was program
+                        // output. The ESC starts another, and the byte after it is read again.
+                        output_bytes += match body {
+                            ApcBody::Ours(buf) => 2 + buf.len(),
+                            ApcBody::Foreign => 0,
+                        };
+                        *state = ParseState::Esc;
+                        i -= 1;
                     }
                 }
             }
