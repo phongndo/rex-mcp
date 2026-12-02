@@ -107,21 +107,45 @@ pub struct SubscribeResponse {
     pub signing_secret: String,
 }
 
+/// Where a lease is in its life. Cancellation and the worker's end are signals to other tasks,
+/// in `Lease::cancel` and `Lease::finished`; the lease leaves the registry when its worker ends.
+enum LeaseState {
+    /// Subscribed, waiting for the host's event feed and the policy checks. Receives nothing.
+    Registering(mpsc::Sender<QueuedEvent>),
+    /// Receives matching events into its queue.
+    Active(mpsc::Sender<QueuedEvent>),
+    /// Its session was destroyed after the final event was queued: the queue is closed, and the
+    /// worker drains it and ends.
+    Draining,
+}
+
 struct Lease {
-    active: bool,
+    state: LeaseState,
     bytes: Arc<Semaphore>,
     principal: Principal,
     policy: PolicyEngine,
     summary: WebhookSummary,
-    tx: Option<mpsc::Sender<QueuedEvent>>,
     cancel: CancellationToken,
     finished: watch::Receiver<bool>,
 }
 
 impl Lease {
+    /// The queue of a lease that receives events.
+    fn queue(&self) -> Option<&mpsc::Sender<QueuedEvent>> {
+        match &self.state {
+            LeaseState::Active(tx) => Some(tx),
+            LeaseState::Registering(_) | LeaseState::Draining => None,
+        }
+    }
+
+    /// Registration finished: the lease is listed and managed, even while it drains.
+    fn registered(&self) -> bool {
+        !matches!(self.state, LeaseState::Registering(_))
+    }
+
     fn accepts(&self, ev: &RexEventView<'_>, labels: &HashMap<String, String>) -> Option<&str> {
         let s = &self.summary;
-        if !self.active
+        if self.queue().is_none()
             || s.session_id
                 .as_deref()
                 .is_some_and(|sid| ev.session_id != Some(sid))
@@ -398,11 +422,10 @@ impl WebhookBroker {
                 id.clone(),
                 Lease {
                     bytes: self.principal_bytes.slots(&principal.id, QUEUE_BYTES / 2),
-                    active: false,
+                    state: LeaseState::Registering(tx),
                     principal,
                     policy,
                     summary: summary.clone(),
-                    tx: Some(tx),
                     cancel: cancel.clone(),
                     finished,
                 },
@@ -469,7 +492,11 @@ impl WebhookBroker {
                     "RexConnectionLost: event feed disconnected during registration".into(),
                 );
             }
-            lease.active = true;
+            lease.state = match std::mem::replace(&mut lease.state, LeaseState::Draining) {
+                LeaseState::Registering(tx) => LeaseState::Active(tx),
+                // Its session was destroyed while it registered.
+                _ => return Err("PolicyDenied: session unavailable".into()),
+            };
         }
         registering.disarm();
         Ok(SubscribeResponse {
@@ -506,7 +533,7 @@ impl WebhookBroker {
                             return;
                         };
                         for lease in feed.leases.values() {
-                            if lease.active
+                            if lease.registered()
                                 && lease
                                     .summary
                                     .session_id
@@ -594,7 +621,7 @@ impl WebhookBroker {
                 .values_mut()
                 .filter_map(|lease| {
                     let matched = lease.accepts(&ev, &feed.labels)?;
-                    if lease.tx.as_ref()?.capacity() == 0 {
+                    if lease.queue()?.capacity() == 0 {
                         lease.summary.dropped += 1;
                         return None;
                     }
@@ -645,7 +672,7 @@ impl WebhookBroker {
                     .bytes
                     .clone()
                     .try_acquire_many_owned(body.raw.get().len() as u32)
-                && let Some(tx) = &lease.tx
+                && let Some(tx) = lease.queue()
                 && tx
                     .try_send(QueuedEvent {
                         seq: event.seq,
@@ -666,7 +693,7 @@ impl WebhookBroker {
                 .filter(|l| l.summary.session_id.as_deref() == Some(sid))
             {
                 // Close the queue after the final matching event. The worker drains it and releases the lease.
-                lease.tx.take();
+                lease.state = LeaseState::Draining;
             }
         }
     }
@@ -833,7 +860,7 @@ impl WebhookBroker {
                 feed.leases
                     .values()
                     .filter(|lease| {
-                        lease.active
+                        lease.registered()
                             && !lease.cancel.is_cancelled()
                             && lease.manageable(id, caller, host, &feed.labels)
                     })
