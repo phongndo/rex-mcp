@@ -7,6 +7,8 @@
 #   a prompt with ask -> working, then blocked (permission) until a line arrives:
 #                        an empty line (Enter) approves, "n" denies
 #   a prompt with twice -> as with ask, then a second permission prompt right after the first
+#   a prompt with late -> reports done, animates a spinner for a moment, then prints its reply,
+#                        as Claude Code does while its hooks run
 #   /exit             -> exits 0
 
 report() { # state [kind] [msg]
@@ -47,6 +49,15 @@ while IFS= read -r line; do
       esac
       report working '' "removing build"
       sleep 0.2
+      ;;
+  esac
+  case $line in
+    *late*)
+      report done '' "replied"
+      for frame in - '\' '|' / - '\' '|' /; do printf '\r%s' "$frame"; sleep 0.1; done
+      printf '\r'
+      echo "REPLY: $line"
+      continue
       ;;
   esac
   echo "REPLY: $line"

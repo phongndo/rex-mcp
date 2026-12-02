@@ -929,6 +929,17 @@ async fn agents_tools_drive_a_program_that_reports_its_status() {
         .await;
         assert_eq!(turn["finished"], true, "{turn}");
 
+        // A turn that reports done before it paints its reply still reads back whole once
+        // finish returns.
+        let late = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": b, "paste": "reply late", "finish": true, "timeoutMs": 10000 }),
+        )
+        .await;
+        assert_eq!(late["finished"], true, "{late}");
+        let tail = call("terminals_readTail", json!({ "sessionId": session, "blockId": b, "trim": true })).await;
+        assert!(tail.to_string().contains("REPLY: reply late"), "{tail}");
+
         // Exiting is a state too, and a wait on a quiet agent times out as a result.
         let exited = call(
             "agents_act",

@@ -1794,6 +1794,15 @@ impl RexDispatcher {
                 let end = watch.agents[&block_id].state();
                 matches!(waited, agents::Waited::Matched(_)) && finished_states.contains(&end)
             };
+            if finished {
+                // A program can report the end of its turn before it has painted the reply:
+                // Claude Code reports `done` from a hook and animates until its hooks finish.
+                // Wait, briefly, for the screen to settle, so the reply reads back whole.
+                let cap = REPLY_SETTLE
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                let quiet = client.wait_for_quiet(&session_id, &block_id, AGENT_SETTLE, cap);
+                let _ = tokio::time::timeout(cap, quiet).await;
+            }
             Acted::Confirmed {
                 finished: Some(finished),
             }
@@ -2413,6 +2422,8 @@ impl Acted {
 const CONFIRM_WINDOW: Duration = Duration::from_secs(15);
 /// How long `agents_act` waits for a quiet screen before sending, unless told otherwise.
 const AGENT_SETTLE: Duration = Duration::from_millis(300);
+/// The most `agents_act` waits, after a turn finishes, for the screen to settle.
+const REPLY_SETTLE: Duration = Duration::from_secs(3);
 /// How long a just-started agent's screen must be quiet before `agents_start` stops waiting for
 /// its first report.
 const START_QUIET: Duration = Duration::from_secs(3);
