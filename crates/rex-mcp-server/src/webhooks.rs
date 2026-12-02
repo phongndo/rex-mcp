@@ -143,6 +143,28 @@ impl Lease {
         !matches!(self.state, LeaseState::Registering(_))
     }
 
+    /// Registration succeeded: start receiving events. Only a lease still registering, and not
+    /// cancelled meanwhile (its worker removes it from the registry later, not at once), can.
+    fn activate(&mut self) -> Result<(), &'static str> {
+        match &self.state {
+            LeaseState::Registering(tx) if !self.cancel.is_cancelled() => {
+                self.state = LeaseState::Active(tx.clone());
+                Ok(())
+            }
+            _ => Err("RexRefused: webhook registration expired or cancelled"),
+        }
+    }
+
+    /// Its session was destroyed, after the final matching event was queued. An active lease
+    /// drains its queue and ends; one still registering fails, and is never listed.
+    fn end_session(&mut self) {
+        match self.state {
+            LeaseState::Registering(_) => self.cancel.cancel(),
+            LeaseState::Active(_) => self.state = LeaseState::Draining,
+            LeaseState::Draining => {}
+        }
+    }
+
     fn accepts(&self, ev: &RexEventView<'_>, labels: &HashMap<String, String>) -> Option<&str> {
         let s = &self.summary;
         if self.queue().is_none()
@@ -492,11 +514,7 @@ impl WebhookBroker {
                     "RexConnectionLost: event feed disconnected during registration".into(),
                 );
             }
-            lease.state = match std::mem::replace(&mut lease.state, LeaseState::Draining) {
-                LeaseState::Registering(tx) => LeaseState::Active(tx),
-                // Its session was destroyed while it registered.
-                _ => return Err("PolicyDenied: session unavailable".into()),
-            };
+            lease.activate()?;
         }
         registering.disarm();
         Ok(SubscribeResponse {
@@ -692,8 +710,7 @@ impl WebhookBroker {
                 .values_mut()
                 .filter(|l| l.summary.session_id.as_deref() == Some(sid))
             {
-                // Close the queue after the final matching event. The worker drains it and releases the lease.
-                lease.state = LeaseState::Draining;
+                lease.end_session();
             }
         }
     }

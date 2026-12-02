@@ -537,3 +537,56 @@ async fn an_initial_feed_failure_releases_its_registry_entry() {
         .unwrap();
     broker.shutdown_all().await;
 }
+
+#[test]
+fn a_lease_activates_only_while_registering_and_a_destroyed_session_never_lists_it() {
+    let (_, principal, policy) = setup();
+    let lease = |cancel: CancellationToken| {
+        let (tx, _) = mpsc::channel(1);
+        Lease {
+            state: LeaseState::Registering(tx),
+            bytes: Arc::new(Semaphore::new(1)),
+            principal: principal.clone(),
+            policy: policy.clone(),
+            summary: WebhookSummary {
+                id: "hook".into(),
+                url: "http://127.0.0.1/hook".into(),
+                host: "local".into(),
+                session_id: Some("session:work".into()),
+                block_id: None,
+                events: vec![],
+                once: false,
+                expires_at_epoch_sec: 0,
+                deliveries: 0,
+                dropped: 0,
+                interruptions: 0,
+                failed_deliveries: 0,
+            },
+            cancel,
+            finished: watch::channel(false).1,
+        }
+    };
+
+    // Its session goes while it registers: it is cancelled, not listed, and can't activate.
+    let mut registering = lease(CancellationToken::new());
+    registering.end_session();
+    assert!(registering.cancel.is_cancelled());
+    assert!(!registering.registered());
+    assert!(registering.activate().is_err());
+
+    // Cancelled any other way while it registered: the same.
+    let cancelled = CancellationToken::new();
+    let mut late = lease(cancelled.clone());
+    cancelled.cancel();
+    assert!(late.activate().is_err());
+    assert!(late.queue().is_none());
+
+    // Active, then its session goes: it drains, still listed, and receives nothing.
+    let mut active = lease(CancellationToken::new());
+    active.activate().unwrap();
+    assert!(active.queue().is_some());
+    active.end_session();
+    assert!(active.registered() && active.queue().is_none());
+    assert!(!active.cancel.is_cancelled());
+    assert!(active.activate().is_err(), "a lease activates once");
+}
