@@ -719,9 +719,7 @@ async fn replay(
 /// The agents being watched in one or more sessions of a host, kept current from Rex's events.
 pub(crate) struct Watch {
     sessions: Vec<String>,
-    pub agents: HashMap<String, AgentState>,
-    /// Watched block IDs in the order they were given or appeared.
-    pub order: Vec<String>,
+    pub agents: Watched,
     raw: String,
     /// What each agent was doing as of `raw`: only a change from it wakes a wait.
     seen: BTreeMap<String, String>,
@@ -729,9 +727,63 @@ pub(crate) struct Watch {
     changed_since: Vec<String>,
     /// Add panes in the watched sessions that start reporting while the watch runs.
     adopt: bool,
-    /// Every report counts, as with a plain event cursor.
-    every_report: bool,
+    origin: Origin,
     pub gap: bool,
+}
+
+/// What a watch counts as a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// No cursor: what each agent is doing as the watch starts is the baseline.
+    Fresh,
+    /// An agents cursor: what the caller last saw is the baseline, and the events since it are
+    /// replayed, so an agent that changed and changed back still counts.
+    Resumed,
+    /// A plain event cursor: every report after it counts, even one that changes nothing.
+    EveryReport,
+}
+
+/// The agents a watch follows, in the order they were given or appeared. Agents are only ever
+/// added, never removed, so the order and the states always name the same panes.
+#[derive(Default)]
+pub(crate) struct Watched {
+    order: Vec<String>,
+    states: HashMap<String, AgentState>,
+}
+
+impl Watched {
+    /// Starts following a pane, keyed by its block ID. A pane already followed keeps its place.
+    fn add(&mut self, agent: AgentState) {
+        if !self.states.contains_key(&agent.block_id) {
+            self.order.push(agent.block_id.clone());
+        }
+        self.states.insert(agent.block_id.clone(), agent);
+    }
+
+    pub fn get(&self, block: &str) -> Option<&AgentState> {
+        self.states.get(block)
+    }
+
+    fn get_mut(&mut self, block: &str) -> Option<&mut AgentState> {
+        self.states.get_mut(block)
+    }
+
+    /// The followed agents, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &AgentState> {
+        self.order.iter().map(|block| &self.states[block])
+    }
+
+    pub fn blocks(&self) -> &[String] {
+        &self.order
+    }
+}
+
+impl<Q: AsRef<str> + ?Sized> std::ops::Index<&Q> for Watched {
+    type Output = AgentState;
+
+    fn index(&self, block: &Q) -> &AgentState {
+        &self.states[block.as_ref()]
+    }
 }
 
 /// What a wait on a [`Watch`] ended with.
@@ -763,15 +815,15 @@ impl Watch {
             client.control().ensure_attached(session).await?;
         }
         let mut replayed = Replayed::default();
-        let (raw, seen, every_report) = match after.map(decode_cursor) {
+        let (raw, seen, origin) = match after.map(decode_cursor) {
             Some((saved, Some(seen))) => {
                 replayed = Box::pin(replay(client, &saved, &seen, &sessions)).await?;
-                (replayed.end.clone(), seen, false)
+                (replayed.end.clone(), seen, Origin::Resumed)
             }
-            Some((raw, None)) => (raw, BTreeMap::new(), true),
+            Some((raw, None)) => (raw, BTreeMap::new(), Origin::EveryReport),
             None => match start {
-                Some(cursor) => (cursor, BTreeMap::new(), false),
-                None => (cursor_now(client).await?, BTreeMap::new(), false),
+                Some(cursor) => (cursor, BTreeMap::new(), Origin::Fresh),
+                None => (cursor_now(client).await?, BTreeMap::new(), Origin::Fresh),
             },
         };
         // A pane that started reporting since the saved cursor, in a watched session.
@@ -787,16 +839,14 @@ impl Watch {
         }
         let mut watch = Watch {
             sessions,
-            agents: HashMap::new(),
-            order: Vec::new(),
+            agents: Watched::default(),
             raw,
             seen,
             changed_since: Vec::new(),
             adopt,
-            every_report,
+            origin,
             gap: replayed.gap,
         };
-        let fresh = after.is_none();
         for (block, read) in Box::pin(read_states(client, &blocks, timeout)).await {
             let (session, _, label) = blocks
                 .iter()
@@ -818,17 +868,15 @@ impl Watch {
             agent.reported |= watch.seen.get(&block).is_some_and(|k| k != "none")
                 || replay.is_some_and(|(_, _, reported)| *reported);
             let key = seen_key(&agent);
-            if !fresh
-                && !watch.every_report
+            if origin == Origin::Resumed
                 && (watch.seen.get(&block) != Some(&key) || replay.is_some() || watch.gap)
             {
                 watch.changed_since.push(block.clone());
             }
-            if fresh || !watch.every_report {
+            if origin != Origin::EveryReport {
                 watch.seen.insert(block.clone(), key);
             }
-            watch.order.push(block.clone());
-            watch.agents.insert(block, agent);
+            watch.agents.add(agent);
         }
         Ok(watch)
     }
@@ -841,14 +889,10 @@ impl Watch {
 
     /// The watched agents in one of `states`, in watch order.
     pub fn matching(&self, states: &[AgentStatus]) -> Vec<String> {
-        self.order
+        self.agents
             .iter()
-            .filter(|b| {
-                self.agents
-                    .get(*b)
-                    .is_some_and(|a| self.is_agent(a) && states.contains(&a.state))
-            })
-            .cloned()
+            .filter(|a| self.is_agent(a) && states.contains(&a.state))
+            .map(|a| a.block_id.clone())
             .collect()
     }
 
@@ -858,7 +902,7 @@ impl Watch {
             .iter()
             .filter(|b| {
                 self.agents
-                    .get(*b)
+                    .get(b)
                     .is_some_and(|a| self.is_agent(a) && states.contains(&a.state))
             })
             .cloned()
@@ -867,15 +911,20 @@ impl Watch {
 
     /// The cursor to hand back: Rex's position, and what each watched agent was doing.
     pub fn cursor(&self) -> String {
-        if self.every_report {
+        if self.origin == Origin::EveryReport {
             return self.raw.clone();
         }
         let seen = self
-            .order
+            .agents
             .iter()
-            .filter_map(|b| self.agents.get(b).map(|a| (b.clone(), seen_key(a))))
+            .map(|a| (a.block_id.clone(), seen_key(a)))
             .collect();
         encode_cursor(&self.raw, &seen)
+    }
+
+    /// Ends the watch, giving back one agent's final state.
+    pub fn into_agent(mut self, block: &str) -> AgentState {
+        self.agents.states.remove(block).expect("watched")
     }
 
     /// Reads one block's status again, keeping what the watch knew of its previous state.
@@ -908,7 +957,7 @@ impl Watch {
             client.control().ensure_attached(session).await?;
         }
         self.raw = cursor_now(client).await?;
-        for block in self.order.clone() {
+        for block in self.agents.blocks().to_vec() {
             match self.reread(client, &block, timeout).await {
                 Ok(()) => {}
                 Err(e) if e.is(ErrorCode::RexNotFound) || e.is(ErrorCode::RexBlockClosed) => {
@@ -959,14 +1008,10 @@ impl Watch {
                 // The fresh reads replace the events: carry on after them.
                 Box::pin(self.refresh(client, timeout)).await?;
                 let hits: Vec<String> = self
-                    .order
+                    .agents
                     .iter()
-                    .filter(|b| {
-                        self.agents
-                            .get(*b)
-                            .is_some_and(|a| self.is_agent(a) && done(b, a))
-                    })
-                    .cloned()
+                    .filter(|a| self.is_agent(a) && done(&a.block_id, a))
+                    .map(|a| a.block_id.clone())
                     .collect();
                 if !hits.is_empty() {
                     return Ok(Waited::Matched(hits));
@@ -993,9 +1038,7 @@ impl Watch {
                 else {
                     continue;
                 };
-                self.order.push(block.clone());
-                self.agents
-                    .insert(block.clone(), blank(&session, &block, None));
+                self.agents.add(blank(&session, &block, None));
             }
             let agent = self.agents.get_mut(&block).expect("watched");
             for change in changes {
@@ -1003,7 +1046,7 @@ impl Watch {
             }
             let key = seen_key(agent);
             let unchanged = self.seen.insert(block.clone(), key.clone()) == Some(key);
-            if unchanged && !self.every_report {
+            if unchanged && self.origin != Origin::EveryReport {
                 continue;
             }
             let agent = &self.agents[&block];

@@ -1470,7 +1470,7 @@ impl RexDispatcher {
                 .await
                 .map_err(in_pane)?;
         }
-        let mut agent = watch.agents.remove(&block_id).expect("watched");
+        let mut agent = watch.into_agent(&block_id);
         let may_read_commands = self.principal.policy.has_scope(rex_policy::Scope::RexFiles);
         agents::add_resume(client, &mut agent, may_read_commands, timeout).await;
         Ok(t::AgentStarted { window_id, agent })
@@ -1652,8 +1652,7 @@ impl RexDispatcher {
             ));
         }
         let wait_for_finish = args.finish == Some(true);
-        let not_sent =
-            |watch: &mut agents::Watch| Acted::NotSent.output(wait_for_finish, watch, &block_id);
+        let not_sent = |watch| Acted::NotSent.output(wait_for_finish, watch, &block_id);
 
         if let Some(when) = &args.when
             && !when.contains(&watch.agents[&block_id].state)
@@ -1666,7 +1665,7 @@ impl RexDispatcher {
             if matches!(waited, agents::Waited::TimedOut)
                 || watch.agents[&block_id].state == t::AgentStatus::Exited
             {
-                return Ok(not_sent(&mut watch));
+                return Ok(not_sent(watch));
             }
         }
 
@@ -1705,7 +1704,7 @@ impl RexDispatcher {
                 .as_ref()
                 .is_some_and(|when| !when.contains(&before.state))
         {
-            return Ok(not_sent(&mut watch));
+            return Ok(not_sent(watch));
         }
         if let Some(action) = &args.action {
             keys = parse(&agents::action_keys(&before, action)?)?;
@@ -1796,7 +1795,7 @@ impl RexDispatcher {
         };
         self.recheck_sessions(op_name, host, std::slice::from_ref(&session_id), timeout)
             .await?;
-        Ok(acted.output(wait_for_finish, &mut watch, &block_id))
+        Ok(acted.output(wait_for_finish, watch, &block_id))
     }
 
     async fn dispatch_composed(
@@ -2392,19 +2391,14 @@ impl Acted {
         }
     }
 
-    fn output(
-        self,
-        wait_for_finish: bool,
-        watch: &mut agents::Watch,
-        block_id: &str,
-    ) -> t::AgentActed {
+    fn output(self, wait_for_finish: bool, watch: agents::Watch, block_id: &str) -> t::AgentActed {
         let (sent, confirmed, finished) = self.flags(wait_for_finish);
         t::AgentActed {
             sent,
             confirmed,
             finished,
             cursor: watch.cursor(),
-            agent: watch.agents.remove(block_id).expect("watched"),
+            agent: watch.into_agent(block_id),
         }
     }
 }
