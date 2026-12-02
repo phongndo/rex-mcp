@@ -345,13 +345,15 @@ fn fill_from_record(agent: &mut AgentState, record: &Value) {
 
 /// A program reporting after an exit is a new one in the same pane. Of the old one, only what
 /// belongs to the pane carries over: which pane it is, what runs in its foreground, and its
-/// state for `apply` to record as the previous one. Anything else, a field added later
-/// included, starts blank.
+/// state for `apply` to record as the previous one. The tasks carry over too: the exit
+/// cleared the old program's, so any there now the new one reported before its status.
+/// Anything else, a field added later included, starts blank.
 fn start_new_program(agent: &mut AgentState) {
     let fresh = blank(&agent.session_id, &agent.block_id, agent.label.take());
     *agent = AgentState {
         state: agent.state,
         process: agent.process.take(),
+        tasks: std::mem::take(&mut agent.tasks),
         ..fresh
     };
 }
@@ -1271,6 +1273,26 @@ mod tests {
         assert_eq!(a.process.as_deref(), Some("zsh"));
         assert_eq!(a.label.as_deref(), Some("pane"));
         assert_eq!(a.previous_state, Some(AgentStatus::Exited));
+    }
+
+    #[test]
+    fn a_new_program_keeps_the_tasks_it_reported_before_its_status() {
+        let mut a = agent();
+        apply(&mut a, Change::Status(json!({ "state": "working" })));
+        apply(
+            &mut a,
+            Change::Task("old".into(), Some(json!({ "state": "working" }))),
+        );
+        apply(&mut a, Change::Exited(Some(0)));
+        assert!(a.tasks.is_empty(), "an exit ends the old program's tasks");
+
+        apply(
+            &mut a,
+            Change::Task("t1".into(), Some(json!({ "state": "working" }))),
+        );
+        apply(&mut a, Change::Status(json!({ "state": "working" })));
+        let ids: Vec<_> = a.tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["t1"]);
     }
 
     #[test]
