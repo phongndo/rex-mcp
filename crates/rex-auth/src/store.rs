@@ -356,6 +356,9 @@ pub struct IssuedToken {
 #[derive(Clone, Debug, Serialize)]
 pub struct TokenSummary {
     pub id: String,
+    /// The grant it belongs to, the same for every token refreshed from it. Revoking by this
+    /// ID works after the token itself is pruned.
+    pub grant_id: String,
     pub label: String,
     pub kind: TokenKind,
     pub scopes: Vec<String>,
@@ -947,6 +950,7 @@ impl AuthStore {
                 .values()
                 .map(|t| TokenSummary {
                     id: t.id.clone(),
+                    grant_id: t.grant_id(),
                     label: t.label.clone(),
                     kind: t.kind,
                     scopes: t
@@ -964,8 +968,21 @@ impl AuthStore {
         })
     }
 
+    /// Revokes a token and its grant, given the ID of either. A grant's ID stays valid while
+    /// its old tokens are pruned.
     pub fn revoke_token(&self, id: &str) -> Result<(), AuthError> {
-        self.db.update(|state| revoke_family(state, id))
+        self.db.update(|state| {
+            let token = match state.tokens.get(id) {
+                Some(token) => token.id.clone(),
+                None => state
+                    .tokens
+                    .values()
+                    .find(|t| t.grant_id() == id)
+                    .map(|t| t.id.clone())
+                    .ok_or_else(|| AuthError::NotFound(id.to_owned()))?,
+            };
+            revoke_family(state, &token)
+        })
     }
 }
 
@@ -980,14 +997,14 @@ fn prune_approvals(state: &mut PersistedState, now: i64) {
 /// Expired tokens stay listed this long, like decided approvals, before they are pruned.
 const SPENT_TOKEN_RETENTION_SECS: i64 = 24 * 3600;
 
-/// Drops credentials that can never be used again, so the store doesn't grow with every
-/// refresh: used or expired pairing and authorization codes, and tokens a day past their
-/// expiry.
+/// Drops credentials that can never be used again: used or expired pairing and authorization
+/// codes, and tokens a day past their expiry.
 ///
-/// A grant's refresh tokens go together, once none of the grant's tokens is active: presenting
-/// a replaced one revokes the grant (see `rotate_refresh`), and a thief who keeps refreshing
-/// keeps the grant alive, so its rightful holder's old token must still be recognized however
-/// old it is. The cost is one record per refresh while a grant is in use. Call this after
+/// Refresh tokens are the exception. Presenting a replaced one revokes everything it would
+/// revoke (see `revocation_scope`), and a thief who keeps refreshing keeps that scope active,
+/// so its rightful holder's old token must still be recognized however old it is. A scope's
+/// refresh tokens therefore go together, once none of its tokens is active. The cost is that
+/// the store grows by one record per refresh for as long as a grant is in use. Call this after
 /// minting, so the grant being refreshed counts as active.
 fn prune_spent(state: &mut PersistedState, now: i64) {
     state
@@ -996,21 +1013,52 @@ fn prune_spent(state: &mut PersistedState, now: i64) {
     state
         .auth_codes
         .retain(|_, c| !c.consumed && c.expires_at_unix > now);
-    let active_grants: HashSet<String> = state
-        .tokens
+    let tokens = &state.tokens;
+    let active: HashSet<String> = tokens
         .values()
         .filter(|t| t.is_active(now))
-        .map(StoredToken::grant_id)
+        .map(|t| revocation_scope(tokens, t))
         .collect();
-    let before = state.tokens.len();
-    state.tokens.retain(|_, t| {
-        let listed = t
-            .expires_at_unix
-            .is_none_or(|expires| expires + SPENT_TOKEN_RETENTION_SECS > now);
-        listed || t.kind == TokenKind::OAuthRefresh && active_grants.contains(&t.grant_id())
-    });
-    if state.tokens.len() != before {
+    // Compared this way round, an expiry near `i64::MAX` can't overflow.
+    let listed_after = now.saturating_sub(SPENT_TOKEN_RETENTION_SECS);
+    let spent: Vec<String> = tokens
+        .values()
+        .filter(|t| {
+            let listed = t.expires_at_unix.is_none_or(|e| e > listed_after);
+            let replayable =
+                t.kind == TokenKind::OAuthRefresh && active.contains(&revocation_scope(tokens, t));
+            !listed && !replayable
+        })
+        .map(|t| t.id.clone())
+        .collect();
+    if !spent.is_empty() {
+        for id in &spent {
+            state.tokens.remove(id);
+        }
         state.rebuild_token_index();
+    }
+}
+
+/// The OAuth client of a credential from before grants had IDs, or of one refreshed from such a
+/// credential. Such credentials can't be told apart by grant.
+fn legacy_client<'a>(
+    tokens: &'a BTreeMap<String, StoredToken>,
+    token: &'a StoredToken,
+) -> Option<&'a str> {
+    token.principal_id.strip_prefix("oauth:").or_else(|| {
+        tokens
+            .get(token.principal_id.strip_prefix("legacy:")?)?
+            .principal_id
+            .strip_prefix("oauth:")
+    })
+}
+
+/// What revoking `token` revokes, named: its grant, or for a legacy credential every credential
+/// of its OAuth client, the legacy siblings and what was refreshed from them.
+fn revocation_scope(tokens: &BTreeMap<String, StoredToken>, token: &StoredToken) -> String {
+    match legacy_client(tokens, token) {
+        Some(client) => format!("oauth:{client}"),
+        None => token.grant_id(),
     }
 }
 
@@ -1022,15 +1070,8 @@ fn revoke_family(state: &mut PersistedState, id: &str) -> Result<(), AuthError> 
     let grant = token.grant_id();
     // Legacy records have no pair identifier. Keep ownership identities isolated, but
     // revoke all ambiguous legacy siblings and their descendants on explicit revocation.
-    let legacy_client = token.principal_id.strip_prefix("oauth:").or_else(|| {
-        grant
-            .strip_prefix("legacy:")
-            .and_then(|id| state.tokens.get(id))?
-            .principal_id
-            .strip_prefix("oauth:")
-    });
-    let mut grants = std::collections::HashSet::from([grant]);
-    if let Some(client) = legacy_client {
+    let mut grants = HashSet::from([grant]);
+    if let Some(client) = legacy_client(&state.tokens, token) {
         grants.extend(
             state
                 .tokens
@@ -1333,6 +1374,108 @@ mod tests {
             store.verify_bearer(&latest.access_token, None).is_err(),
             "replaying a replaced refresh token revokes the grant"
         );
+    }
+
+    fn legacy_refresh(id: &str, raw: &str, expires_at_unix: i64, revoked: bool) -> StoredToken {
+        StoredToken {
+            id: id.into(),
+            label: "old client".into(),
+            token_hash: sha256_hex(raw.as_bytes()),
+            principal_id: "oauth:client".into(),
+            client_id: None,
+            kind: TokenKind::OAuthRefresh,
+            policy: GrantPolicy::from_preset(Preset::ReadOnly),
+            audience: None,
+            created_at_unix: expires_at_unix - 30 * 24 * 3600,
+            expires_at_unix: Some(expires_at_unix),
+            revoked,
+        }
+    }
+
+    #[test]
+    fn a_refresh_token_replaced_before_grant_ids_still_revokes_its_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(dir.path().join("auth.json")).unwrap();
+        let now = now_unix();
+        // Before grants had IDs: an old refresh token, replaced and long expired, and the one
+        // that replaced it. Each reads as a grant of its own.
+        store
+            .db
+            .update(|state| {
+                state.insert_token(legacy_refresh("rt_old", "old", now - 10 * 24 * 3600, true));
+                state.insert_token(legacy_refresh("rt_new", "new", now + 24 * 3600, false));
+                Ok(())
+            })
+            .unwrap();
+        // The client goes on refreshing after the upgrade, which prunes.
+        let latest = store.exchange_refresh_token("new", None).unwrap();
+        assert!(store.verify_bearer(&latest.access_token, None).is_ok());
+
+        assert!(store.exchange_refresh_token("old", None).is_err());
+        assert!(
+            store.verify_bearer(&latest.access_token, None).is_err(),
+            "replaying the old token revokes what its client was given since"
+        );
+    }
+
+    #[test]
+    fn a_token_expiring_at_the_end_of_time_is_kept() {
+        let mut state = PersistedState::default();
+        let mut token = legacy_refresh("tok_far", "far", i64::MAX - 1, false);
+        token.kind = TokenKind::Bearer;
+        token.principal_id = "bearer:tok_far".into();
+        state.insert_token(token);
+        prune_spent(&mut state, now_unix());
+        assert!(state.tokens.contains_key("tok_far"));
+    }
+
+    #[test]
+    fn a_grant_is_revocable_by_its_id_after_its_first_tokens_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(dir.path().join("auth.json")).unwrap();
+        let first = store
+            .db
+            .update(|state| {
+                Ok(mint_oauth_pair(
+                    state,
+                    "grant:a",
+                    Some("client"),
+                    "a",
+                    GrantPolicy::from_preset(Preset::ReadOnly),
+                    None,
+                ))
+            })
+            .unwrap();
+        let listed = store.list_tokens().unwrap();
+        let access = listed
+            .iter()
+            .find(|t| t.kind == TokenKind::OAuthAccess)
+            .unwrap();
+        assert_eq!(access.grant_id, "grant:a");
+        let (access_id, grant_id) = (access.id.clone(), access.grant_id.clone());
+        // Days later the first access token is pruned while the grant goes on refreshing.
+        store
+            .db
+            .update(|state| {
+                state.tokens.get_mut(&access_id).unwrap().expires_at_unix =
+                    Some(now_unix() - 3 * 24 * 3600);
+                Ok(())
+            })
+            .unwrap();
+        let latest = store
+            .exchange_refresh_token(&first.refresh_token, None)
+            .unwrap();
+        assert!(
+            store
+                .list_tokens()
+                .unwrap()
+                .iter()
+                .all(|t| t.id != access_id)
+        );
+
+        store.revoke_token(&grant_id).unwrap();
+        assert!(store.verify_bearer(&latest.access_token, None).is_err());
+        assert!(store.revoke_token("grant:nobody").is_err());
     }
 
     #[tokio::test]
