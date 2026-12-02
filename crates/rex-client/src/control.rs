@@ -185,9 +185,16 @@ struct Outbound {
 /// and the caller hears it may have run.
 async fn end_requests(outbound: &mut mpsc::Receiver<Outbound>, pending: &PendingRequests) {
     outbound.close();
+    // After the close, recv() still yields what is queued, and waits for a send that reserved
+    // its slot before the close but hasn't put its request in yet (try_recv would call the
+    // queue empty meanwhile). Then it returns None.
+    let mut unsent = Vec::new();
+    while let Some(request) = outbound.recv().await {
+        unsent.push(request.id);
+    }
     let mut pending = pending.lock().await;
-    while let Ok(request) = outbound.try_recv() {
-        if let Some(waiter) = pending.remove(&request.id) {
+    for id in unsent {
+        if let Some(waiter) = pending.remove(&id) {
             let _ = waiter.send(Reply::Unsent);
         }
     }
@@ -704,6 +711,27 @@ fn needs_auto_attach(method: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_request_whose_send_began_before_the_end_never_left_either() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let pending = PendingRequests::default();
+        let (waiter, reply) = oneshot::channel();
+        pending.lock().await.insert("late".to_owned(), waiter);
+        // A send that has its slot, but hasn't put the request in yet.
+        let permit = tx.reserve().await.unwrap();
+        let ending = {
+            let pending = pending.clone();
+            tokio::spawn(async move { end_requests(&mut rx, &pending).await })
+        };
+        tokio::task::yield_now().await;
+        permit.send(Outbound {
+            id: "late".to_owned(),
+            text: Utf8Bytes::default(),
+        });
+        ending.await.unwrap();
+        assert!(matches!(reply.await, Ok(Reply::Unsent)));
+    }
 
     #[tokio::test]
     async fn requests_still_queued_when_a_connection_ends_never_left() {
