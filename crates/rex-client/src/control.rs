@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::{REX_API_MAX_REVISION, REX_API_MIN_REVISION, RexConfig, RexEndpoint, RexError};
@@ -172,10 +172,11 @@ enum Reply {
 
 type PendingRequests = Arc<Mutex<HashMap<String, oneshot::Sender<Reply>>>>;
 
-/// A request queued for a connection's writer.
+/// A request queued for a connection's writer. The text is shared, not copied, when a request
+/// is sent again on a fresh connection.
 struct Outbound {
     id: String,
-    text: String,
+    text: Utf8Bytes,
 }
 
 /// Ends a connection's requests once its reader stops. The queue closes first, so from then a
@@ -213,7 +214,7 @@ impl Connection {
 struct Request<'a> {
     id: String,
     method: &'a str,
-    text: String,
+    text: Utf8Bytes,
 }
 
 /// Resolves when one particular control connection closes, even if `RexControl` later dials a
@@ -428,7 +429,11 @@ impl RexControl {
         }
         let text = serde_json::to_string(&msg)
             .map_err(|e| RexError::InvalidInput(format!("failed serializing request: {e}")))?;
-        Ok(Request { id, method, text })
+        Ok(Request {
+            id,
+            method,
+            text: text.into(),
+        })
     }
 
     /// Sends a request on `conn` and waits for its reply. `sent` says whether the writer took
@@ -610,7 +615,7 @@ impl RexControl {
                     outbound = rx.recv() => {
                         match outbound {
                             Some(request) => {
-                                if ws.send(Message::Text(request.text.into())).await.is_err() {
+                                if ws.send(Message::Text(request.text)).await.is_err() {
                                     break;
                                 }
                             }
@@ -709,7 +714,7 @@ mod tests {
             let (waiter, reply) = oneshot::channel();
             pending.lock().await.insert(id.to_owned(), waiter);
             waiters.push(reply);
-            let text = String::new();
+            let text = Utf8Bytes::default();
             tx.send(Outbound {
                 id: id.to_owned(),
                 text,
