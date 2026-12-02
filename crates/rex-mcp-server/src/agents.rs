@@ -321,10 +321,7 @@ fn clear_status(agent: &mut AgentState, state: AgentStatus) {
 fn fill_from_record(agent: &mut AgentState, record: &Value) {
     let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
     if agent.state == AgentStatus::Exited {
-        // A program reporting after an exit is a new one: the old one's exit code and
-        // process don't describe it.
-        agent.exit_code = None;
-        agent.owner_pid = None;
+        start_new_program(agent);
     }
     agent.reported = true;
     agent.state = status_of(record.get("state").and_then(Value::as_str).unwrap_or(""));
@@ -344,6 +341,37 @@ fn fill_from_record(agent: &mut AgentState, record: &Value) {
         agent.owner_pid = Some(pid);
     }
     agent.actions = actions_of(agent.app.as_deref(), agent.process.as_deref());
+}
+
+/// A program reporting after an exit is a new one in the same pane. Of the old one, only what
+/// belongs to the pane carries over: which pane it is, what runs in its foreground, and its
+/// state for `apply` to record as the previous one. Anything else, a field added later
+/// included, starts blank.
+fn start_new_program(agent: &mut AgentState) {
+    let fresh = blank(&agent.session_id, &agent.block_id, agent.label.take());
+    *agent = AgentState {
+        state: agent.state,
+        process: agent.process.take(),
+        ..fresh
+    };
+}
+
+/// What a watch knows of a pane after reading it again: the snapshot, plus what only the watch
+/// saw. A snapshot has no history, so the previous state comes from the watch. The process that
+/// reported carries over only while both describe the same program: once either shows an exit,
+/// the old owner would make the next shell prompt look like the new program quitting.
+pub(crate) fn merge_snapshot(known: &AgentState, fresh: AgentState) -> AgentState {
+    let same_program = known.state != AgentStatus::Exited && fresh.state != AgentStatus::Exited;
+    AgentState {
+        previous_state: if fresh.state == known.state {
+            known.previous_state
+        } else {
+            Some(known.state)
+        },
+        owner_pid: fresh.owner_pid.or(known.owner_pid.filter(|_| same_program)),
+        reported: fresh.reported || known.reported,
+        ..fresh
+    }
 }
 
 fn task_from_record(id: &str, record: &Value) -> AgentTask {
@@ -861,15 +889,7 @@ impl Watch {
         let (session, label) = (known.session_id.clone(), known.label.clone());
         let fresh = read_state(client, &session, block, label, timeout).await?;
         let agent = self.agents.get_mut(block).expect("watched");
-        let previous = agent.state;
-        *agent = AgentState {
-            previous_state: (fresh.state != previous)
-                .then_some(previous)
-                .or(agent.previous_state),
-            owner_pid: fresh.owner_pid.or(agent.owner_pid),
-            reported: fresh.reported || agent.reported,
-            ..fresh
-        };
+        *agent = merge_snapshot(agent, fresh);
         self.seen.insert(block.to_owned(), seen_key(agent));
         Ok(())
     }
@@ -1228,6 +1248,61 @@ mod tests {
             (a.state, a.previous_state, a.exit_code, a.owner_pid),
             (AgentStatus::Working, Some(AgentStatus::Exited), None, None)
         );
+    }
+
+    #[test]
+    fn a_new_program_after_an_exit_keeps_nothing_of_the_old_one() {
+        let mut a = agent();
+        a.label = Some("pane".into());
+        apply(&mut a, Change::Foreground(Some(10), Some("codex".into())));
+        apply(
+            &mut a,
+            Change::Status(json!({ "state": "working", "app": "codex", "owner": { "pid": 10 } })),
+        );
+        a.resume_withheld = Some(RESUME_WITHHELD.to_owned());
+        apply(&mut a, Change::Foreground(Some(9), Some("zsh".into())));
+        assert_eq!(a.state, AgentStatus::Exited);
+
+        // Something else reports from the shell's pane, without naming itself.
+        apply(&mut a, Change::Status(json!({ "state": "idle" })));
+        assert_eq!(a.app, None, "the old program's name");
+        assert_eq!(a.actions, ["clear"], "the old program's keys");
+        assert_eq!(a.resume_withheld, None, "the old program's session");
+        assert_eq!(a.process.as_deref(), Some("zsh"));
+        assert_eq!(a.label.as_deref(), Some("pane"));
+        assert_eq!(a.previous_state, Some(AgentStatus::Exited));
+    }
+
+    #[test]
+    fn rereading_keeps_the_owner_only_for_the_same_program() {
+        let mut known = agent();
+        apply(
+            &mut known,
+            Change::Status(json!({ "state": "working", "owner": { "pid": 10 } })),
+        );
+        // The same program, read from a snapshot that doesn't name its owner.
+        let same = merge_snapshot(&known, {
+            let mut b = agent();
+            apply(&mut b, Change::Status(json!({ "state": "done" })));
+            b
+        });
+        assert_eq!(
+            (same.owner_pid, same.previous_state),
+            (Some(10), Some(AgentStatus::Working))
+        );
+
+        // The snapshot shows it exited, then a new program in the pane.
+        let exited = merge_snapshot(&known, {
+            let mut b = agent();
+            apply(&mut b, Change::Exited(Some(0)));
+            b
+        });
+        assert_eq!(exited.owner_pid, None);
+        let mut b = agent();
+        apply(&mut b, Change::Status(json!({ "state": "working" })));
+        let next = merge_snapshot(&exited, b);
+        assert_eq!(next.owner_pid, None, "the exited program's process");
+        assert_eq!(next.previous_state, Some(AgentStatus::Exited));
     }
 
     #[test]
