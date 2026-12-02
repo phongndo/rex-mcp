@@ -1478,6 +1478,67 @@ mod tests {
         assert!(store.revoke_token("grant:nobody").is_err());
     }
 
+    /// Speed check, ignored by default. Run in release mode:
+    /// `cargo test --release -p rex-auth --lib -- --ignored --nocapture refresh_cost`
+    #[test]
+    #[ignore = "speed check; run in release mode"]
+    fn refresh_cost_as_a_grant_ages() {
+        for replaced in [0usize, 1_000, 10_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("auth.json");
+            let store = AuthStore::open(&path).unwrap();
+            let policy = GrantPolicy::from_preset(Preset::ReadOnly);
+            // A grant in use for a while: one replaced refresh token per refresh so far.
+            let mut pair = store
+                .db
+                .update(|state| {
+                    for n in 0..replaced {
+                        let mut old = legacy_refresh(
+                            &format!("rt_{n}"),
+                            &format!("old{n}"),
+                            now_unix() + 3600,
+                            true,
+                        );
+                        old.principal_id = "grant:a".into();
+                        old.client_id = Some("client".into());
+                        state.tokens.insert(old.id.clone(), old);
+                    }
+                    state.rebuild_token_index();
+                    Ok(mint_oauth_pair(
+                        state,
+                        "grant:a",
+                        Some("client"),
+                        "a",
+                        policy.clone(),
+                        None,
+                    ))
+                })
+                .unwrap();
+            let bytes = std::fs::metadata(&path).unwrap().len();
+            let mut times = Vec::new();
+            for _ in 0..21 {
+                let start = std::time::Instant::now();
+                pair = store
+                    .exchange_refresh_token(&pair.refresh_token, None)
+                    .unwrap();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            let mut state = store.db.read(|state| Ok(state.clone())).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..21 {
+                prune_spent(std::hint::black_box(&mut state), now_unix());
+            }
+            let prune = start.elapsed() / 21;
+            println!(
+                "{replaced:>6} replaced  {:>6} KiB  refresh {:>8.2} ms  of which prune {:>7.3} ms",
+                bytes / 1024,
+                times[10].as_secs_f64() * 1e3,
+                prune.as_secs_f64() * 1e3,
+            );
+        }
+    }
+
     #[tokio::test]
     async fn independent_writers_keep_all_grants_and_observe_revocation() {
         let dir = tempfile::tempdir().unwrap();

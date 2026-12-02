@@ -231,6 +231,22 @@ impl TerminalStreamParser {
                         *state = ParseState::Text;
                     }
                 }
+                // Nothing in a foreign body matters but an ESC, which may end it: skip to the
+                // next one, counting what's passed as output.
+                ParseState::Apc {
+                    body: ApcBody::Foreign,
+                    esc,
+                } if !*esc => match chunk[i..].iter().position(|&b| b == ESC) {
+                    Some(rel) => {
+                        output_bytes += rel;
+                        i += rel + 1;
+                        *esc = true;
+                    }
+                    None => {
+                        output_bytes += chunk.len() - i;
+                        i = chunk.len();
+                    }
+                },
                 ParseState::Apc { body, esc } => {
                     let b = chunk[i];
                     i += 1;
