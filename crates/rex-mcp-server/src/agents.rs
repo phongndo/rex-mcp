@@ -392,18 +392,19 @@ pub(crate) async fn read_state(
     let reply = client
         .call_block_method(session_id, block_id, "program_status", None, timeout)
         .await?;
+    // The snapshot goes through the same transitions as events, so both read a pane alike.
     for record in reply
         .get("records")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        match record_id(record) {
-            "" => fill_from_record(&mut agent, record),
-            id => agent.tasks.push(task_from_record(id, record)),
-        }
+        let change = match record_id(record) {
+            "" => Change::Status(record.clone()),
+            id => Change::Task(id.to_owned(), Some(record.clone())),
+        };
+        apply(&mut agent, change);
     }
-    agent.tasks.sort_by(|a, b| a.id.cmp(&b.id));
     // Done, error and idle records outlive the program; and a program that hasn't reported
     // yet is known only by its process name.
     let check = agent.app.is_none()
@@ -421,27 +422,20 @@ pub(crate) async fn read_state(
         let last_exit = process
             .pointer("/last_exit/exit_code")
             .and_then(Value::as_i64);
-        let running = process.get("foreground").is_some_and(|f| !f.is_null());
-        if let Some(code) = last_exit
-            && !running
-        {
-            clear_status(&mut agent, AgentStatus::Exited);
-            agent.exit_code = Some(code);
-            return Ok(agent);
-        }
-        let fg = process.get("foreground");
-        let pid = fg.and_then(|f| f.get("pid")).and_then(Value::as_i64);
-        let name = fg
-            .and_then(|f| f.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        agent.process = name.clone();
-        agent.actions = actions_of(agent.app.as_deref(), agent.process.as_deref());
-        if agent.state != AgentStatus::None && left_for_shell(agent.owner_pid, pid, name.as_deref())
-        {
-            clear_status(&mut agent, AgentStatus::Exited);
-        }
+        let fg = process.get("foreground").filter(|f| !f.is_null());
+        let change = match last_exit {
+            Some(code) if fg.is_none() => Change::Exited(Some(code)),
+            _ => Change::Foreground(
+                fg.and_then(|f| f.get("pid")).and_then(Value::as_i64),
+                fg.and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
+        };
+        apply(&mut agent, change);
     }
+    // A snapshot has no history: what it was before is for events to tell.
+    agent.previous_state = None;
     Ok(agent)
 }
 
