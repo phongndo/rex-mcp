@@ -1461,7 +1461,9 @@ pub struct AgentResume {
     pub trusted: bool,
 }
 
-/// A pane whose program reports its status, and that status.
+/// A pane whose program reports its status, and that status. Built from the server's own
+/// record of the agent (`agents::Agent::view`), which keeps each field with the states it
+/// belongs to.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentState {
@@ -1487,19 +1489,6 @@ pub struct AgentState {
     /// How to resume its session. Needs rex:files.
     pub resume: Option<AgentResume>,
     pub resume_withheld: Option<String>,
-    /// The process that last reported its status, to tell when it quits back to a shell.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub owner_pid: Option<i64>,
-    /// The terminal's foreground process name, which identifies a program before it reports.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub process: Option<String>,
-    /// Its program has reported a status at some point, which makes the pane an agent rather
-    /// than a terminal whose program merely exited.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub reported: bool,
 }
 
 /// A task an agent reports as a child record, such as a subagent.

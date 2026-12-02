@@ -102,7 +102,7 @@ pub(crate) fn profile_for(app: Option<&str>, process: Option<&str>) -> Option<&'
 }
 
 /// The keys for a named action on this agent, or why it can't be done.
-pub(crate) fn action_keys(agent: &AgentState, action: &str) -> Result<Vec<String>, ToolError> {
+pub(crate) fn action_keys(agent: &Agent, action: &str) -> Result<Vec<String>, ToolError> {
     let profile = profile_for(agent.app.as_deref(), agent.process.as_deref());
     let spec = profile.and_then(|p| p.actions.get(action));
     let Some(spec) = spec else {
@@ -125,8 +125,7 @@ pub(crate) fn action_keys(agent: &AgentState, action: &str) -> Result<Vec<String
     };
     if let Some(needle) = &spec.not_when_msg
         && agent
-            .msg
-            .as_deref()
+            .msg()
             .is_some_and(|m| m.to_lowercase().contains(&needle.to_lowercase()))
     {
         return Err(ToolError::invalid_input(format!(
@@ -140,7 +139,7 @@ pub(crate) fn action_keys(agent: &AgentState, action: &str) -> Result<Vec<String
 }
 
 /// The states that mean this agent finished a turn.
-pub(crate) fn finished_states(agent: &AgentState) -> Vec<AgentStatus> {
+pub(crate) fn finished_states(agent: &Agent) -> Vec<AgentStatus> {
     profile_for(agent.app.as_deref(), agent.process.as_deref())
         .and_then(|p| p.finished.clone())
         .unwrap_or_else(|| vec![AgentStatus::Done])
@@ -248,11 +247,188 @@ pub(crate) fn classify(ev: &RexEventMessage) -> Option<(Option<String>, String, 
     Some((session, block, changes))
 }
 
+/// An agent as this server tracks it. [`Agent::view`] gives the form tools return.
+///
+/// What only makes sense in some states lives inside them: why it is blocked, its progress,
+/// its message and its exit code can't outlast the state they describe. What is worked out from
+/// other fields, such as its named actions, isn't stored.
+#[derive(Clone, Debug)]
+pub(crate) struct Agent {
+    pub session_id: String,
+    pub block_id: String,
+    pub label: Option<String>,
+    pub status: Status,
+    /// The state before: `working` then `idle` usually means interrupted.
+    pub previous_state: Option<AgentStatus>,
+    /// The program's name for itself.
+    pub app: Option<String>,
+    pub updated_at: Option<String>,
+    pub tasks: Vec<AgentTask>,
+    /// How to resume its session, or that it was withheld.
+    pub resume: Option<Resume>,
+    /// The process that last reported its status, to tell when it quits back to a shell.
+    pub owner_pid: Option<i64>,
+    /// The terminal's foreground process name, which identifies a program before it reports.
+    pub process: Option<String>,
+    /// Its program has reported a status at some point, which makes the pane an agent rather
+    /// than a terminal whose program merely exited.
+    pub reported: bool,
+}
+
+/// What an agent is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// Nothing reported, or the report was withdrawn without the program quitting.
+    Silent,
+    /// The program's latest report, and the line it gave with it.
+    Reported { report: Report, msg: Option<String> },
+    /// The program quit.
+    Exited { code: Option<i64> },
+}
+
+/// A program's report of its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+    Working {
+        progress: Option<u64>,
+    },
+    /// `kind` is what it waits for: permission, question or auth.
+    Blocked {
+        kind: Option<String>,
+        progress: Option<u64>,
+    },
+    Done,
+    Error,
+    Idle,
+}
+
+/// How to resume an agent's session.
+#[derive(Clone, Debug)]
+pub(crate) enum Resume {
+    Command(AgentResume),
+    /// The grant may not read commands.
+    Withheld,
+}
+
+impl Status {
+    pub fn state(&self) -> AgentStatus {
+        match self {
+            Status::Silent => AgentStatus::None,
+            Status::Exited { .. } => AgentStatus::Exited,
+            Status::Reported { report, .. } => match report {
+                Report::Working { .. } => AgentStatus::Working,
+                Report::Blocked { .. } => AgentStatus::Blocked,
+                Report::Done => AgentStatus::Done,
+                Report::Error => AgentStatus::Error,
+                Report::Idle => AgentStatus::Idle,
+            },
+        }
+    }
+
+    /// A report, from a status record. Per the protocol, a state we don't know reads as idle.
+    /// Why it's blocked and its progress are kept only with the states they belong to.
+    fn from_record(record: &Value) -> Status {
+        let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
+        let progress = || record.get("progress").and_then(Value::as_u64);
+        let report = match status_of(record.get("state").and_then(Value::as_str).unwrap_or("")) {
+            AgentStatus::Working => Report::Working {
+                progress: progress(),
+            },
+            AgentStatus::Blocked => Report::Blocked {
+                kind: text("kind"),
+                progress: progress(),
+            },
+            AgentStatus::Done => Report::Done,
+            AgentStatus::Error => Report::Error,
+            _ => Report::Idle,
+        };
+        Status::Reported {
+            report,
+            msg: text("msg"),
+        }
+    }
+
+    fn msg(&self) -> Option<&str> {
+        match self {
+            Status::Reported { msg, .. } => msg.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn kind(&self) -> Option<&str> {
+        match self {
+            Status::Reported {
+                report: Report::Blocked { kind, .. },
+                ..
+            } => kind.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn progress(&self) -> Option<u64> {
+        match self {
+            Status::Reported {
+                report: Report::Working { progress } | Report::Blocked { progress, .. },
+                ..
+            } => *progress,
+            _ => None,
+        }
+    }
+}
+
+impl Agent {
+    pub fn state(&self) -> AgentStatus {
+        self.status.state()
+    }
+
+    pub fn msg(&self) -> Option<&str> {
+        self.status.msg()
+    }
+
+    pub fn exit_code(&self) -> Option<i64> {
+        match self.status {
+            Status::Exited { code } => code,
+            _ => None,
+        }
+    }
+
+    /// Named actions for rex_agents_act, from its profile.
+    pub fn actions(&self) -> Vec<String> {
+        actions_of(self.app.as_deref(), self.process.as_deref())
+    }
+
+    /// The agent as tools return it.
+    pub fn view(&self) -> AgentState {
+        let (resume, resume_withheld) = match &self.resume {
+            Some(Resume::Command(command)) => (Some(command.clone()), None),
+            Some(Resume::Withheld) => (None, Some(RESUME_WITHHELD.to_owned())),
+            None => (None, None),
+        };
+        AgentState {
+            session_id: self.session_id.clone(),
+            block_id: self.block_id.clone(),
+            label: self.label.clone(),
+            state: self.state(),
+            previous_state: self.previous_state,
+            kind: self.status.kind().map(str::to_owned),
+            msg: self.msg().map(str::to_owned),
+            app: self.app.clone(),
+            progress: self.status.progress(),
+            updated_at: self.updated_at.clone(),
+            exit_code: self.exit_code(),
+            actions: self.actions(),
+            tasks: self.tasks.clone(),
+            resume,
+            resume_withheld,
+        }
+    }
+}
+
 /// The state an agent is in after `change`, keeping what the change doesn't replace.
-pub(crate) fn apply(agent: &mut AgentState, change: Change) {
-    let previous = agent.state;
+pub(crate) fn apply(agent: &mut Agent, change: Change) {
+    let previous = agent.state();
     match change {
-        Change::Status(record) => fill_from_record(agent, &record),
+        Change::Status(record) => report(agent, &record),
         Change::Task(id, record) => {
             agent.tasks.retain(|t| t.id != id);
             if let Some(record) = record {
@@ -265,30 +441,26 @@ pub(crate) fn apply(agent: &mut AgentState, change: Change) {
             // foreground may only mean it opened an editor: a shell taking over is what makes
             // that an exit (see `Change::Foreground`). A program clearing its own record, or a
             // reset, only means it says nothing now.
-            let quit = matches!(reason.as_str(), "prompt" | "child_exited");
-            clear_status(
-                agent,
-                if quit {
-                    AgentStatus::Exited
-                } else {
-                    AgentStatus::None
-                },
-            );
-        }
-        Change::Exited(code) => {
-            clear_status(agent, AgentStatus::Exited);
-            agent.exit_code = code;
-        }
-        Change::Closed => clear_status(agent, AgentStatus::Exited),
-        Change::Foreground(pid, name) => {
-            agent.process = name.clone().or(agent.process.take());
-            agent.actions = actions_of(agent.app.as_deref(), agent.process.as_deref());
-            if left_for_shell(agent.owner_pid, pid, name.as_deref()) {
-                clear_status(agent, AgentStatus::Exited);
+            if matches!(reason.as_str(), "prompt" | "child_exited") {
+                exit(agent, None);
+            } else {
+                fall_silent(agent);
             }
         }
+        Change::Exited(code) => {
+            exit(agent, None);
+            // The terminal's own exit has the last word on the code, even after a quit.
+            agent.status = Status::Exited { code };
+        }
+        Change::Closed => exit(agent, None),
+        Change::Foreground(pid, name) => {
+            if left_for_shell(agent.owner_pid, pid, name.as_deref()) {
+                exit(agent, None);
+            }
+            agent.process = name.or(agent.process.take());
+        }
     }
-    if agent.state != previous {
+    if agent.state() != previous {
         agent.previous_state = Some(previous);
     }
 }
@@ -303,36 +475,29 @@ fn left_for_shell(owner: Option<i64>, foreground: Option<i64>, name: Option<&str
         && name.is_some_and(|n| SHELLS.contains(&n))
 }
 
-fn clear_status(agent: &mut AgentState, state: AgentStatus) {
-    // A later status removal for the same program doesn't undo an exit. Only a new status
-    // report does (see `fill_from_record`): that is a new program in the same pane.
-    if agent.state == AgentStatus::Exited {
-        return;
+/// Its program withdrew its report without quitting. An exit stands: only a new report undoes
+/// it (see `report`), as a new program in the same pane.
+fn fall_silent(agent: &mut Agent) {
+    if !matches!(agent.status, Status::Exited { .. }) {
+        agent.status = Status::Silent;
     }
-    agent.state = state;
-    agent.kind = None;
-    agent.msg = None;
-    agent.progress = None;
-    if state == AgentStatus::Exited {
+}
+
+/// Its program quit, which ends its tasks. A later exit doesn't replace an earlier one.
+fn exit(agent: &mut Agent, code: Option<i64>) {
+    if !matches!(agent.status, Status::Exited { .. }) {
+        agent.status = Status::Exited { code };
         agent.tasks.clear();
     }
 }
 
-fn fill_from_record(agent: &mut AgentState, record: &Value) {
+fn report(agent: &mut Agent, record: &Value) {
     let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
-    if agent.state == AgentStatus::Exited {
+    if matches!(agent.status, Status::Exited { .. }) {
         start_new_program(agent);
     }
     agent.reported = true;
-    agent.state = status_of(record.get("state").and_then(Value::as_str).unwrap_or(""));
-    // `kind` and `progress` only mean something with the states that carry them.
-    agent.kind = (agent.state == AgentStatus::Blocked)
-        .then(|| text("kind"))
-        .flatten();
-    agent.progress = matches!(agent.state, AgentStatus::Working | AgentStatus::Blocked)
-        .then(|| record.get("progress").and_then(Value::as_u64))
-        .flatten();
-    agent.msg = text("msg");
+    agent.status = Status::from_record(record);
     agent.app = text("effective_app")
         .or_else(|| text("app"))
         .or(agent.app.take());
@@ -340,18 +505,17 @@ fn fill_from_record(agent: &mut AgentState, record: &Value) {
     if let Some(pid) = record.pointer("/owner/pid").and_then(Value::as_i64) {
         agent.owner_pid = Some(pid);
     }
-    agent.actions = actions_of(agent.app.as_deref(), agent.process.as_deref());
 }
 
 /// A program reporting after an exit is a new one in the same pane. Of the old one, only what
 /// belongs to the pane carries over: which pane it is, what runs in its foreground, and its
-/// state for `apply` to record as the previous one. The tasks carry over too: the exit
+/// status for `apply` to record as the previous one. The tasks carry over too: the exit
 /// cleared the old program's, so any there now the new one reported before its status.
 /// Anything else, a field added later included, starts blank.
-fn start_new_program(agent: &mut AgentState) {
+fn start_new_program(agent: &mut Agent) {
     let fresh = blank(&agent.session_id, &agent.block_id, agent.label.take());
-    *agent = AgentState {
-        state: agent.state,
+    *agent = Agent {
+        status: std::mem::replace(&mut agent.status, Status::Silent),
         process: agent.process.take(),
         tasks: std::mem::take(&mut agent.tasks),
         ..fresh
@@ -362,13 +526,13 @@ fn start_new_program(agent: &mut AgentState) {
 /// saw. A snapshot has no history, so the previous state comes from the watch. The process that
 /// reported carries over only while both describe the same program: once either shows an exit,
 /// the old owner would make the next shell prompt look like the new program quitting.
-pub(crate) fn merge_snapshot(known: &AgentState, fresh: AgentState) -> AgentState {
-    let same_program = known.state != AgentStatus::Exited && fresh.state != AgentStatus::Exited;
-    AgentState {
-        previous_state: if fresh.state == known.state {
+pub(crate) fn merge_snapshot(known: &Agent, fresh: Agent) -> Agent {
+    let same_program = known.state() != AgentStatus::Exited && fresh.state() != AgentStatus::Exited;
+    Agent {
+        previous_state: if fresh.state() == known.state() {
             known.previous_state
         } else {
-            Some(known.state)
+            Some(known.state())
         },
         owner_pid: fresh.owner_pid.or(known.owner_pid.filter(|_| same_program)),
         reported: fresh.reported || known.reported,
@@ -386,23 +550,17 @@ fn task_from_record(id: &str, record: &Value) -> AgentTask {
     }
 }
 
-pub(crate) fn blank(session_id: &str, block_id: &str, label: Option<String>) -> AgentState {
-    AgentState {
+pub(crate) fn blank(session_id: &str, block_id: &str, label: Option<String>) -> Agent {
+    Agent {
         session_id: session_id.to_owned(),
         block_id: block_id.to_owned(),
         label,
-        state: AgentStatus::None,
+        status: Status::Silent,
         previous_state: None,
-        kind: None,
-        msg: None,
         app: None,
-        progress: None,
         updated_at: None,
-        exit_code: None,
-        actions: actions_of(None, None),
         tasks: Vec::new(),
         resume: None,
-        resume_withheld: None,
         owner_pid: None,
         process: None,
         reported: false,
@@ -417,7 +575,7 @@ pub(crate) async fn read_state(
     block_id: &str,
     label: Option<String>,
     timeout: Option<Duration>,
-) -> Result<AgentState, ToolError> {
+) -> Result<Agent, ToolError> {
     let mut agent = blank(session_id, block_id, label);
     let reply = client
         .call_block_method(session_id, block_id, "program_status", None, timeout)
@@ -439,7 +597,7 @@ pub(crate) async fn read_state(
     // yet is known only by its process name.
     let check = agent.app.is_none()
         || matches!(
-            agent.state,
+            agent.state(),
             AgentStatus::Done | AgentStatus::Error | AgentStatus::Idle
         );
     if check
@@ -472,7 +630,7 @@ pub(crate) async fn read_state(
 /// Adds how to resume the agent's session, or says it was withheld.
 pub(crate) async fn add_resume(
     client: &RexHostClient,
-    agent: &mut AgentState,
+    agent: &mut Agent,
     may_read_commands: bool,
     timeout: Option<Duration>,
 ) {
@@ -507,7 +665,7 @@ pub(crate) async fn add_resume(
         return;
     };
     if !may_read_commands {
-        agent.resume_withheld = Some(RESUME_WITHHELD.to_owned());
+        agent.resume = Some(Resume::Withheld);
         return;
     }
     let command = record
@@ -520,7 +678,7 @@ pub(crate) async fn add_resume(
                 .collect()
         })
         .unwrap_or_default();
-    agent.resume = Some(AgentResume {
+    agent.resume = Some(Resume::Command(AgentResume {
         program: record
             .get("program")
             .and_then(Value::as_str)
@@ -528,7 +686,7 @@ pub(crate) async fn add_resume(
         command,
         cwd: record.get("cwd").and_then(Value::as_str).map(str::to_owned),
         trusted: record.get("trusted").and_then(Value::as_bool) == Some(true),
-    });
+    }));
 }
 
 /// The terminal panes of a session, with their labels.
@@ -563,7 +721,7 @@ pub(crate) async fn read_states(
     client: &RexHostClient,
     blocks: &[(String, String, Option<String>)],
     timeout: Option<Duration>,
-) -> Vec<(String, Result<AgentState, ToolError>)> {
+) -> Vec<(String, Result<Agent, ToolError>)> {
     let reads = blocks.iter().map(|(session, block, label)| async move {
         let read = read_state(client, session, block, label.clone(), timeout).await;
         (block.clone(), read)
@@ -598,12 +756,12 @@ struct CursorData {
 
 /// What an agent is doing, as far as waking a wait goes: its state, and for a blocked one, what
 /// it waits for, so a second prompt right after the first still counts as a change.
-pub(crate) fn seen_key(agent: &AgentState) -> String {
-    match agent.state {
+pub(crate) fn seen_key(agent: &Agent) -> String {
+    match agent.state() {
         AgentStatus::Blocked => format!(
             "blocked:{}:{}",
-            agent.kind.as_deref().unwrap_or(""),
-            agent.msg.as_deref().unwrap_or("")
+            agent.status.kind().unwrap_or(""),
+            agent.msg().unwrap_or("")
         ),
         state => serde_json::to_value(state)
             .ok()
@@ -638,18 +796,34 @@ fn decode_cursor(cursor: &str) -> (String, Option<BTreeMap<String, String>>) {
 // ---------------------------------------------------------------------------------------------
 
 /// An agent in the state a cursor's seen key records, to replay later events onto.
-fn from_seen(block_id: &str, key: &str) -> AgentState {
+fn from_seen(block_id: &str, key: &str) -> Agent {
     let mut agent = blank("", block_id, None);
     let text = |s: &str| (!s.is_empty()).then(|| s.to_owned());
-    if let Some(rest) = key.strip_prefix("blocked:") {
+    agent.status = if let Some(rest) = key.strip_prefix("blocked:") {
         let (kind, msg) = rest.split_once(':').unwrap_or((rest, ""));
-        agent.state = AgentStatus::Blocked;
-        agent.kind = text(kind);
-        agent.msg = text(msg);
+        Status::Reported {
+            report: Report::Blocked {
+                kind: text(kind),
+                progress: None,
+            },
+            msg: text(msg),
+        }
     } else {
-        agent.state = serde_json::from_value(json!(key)).unwrap_or(AgentStatus::None);
-    }
-    agent.reported = agent.state != AgentStatus::None;
+        let report = |report| Status::Reported { report, msg: None };
+        match serde_json::from_value(json!(key)).unwrap_or(AgentStatus::None) {
+            AgentStatus::None => Status::Silent,
+            AgentStatus::Exited => Status::Exited { code: None },
+            AgentStatus::Working => report(Report::Working { progress: None }),
+            AgentStatus::Blocked => report(Report::Blocked {
+                kind: None,
+                progress: None,
+            }),
+            AgentStatus::Done => report(Report::Done),
+            AgentStatus::Error => report(Report::Error),
+            AgentStatus::Idle => report(Report::Idle),
+        }
+    };
+    agent.reported = agent.state() != AgentStatus::None;
     agent
 }
 
@@ -676,7 +850,7 @@ async fn replay(
     sessions: &[String],
 ) -> Result<Replayed, ToolError> {
     let session_filter = (sessions.len() == 1).then(|| sessions[0].as_str());
-    let mut shadows: HashMap<String, (AgentState, String)> = HashMap::new();
+    let mut shadows: HashMap<String, (Agent, String)> = HashMap::new();
     let mut out = Replayed::default();
     let mut raw = saved.to_owned();
     loop {
@@ -748,28 +922,28 @@ enum Origin {
 #[derive(Default)]
 pub(crate) struct Watched {
     order: Vec<String>,
-    states: HashMap<String, AgentState>,
+    states: HashMap<String, Agent>,
 }
 
 impl Watched {
     /// Starts following a pane, keyed by its block ID. A pane already followed keeps its place.
-    fn add(&mut self, agent: AgentState) {
+    fn add(&mut self, agent: Agent) {
         if !self.states.contains_key(&agent.block_id) {
             self.order.push(agent.block_id.clone());
         }
         self.states.insert(agent.block_id.clone(), agent);
     }
 
-    pub fn get(&self, block: &str) -> Option<&AgentState> {
+    pub fn get(&self, block: &str) -> Option<&Agent> {
         self.states.get(block)
     }
 
-    fn get_mut(&mut self, block: &str) -> Option<&mut AgentState> {
+    fn get_mut(&mut self, block: &str) -> Option<&mut Agent> {
         self.states.get_mut(block)
     }
 
     /// The followed agents, in order.
-    pub fn iter(&self) -> impl Iterator<Item = &AgentState> {
+    pub fn iter(&self) -> impl Iterator<Item = &Agent> {
         self.order.iter().map(|block| &self.states[block])
     }
 
@@ -779,9 +953,9 @@ impl Watched {
 }
 
 impl<Q: AsRef<str> + ?Sized> std::ops::Index<&Q> for Watched {
-    type Output = AgentState;
+    type Output = Agent;
 
-    fn index(&self, block: &Q) -> &AgentState {
+    fn index(&self, block: &Q) -> &Agent {
         &self.states[block.as_ref()]
     }
 }
@@ -857,7 +1031,7 @@ impl Watch {
                 // A pane that is gone reads as exited, once, rather than failing the wait.
                 Err(e) if e.is(ErrorCode::RexNotFound) || e.is(ErrorCode::RexBlockClosed) => {
                     let mut gone = blank(session, &block, label.clone());
-                    clear_status(&mut gone, AgentStatus::Exited);
+                    exit(&mut gone, None);
                     gone
                 }
                 Err(e) => return Err(e),
@@ -883,7 +1057,7 @@ impl Watch {
 
     /// Whether a pane counts as an agent here: anything named explicitly, or, when adopting,
     /// a pane whose program has reported a status. A plain terminal that exits is not one.
-    fn is_agent(&self, agent: &AgentState) -> bool {
+    fn is_agent(&self, agent: &Agent) -> bool {
         !self.adopt || agent.reported
     }
 
@@ -891,7 +1065,7 @@ impl Watch {
     pub fn matching(&self, states: &[AgentStatus]) -> Vec<String> {
         self.agents
             .iter()
-            .filter(|a| self.is_agent(a) && states.contains(&a.state))
+            .filter(|a| self.is_agent(a) && states.contains(&a.state()))
             .map(|a| a.block_id.clone())
             .collect()
     }
@@ -903,7 +1077,7 @@ impl Watch {
             .filter(|b| {
                 self.agents
                     .get(b)
-                    .is_some_and(|a| self.is_agent(a) && states.contains(&a.state))
+                    .is_some_and(|a| self.is_agent(a) && states.contains(&a.state()))
             })
             .cloned()
             .collect()
@@ -923,7 +1097,7 @@ impl Watch {
     }
 
     /// Ends the watch, giving back one agent's final state.
-    pub fn into_agent(mut self, block: &str) -> AgentState {
+    pub fn into_agent(mut self, block: &str) -> Agent {
         self.agents.states.remove(block).expect("watched")
     }
 
@@ -979,7 +1153,7 @@ impl Watch {
         client: &RexHostClient,
         deadline: Instant,
         timeout: Option<Duration>,
-        mut done: impl FnMut(&str, &AgentState) -> bool,
+        mut done: impl FnMut(&str, &Agent) -> bool,
     ) -> Result<Waited, ToolError> {
         let session_filter = (self.sessions.len() == 1).then(|| self.sessions[0].clone());
         loop {
@@ -1059,7 +1233,7 @@ impl Watch {
     pub fn states_of(&self, blocks: &[String]) -> Vec<AgentState> {
         blocks
             .iter()
-            .filter_map(|b| self.agents.get(b).cloned())
+            .filter_map(|b| self.agents.get(b).map(Agent::view))
             .collect()
     }
 }
@@ -1132,7 +1306,7 @@ mod tests {
         }))
     }
 
-    fn agent() -> AgentState {
+    fn agent() -> Agent {
         blank("session:s", "block:a", None)
     }
 
@@ -1190,19 +1364,19 @@ mod tests {
             Change::Status(json!({ "state": "done", "owner": { "pid": 10, "name": "claude" } })),
         );
         apply(&mut a, Change::Foreground(Some(11), Some("vim".into())));
-        assert_eq!(a.state, AgentStatus::Done);
+        assert_eq!(a.state(), AgentStatus::Done);
         apply(&mut a, Change::Foreground(Some(10), Some("claude".into())));
-        assert_eq!(a.state, AgentStatus::Done);
+        assert_eq!(a.state(), AgentStatus::Done);
         apply(&mut a, Change::Foreground(Some(9), Some("zsh".into())));
-        assert_eq!(a.state, AgentStatus::Exited);
+        assert_eq!(a.state(), AgentStatus::Exited);
         assert_eq!(a.previous_state, Some(AgentStatus::Done));
         // A program clearing its own status says nothing; a new prompt means it quit.
         let mut b = agent();
         apply(&mut b, Change::Status(json!({ "state": "working" })));
         apply(&mut b, Change::Cleared("clear".into()));
-        assert_eq!(b.state, AgentStatus::None);
+        assert_eq!(b.state(), AgentStatus::None);
         apply(&mut b, Change::Cleared("prompt".into()));
-        assert_eq!(b.state, AgentStatus::Exited);
+        assert_eq!(b.state(), AgentStatus::Exited);
     }
 
     #[test]
@@ -1215,14 +1389,18 @@ mod tests {
         assert!(a.reported);
         // The agent opened an editor: its status goes, but it hasn't quit.
         apply(&mut a, Change::Cleared("foreground".into()));
-        assert_eq!(a.state, AgentStatus::None);
+        assert_eq!(a.state(), AgentStatus::None);
         // A shell taking over is what makes it an exit.
         apply(&mut a, Change::Foreground(Some(9), Some("zsh".into())));
-        assert_eq!(a.state, AgentStatus::Exited);
+        assert_eq!(a.state(), AgentStatus::Exited);
         // A program that takes the foreground before reporting gets its profile's actions.
         let mut b = agent();
         apply(&mut b, Change::Foreground(Some(20), Some("codex".into())));
-        assert!(b.actions.contains(&"trust".to_owned()), "{:?}", b.actions);
+        assert!(
+            b.actions().contains(&"trust".to_owned()),
+            "{:?}",
+            b.actions()
+        );
         assert!(!b.reported);
         // A plain terminal's program exiting doesn't make it an agent.
         apply(&mut b, Change::Exited(Some(0)));
@@ -1257,10 +1435,14 @@ mod tests {
             Change::Status(json!({ "state": "working", "app": "claude-code", "progress": 40 })),
         );
         assert_eq!(
-            (a.state, a.previous_state, a.progress),
+            (a.state(), a.previous_state, a.status.progress()),
             (AgentStatus::Working, Some(AgentStatus::None), Some(40))
         );
-        assert!(a.actions.contains(&"approve".to_owned()), "{:?}", a.actions);
+        assert!(
+            a.actions().contains(&"approve".to_owned()),
+            "{:?}",
+            a.actions()
+        );
         apply(&mut a, Change::Status(json!({ "state": "working" })));
         assert_eq!(a.previous_state, Some(AgentStatus::None));
         apply(
@@ -1275,7 +1457,7 @@ mod tests {
         assert!(a.tasks.is_empty());
         apply(&mut a, Change::Exited(Some(0)));
         apply(&mut a, Change::Cleared("clear".into()));
-        assert_eq!((a.state, a.exit_code), (AgentStatus::Exited, Some(0)));
+        assert_eq!((a.state(), a.exit_code()), (AgentStatus::Exited, Some(0)));
         assert_eq!(status_of("paused"), AgentStatus::Idle);
     }
 
@@ -1287,10 +1469,10 @@ mod tests {
             Change::Status(json!({ "state": "working", "owner": { "pid": 10 } })),
         );
         apply(&mut a, Change::Exited(Some(1)));
-        assert_eq!((a.state, a.exit_code), (AgentStatus::Exited, Some(1)));
+        assert_eq!((a.state(), a.exit_code()), (AgentStatus::Exited, Some(1)));
         apply(&mut a, Change::Status(json!({ "state": "working" })));
         assert_eq!(
-            (a.state, a.previous_state, a.exit_code, a.owner_pid),
+            (a.state(), a.previous_state, a.exit_code(), a.owner_pid),
             (AgentStatus::Working, Some(AgentStatus::Exited), None, None)
         );
     }
@@ -1304,15 +1486,15 @@ mod tests {
             &mut a,
             Change::Status(json!({ "state": "working", "app": "codex", "owner": { "pid": 10 } })),
         );
-        a.resume_withheld = Some(RESUME_WITHHELD.to_owned());
+        a.resume = Some(Resume::Withheld);
         apply(&mut a, Change::Foreground(Some(9), Some("zsh".into())));
-        assert_eq!(a.state, AgentStatus::Exited);
+        assert_eq!(a.state(), AgentStatus::Exited);
 
         // Something else reports from the shell's pane, without naming itself.
         apply(&mut a, Change::Status(json!({ "state": "idle" })));
         assert_eq!(a.app, None, "the old program's name");
-        assert_eq!(a.actions, ["clear"], "the old program's keys");
-        assert_eq!(a.resume_withheld, None, "the old program's session");
+        assert_eq!(a.actions(), ["clear"], "the old program's keys");
+        assert!(a.resume.is_none(), "the old program's session");
         assert_eq!(a.process.as_deref(), Some("zsh"));
         assert_eq!(a.label.as_deref(), Some("pane"));
         assert_eq!(a.previous_state, Some(AgentStatus::Exited));
@@ -1377,11 +1559,16 @@ mod tests {
         assert_eq!(decode_cursor(&cursor), ("abc:5".to_owned(), Some(seen)));
         assert_eq!(decode_cursor("abc:5"), ("abc:5".to_owned(), None));
         let mut blocked = agent();
-        blocked.state = AgentStatus::Blocked;
-        blocked.msg = Some("approve ls".into());
+        apply(
+            &mut blocked,
+            Change::Status(json!({ "state": "blocked", "msg": "approve ls" })),
+        );
         assert_ne!(seen_key(&blocked), {
             let mut other = blocked.clone();
-            other.msg = Some("approve rm".into());
+            apply(
+                &mut other,
+                Change::Status(json!({ "state": "blocked", "msg": "approve rm" })),
+            );
             seen_key(&other)
         });
     }
@@ -1391,7 +1578,12 @@ mod tests {
         let mut a = agent();
         a.app = Some("claude-code".into());
         assert_eq!(action_keys(&a, "approve").unwrap(), ["enter"]);
-        a.msg = Some("trust this folder".into());
+        apply(
+            &mut a,
+            Change::Status(
+                json!({ "state": "blocked", "msg": "trust this folder", "app": "claude-code" }),
+            ),
+        );
         let err = action_keys(&a, "approve").unwrap_err().to_string();
         assert!(err.contains("use action trust"), "{err}");
         assert_eq!(action_keys(&a, "trust").unwrap(), ["down", "enter"]);
@@ -1430,5 +1622,381 @@ mod tests {
             ["key", "key", "paste", "settle", "key", "key", "key", "key"]
         );
         assert_eq!(input_steps(&[], Some("x"), false, &[]).len(), 1);
+    }
+}
+
+/// The agent transitions as they were before `Agent` (kept verbatim, on a copy of the old
+/// struct), to check the new ones against. A deliberate change of behaviour changes this too.
+#[cfg(test)]
+#[allow(dead_code)]
+mod oracle {
+    use super::{AgentStatus, AgentTask, Change, SHELLS, actions_of, status_of, task_from_record};
+    use serde_json::Value;
+
+    #[derive(Clone, Debug)]
+    pub struct OldAgent {
+        pub session_id: String,
+        pub block_id: String,
+        pub label: Option<String>,
+        pub state: AgentStatus,
+        pub previous_state: Option<AgentStatus>,
+        pub kind: Option<String>,
+        pub msg: Option<String>,
+        pub app: Option<String>,
+        pub progress: Option<u64>,
+        pub updated_at: Option<String>,
+        pub exit_code: Option<i64>,
+        pub actions: Vec<String>,
+        pub tasks: Vec<AgentTask>,
+        pub resume: Option<crate::tools::AgentResume>,
+        pub resume_withheld: Option<String>,
+        pub owner_pid: Option<i64>,
+        pub process: Option<String>,
+        pub reported: bool,
+    }
+
+    /// The state an agent is in after `change`, keeping what the change doesn't replace.
+    pub fn apply(agent: &mut OldAgent, change: Change) {
+        let previous = agent.state;
+        match change {
+            Change::Status(record) => fill_from_record(agent, &record),
+            Change::Task(id, record) => {
+                agent.tasks.retain(|t| t.id != id);
+                if let Some(record) = record {
+                    agent.tasks.push(task_from_record(&id, &record));
+                    agent.tasks.sort_by(|a, b| a.id.cmp(&b.id));
+                }
+            }
+            Change::Cleared(reason) => {
+                // A new shell prompt, or the terminal's program exiting, means it quit. Leaving the
+                // foreground may only mean it opened an editor: a shell taking over is what makes
+                // that an exit (see `Change::Foreground`). A program clearing its own record, or a
+                // reset, only means it says nothing now.
+                let quit = matches!(reason.as_str(), "prompt" | "child_exited");
+                clear_status(
+                    agent,
+                    if quit {
+                        AgentStatus::Exited
+                    } else {
+                        AgentStatus::None
+                    },
+                );
+            }
+            Change::Exited(code) => {
+                clear_status(agent, AgentStatus::Exited);
+                agent.exit_code = code;
+            }
+            Change::Closed => clear_status(agent, AgentStatus::Exited),
+            Change::Foreground(pid, name) => {
+                agent.process = name.clone().or(agent.process.take());
+                agent.actions = actions_of(agent.app.as_deref(), agent.process.as_deref());
+                if left_for_shell(agent.owner_pid, pid, name.as_deref()) {
+                    clear_status(agent, AgentStatus::Exited);
+                }
+            }
+        }
+        if agent.state != previous {
+            agent.previous_state = Some(previous);
+        }
+    }
+
+    /// A shell took the foreground from the process that reported the agent's status: it quit back
+    /// to the shell it was started from. Any other program taking over (an editor the agent opened)
+    /// isn't an exit.
+    fn left_for_shell(owner: Option<i64>, foreground: Option<i64>, name: Option<&str>) -> bool {
+        owner.is_some()
+            && foreground.is_some()
+            && foreground != owner
+            && name.is_some_and(|n| SHELLS.contains(&n))
+    }
+
+    fn clear_status(agent: &mut OldAgent, state: AgentStatus) {
+        // A later status removal for the same program doesn't undo an exit. Only a new status
+        // report does (see `fill_from_record`): that is a new program in the same pane.
+        if agent.state == AgentStatus::Exited {
+            return;
+        }
+        agent.state = state;
+        agent.kind = None;
+        agent.msg = None;
+        agent.progress = None;
+        if state == AgentStatus::Exited {
+            agent.tasks.clear();
+        }
+    }
+
+    fn fill_from_record(agent: &mut OldAgent, record: &Value) {
+        let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
+        if agent.state == AgentStatus::Exited {
+            start_new_program(agent);
+        }
+        agent.reported = true;
+        agent.state = status_of(record.get("state").and_then(Value::as_str).unwrap_or(""));
+        // `kind` and `progress` only mean something with the states that carry them.
+        agent.kind = (agent.state == AgentStatus::Blocked)
+            .then(|| text("kind"))
+            .flatten();
+        agent.progress = matches!(agent.state, AgentStatus::Working | AgentStatus::Blocked)
+            .then(|| record.get("progress").and_then(Value::as_u64))
+            .flatten();
+        agent.msg = text("msg");
+        agent.app = text("effective_app")
+            .or_else(|| text("app"))
+            .or(agent.app.take());
+        agent.updated_at = text("updated_at");
+        if let Some(pid) = record.pointer("/owner/pid").and_then(Value::as_i64) {
+            agent.owner_pid = Some(pid);
+        }
+        agent.actions = actions_of(agent.app.as_deref(), agent.process.as_deref());
+    }
+
+    /// A program reporting after an exit is a new one in the same pane. Of the old one, only what
+    /// belongs to the pane carries over: which pane it is, what runs in its foreground, and its
+    /// state for `apply` to record as the previous one. The tasks carry over too: the exit
+    /// cleared the old program's, so any there now the new one reported before its status.
+    /// Anything else, a field added later included, starts blank.
+    fn start_new_program(agent: &mut OldAgent) {
+        let fresh = blank(&agent.session_id, &agent.block_id, agent.label.take());
+        *agent = OldAgent {
+            state: agent.state,
+            process: agent.process.take(),
+            tasks: std::mem::take(&mut agent.tasks),
+            ..fresh
+        };
+    }
+
+    /// What a watch knows of a pane after reading it again: the snapshot, plus what only the watch
+    /// saw. A snapshot has no history, so the previous state comes from the watch. The process that
+    /// reported carries over only while both describe the same program: once either shows an exit,
+    /// the old owner would make the next shell prompt look like the new program quitting.
+    pub fn merge_snapshot(known: &OldAgent, fresh: OldAgent) -> OldAgent {
+        let same_program = known.state != AgentStatus::Exited && fresh.state != AgentStatus::Exited;
+        OldAgent {
+            previous_state: if fresh.state == known.state {
+                known.previous_state
+            } else {
+                Some(known.state)
+            },
+            owner_pid: fresh.owner_pid.or(known.owner_pid.filter(|_| same_program)),
+            reported: fresh.reported || known.reported,
+            ..fresh
+        }
+    }
+
+    pub fn blank(session_id: &str, block_id: &str, label: Option<String>) -> OldAgent {
+        OldAgent {
+            session_id: session_id.to_owned(),
+            block_id: block_id.to_owned(),
+            label,
+            state: AgentStatus::None,
+            previous_state: None,
+            kind: None,
+            msg: None,
+            app: None,
+            progress: None,
+            updated_at: None,
+            exit_code: None,
+            actions: actions_of(None, None),
+            tasks: Vec::new(),
+            resume: None,
+            resume_withheld: None,
+            owner_pid: None,
+            process: None,
+            reported: false,
+        }
+    }
+
+    pub fn seen_key(agent: &OldAgent) -> String {
+        match agent.state {
+            AgentStatus::Blocked => format!(
+                "blocked:{}:{}",
+                agent.kind.as_deref().unwrap_or(""),
+                agent.msg.as_deref().unwrap_or("")
+            ),
+            state => serde_json::to_value(state)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod against_the_oracle {
+    use super::oracle::{self, OldAgent};
+    use super::*;
+
+    /// A small deterministic generator, so a failure names its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+            from[(self.next() % from.len() as u64) as usize].clone()
+        }
+
+        fn maybe<T: Clone>(&mut self, from: &[T]) -> Option<T> {
+            (!self.next().is_multiple_of(3)).then(|| self.pick(from))
+        }
+    }
+
+    fn change(rng: &mut Rng) -> Change {
+        match rng.next() % 6 {
+            0 | 1 => {
+                let mut record = serde_json::Map::new();
+                let state =
+                    rng.pick(&["working", "blocked", "done", "error", "idle", "paused", ""]);
+                record.insert("state".into(), json!(state));
+                if let Some(msg) = rng.maybe(&["approve ls", "trust this folder", "thinking"]) {
+                    record.insert("msg".into(), json!(msg));
+                }
+                if let Some(kind) = rng.maybe(&["permission", "question"]) {
+                    record.insert("kind".into(), json!(kind));
+                }
+                if let Some(progress) = rng.maybe(&[0u64, 40, 100]) {
+                    record.insert("progress".into(), json!(progress));
+                }
+                if let Some(app) = rng.maybe(&["claude-code", "codex", "opencode", "mystery"]) {
+                    let key = rng.pick(&["app", "effective_app"]);
+                    record.insert(key.into(), json!(app));
+                }
+                if let Some(pid) = rng.maybe(&[10i64, 11]) {
+                    record.insert("owner".into(), json!({ "pid": pid }));
+                }
+                if let Some(at) = rng.maybe(&["t1", "t2"]) {
+                    record.insert("updated_at".into(), json!(at));
+                }
+                Change::Status(Value::Object(record))
+            }
+            2 => {
+                let id = rng.pick(&["t1", "t2"]).to_owned();
+                let record = rng
+                    .maybe(&["working", "done"])
+                    .map(|state| json!({ "state": state, "title": "sub", "msg": "m" }));
+                Change::Task(id, record)
+            }
+            3 => Change::Cleared(
+                rng.pick(&["clear", "prompt", "child_exited", "foreground", "reset"])
+                    .to_owned(),
+            ),
+            4 => match rng.next() % 3 {
+                0 => Change::Exited(rng.maybe(&[0i64, 1, 137])),
+                _ => Change::Closed,
+            },
+            _ => Change::Foreground(
+                rng.maybe(&[9i64, 10, 11, 20]),
+                rng.maybe(&["zsh", "bash", "codex", "claude", "vim"])
+                    .map(str::to_owned),
+            ),
+        }
+    }
+
+    /// The old agent as the tool reported it, plus the fields it kept to itself.
+    fn old_view(old: &OldAgent) -> Value {
+        let state = AgentState {
+            session_id: old.session_id.clone(),
+            block_id: old.block_id.clone(),
+            label: old.label.clone(),
+            state: old.state,
+            previous_state: old.previous_state,
+            kind: old.kind.clone(),
+            msg: old.msg.clone(),
+            app: old.app.clone(),
+            progress: old.progress,
+            updated_at: old.updated_at.clone(),
+            exit_code: old.exit_code,
+            actions: old.actions.clone(),
+            tasks: old.tasks.clone(),
+            resume: old.resume.clone(),
+            resume_withheld: old.resume_withheld.clone(),
+        };
+        json!([state, old.owner_pid, old.process, old.reported])
+    }
+
+    fn new_view(agent: &Agent) -> Value {
+        json!([agent.view(), agent.owner_pid, agent.process, agent.reported])
+    }
+
+    #[test]
+    fn random_changes_leave_the_old_and_new_agent_alike() {
+        let mut steps = 0;
+        for seed in 1..=2_000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut old = oracle::blank("session:s", "block:a", Some("pane".into()));
+            let mut new = blank("session:s", "block:a", Some("pane".into()));
+            let mut history = Vec::new();
+            for _ in 0..40 {
+                let change = change(&mut rng);
+                history.push(change.clone());
+                oracle::apply(&mut old, change.clone());
+                apply(&mut new, change);
+                steps += 1;
+                assert_eq!(
+                    old_view(&old),
+                    new_view(&new),
+                    "seed {seed} after {history:#?}"
+                );
+                assert_eq!(oracle::seen_key(&old), seen_key(&new), "seed {seed}");
+            }
+            // Rereading: what the watch knew, merged with a snapshot of another history.
+            let mut old_snapshot = oracle::blank("session:s", "block:a", None);
+            let mut new_snapshot = blank("session:s", "block:a", None);
+            for _ in 0..(rng.next() % 6) {
+                let change = change(&mut rng);
+                oracle::apply(&mut old_snapshot, change.clone());
+                apply(&mut new_snapshot, change);
+            }
+            old_snapshot.previous_state = None;
+            new_snapshot.previous_state = None;
+            assert_eq!(
+                old_view(&oracle::merge_snapshot(&old, old_snapshot)),
+                new_view(&merge_snapshot(&new, new_snapshot)),
+                "seed {seed}, merged"
+            );
+        }
+        assert_eq!(steps, 80_000);
+    }
+
+    #[test]
+    fn a_seen_key_reads_back_the_same_as_before() {
+        for key in [
+            "none",
+            "working",
+            "done",
+            "error",
+            "idle",
+            "exited",
+            "blocked::",
+            "blocked:permission:approve ls",
+            "blocked::msg",
+            "garbage",
+        ] {
+            let old = {
+                // The old from_seen, on the old struct.
+                let mut agent = oracle::blank("", "block:a", None);
+                let text = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+                if let Some(rest) = key.strip_prefix("blocked:") {
+                    let (kind, msg) = rest.split_once(':').unwrap_or((rest, ""));
+                    agent.state = AgentStatus::Blocked;
+                    agent.kind = text(kind);
+                    agent.msg = text(msg);
+                } else {
+                    agent.state = serde_json::from_value(json!(key)).unwrap_or(AgentStatus::None);
+                }
+                agent.reported = agent.state != AgentStatus::None;
+                agent
+            };
+            assert_eq!(
+                old_view(&old),
+                new_view(&from_seen("block:a", key)),
+                "{key}"
+            );
+        }
     }
 }

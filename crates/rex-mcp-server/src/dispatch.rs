@@ -1320,11 +1320,11 @@ impl RexDispatcher {
                 Err(e) if closed_meanwhile(&e) => continue,
                 Err(e) => return Err(e),
             };
-            if agent.state == t::AgentStatus::None && agent.app.is_none() && !include_all {
+            if agent.state() == t::AgentStatus::None && agent.app.is_none() && !include_all {
                 continue;
             }
             agents::add_resume(client, &mut agent, may_read_commands, timeout).await;
-            agents.push(agent);
+            agents.push(agent.view());
         }
         Ok(t::AgentList { agents })
     }
@@ -1447,7 +1447,7 @@ impl RexDispatcher {
         )
         .await
         .map_err(in_pane)?;
-        if watch.agents[&block_id].state == t::AgentStatus::None {
+        if watch.agents[&block_id].state() == t::AgentStatus::None {
             // Some programs, such as Codex at its folder trust question, report nothing until
             // answered: stop waiting once the screen has been quiet for a while.
             let settled = async {
@@ -1458,12 +1458,12 @@ impl RexDispatcher {
             };
             tokio::select! {
                 waited = watch.wait_until(client, deadline, timeout, |_, a| {
-                    a.state != t::AgentStatus::None
+                    a.state() != t::AgentStatus::None
                 }) => { waited.map_err(in_pane)?; }
                 () = settled => {}
             }
         }
-        if watch.agents[&block_id].state == t::AgentStatus::None {
+        if watch.agents[&block_id].state() == t::AgentStatus::None {
             // Read again for the process name, which picks its profile before it reports.
             watch
                 .reread(client, &block_id, timeout)
@@ -1473,7 +1473,10 @@ impl RexDispatcher {
         let mut agent = watch.into_agent(&block_id);
         let may_read_commands = self.principal.policy.has_scope(rex_policy::Scope::RexFiles);
         agents::add_resume(client, &mut agent, may_read_commands, timeout).await;
-        Ok(t::AgentStarted { window_id, agent })
+        Ok(t::AgentStarted {
+            window_id,
+            agent: agent.view(),
+        })
     }
 
     /// `agents_waitFor`.
@@ -1569,7 +1572,9 @@ impl RexDispatcher {
         } else {
             let states = args.states;
             let waited = watch
-                .wait_until(client, deadline, timeout, |_, a| states.contains(&a.state))
+                .wait_until(client, deadline, timeout, |_, a| {
+                    states.contains(&a.state())
+                })
                 .await?;
             match waited {
                 agents::Waited::Matched(blocks) => t::AgentWait {
@@ -1645,7 +1650,7 @@ impl RexDispatcher {
             timeout,
         ))
         .await?;
-        if watch.agents[&block_id].state == t::AgentStatus::Exited {
+        if watch.agents[&block_id].state() == t::AgentStatus::Exited {
             return Err(ToolError::new(
                 ErrorCode::RexBlockClosed,
                 format!("{block_id} has exited; there is nothing to send input to"),
@@ -1655,15 +1660,15 @@ impl RexDispatcher {
         let not_sent = |watch| Acted::NotSent.output(wait_for_finish, watch, &block_id);
 
         if let Some(when) = &args.when
-            && !when.contains(&watch.agents[&block_id].state)
+            && !when.contains(&watch.agents[&block_id].state())
         {
             let waited = Box::pin(watch.wait_until(client, deadline, timeout, |_, a| {
-                when.contains(&a.state) || a.state == t::AgentStatus::Exited
+                when.contains(&a.state()) || a.state() == t::AgentStatus::Exited
             }))
             .await?;
             // An agent that quit has nothing to send input to, whatever `when` names.
             if matches!(waited, agents::Waited::TimedOut)
-                || watch.agents[&block_id].state == t::AgentStatus::Exited
+                || watch.agents[&block_id].state() == t::AgentStatus::Exited
             {
                 return Ok(not_sent(watch));
             }
@@ -1698,11 +1703,11 @@ impl RexDispatcher {
         ))
         .await?;
         let before = watch.agents[&block_id].clone();
-        if before.state == t::AgentStatus::Exited
+        if before.state() == t::AgentStatus::Exited
             || args
                 .when
                 .as_ref()
-                .is_some_and(|when| !when.contains(&before.state))
+                .is_some_and(|when| !when.contains(&before.state()))
         {
             return Ok(not_sent(watch));
         }
@@ -1734,16 +1739,16 @@ impl RexDispatcher {
         let expect = args.expect.clone();
         // A program that hasn't reported yet can still confirm with its first report, if it is
         // a known agent (Codex reports nothing at its trust question); a plain terminal can't.
-        let can_confirm = before.state != t::AgentStatus::None
+        let can_confirm = before.state() != t::AgentStatus::None
             || expect.is_some()
             || before.reported
             || agents::profile_for(before.app.as_deref(), before.process.as_deref()).is_some();
         // Input an agent accepts changes its state within moments, unless it was busy, or the
         // caller named a state to wait for that it isn't in yet.
-        let bounded = before.state != t::AgentStatus::Working
+        let bounded = before.state() != t::AgentStatus::Working
             && expect
                 .as_ref()
-                .is_none_or(|states| states.contains(&before.state));
+                .is_none_or(|states| states.contains(&before.state()));
         let confirm_by = if bounded {
             deadline.min(tokio::time::Instant::now() + CONFIRM_WINDOW)
         } else {
@@ -1761,10 +1766,10 @@ impl RexDispatcher {
                 moved
                     && expect
                         .as_ref()
-                        .is_none_or(|s| s.contains(&a.state) || stops.contains(&a.state))
+                        .is_none_or(|s| s.contains(&a.state()) || stops.contains(&a.state()))
             }))
             .await?;
-            let now = watch.agents[&block_id].state;
+            let now = watch.agents[&block_id].state();
             let matched = matches!(waited, agents::Waited::Matched(_));
             matched && expect.as_ref().is_none_or(|s| s.contains(&now))
         };
@@ -1776,17 +1781,17 @@ impl RexDispatcher {
             // Waits only wake on a change, so once the input is confirmed, a finished state is
             // this turn's: the agent left the state the input found it in. That holds for
             // OpenCode too, which finishes on idle, where it also starts.
-            let now = watch.agents[&block_id].state;
+            let now = watch.agents[&block_id].state();
             let finished = if finished_states.contains(&now) {
                 true
             } else if stops.contains(&now) {
                 false
             } else {
                 let waited = Box::pin(watch.wait_until(client, deadline, timeout, |_, a| {
-                    stops.contains(&a.state) || finished_states.contains(&a.state)
+                    stops.contains(&a.state()) || finished_states.contains(&a.state())
                 }))
                 .await?;
-                let end = watch.agents[&block_id].state;
+                let end = watch.agents[&block_id].state();
                 matches!(waited, agents::Waited::Matched(_)) && finished_states.contains(&end)
             };
             Acted::Confirmed {
@@ -2398,7 +2403,7 @@ impl Acted {
             confirmed,
             finished,
             cursor: watch.cursor(),
-            agent: watch.into_agent(block_id),
+            agent: watch.into_agent(block_id).view(),
         }
     }
 }
