@@ -430,10 +430,15 @@ pub(crate) fn apply(agent: &mut Agent, change: Change) {
     match change {
         Change::Status(record) => report(agent, &record),
         Change::Task(id, record) => {
-            agent.tasks.retain(|t| t.id != id);
-            if let Some(record) = record {
-                agent.tasks.push(task_from_record(&id, &record));
-                agent.tasks.sort_by(|a, b| a.id.cmp(&b.id));
+            // Tasks stay sorted by ID, one per ID, so each change is a search, not a re-sort.
+            let at = agent.tasks.binary_search_by(|t| t.id.as_str().cmp(&id));
+            match (at, record) {
+                (Ok(i), Some(record)) => agent.tasks[i] = task_from_record(&id, &record),
+                (Ok(i), None) => {
+                    agent.tasks.remove(i);
+                }
+                (Err(i), Some(record)) => agent.tasks.insert(i, task_from_record(&id, &record)),
+                (Err(_), None) => {}
             }
         }
         Change::Cleared(reason) => {
@@ -1875,7 +1880,7 @@ mod against_the_oracle {
                 Change::Status(Value::Object(record))
             }
             2 => {
-                let id = rng.pick(&["t1", "t2"]).to_owned();
+                let id = rng.pick(&["t3", "t1", "t4", "t2"]).to_owned();
                 let record = rng
                     .maybe(&["working", "done"])
                     .map(|state| json!({ "state": state, "title": "sub", "msg": "m" }));
