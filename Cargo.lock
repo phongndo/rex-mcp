@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "rex-auth"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "rex-client"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "rex-codemode"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "djs-embed",
  "futures-util",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "rex-mcp"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "rex-mcp-server"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "rex-policy"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde",
  "serde_json",
