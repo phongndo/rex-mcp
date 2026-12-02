@@ -48,13 +48,23 @@ impl Drop for Shared {
 pub(crate) struct ActivityRx {
     _shared: Arc<Shared>,
     rx: broadcast::Receiver<Item>,
-    ready_pending: bool,
-    ended: bool,
+    phase: RxPhase,
+}
+
+/// Where a subscription is in its stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RxPhase {
+    /// Its own `Ready` is still to be handed out.
+    Ready,
+    /// Passing on the shared stream's items.
+    Live,
+    /// The stream ended, or failed: nothing more comes.
+    Ended,
 }
 
 impl Drop for ActivityRx {
     fn drop(&mut self) {
-        if self.ended || !self._shared.alive.load(Ordering::Acquire) {
+        if self.phase == RxPhase::Ended || !self._shared.alive.load(Ordering::Acquire) {
             return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -75,11 +85,11 @@ impl ActivityRx {
             }
             Item::Activity(activity) => Some(Ok(activity)),
             Item::Failed(message) => {
-                self.ended = true;
+                self.phase = RxPhase::Ended;
                 Some(Err(RexError::ConnectionLost(message)))
             }
             Item::End => {
-                self.ended = true;
+                self.phase = RxPhase::Ended;
                 None
             }
         }
@@ -87,12 +97,13 @@ impl ActivityRx {
 
     /// Next activity, or `None` once the stream ended.
     pub(crate) async fn recv(&mut self) -> Option<Result<TerminalActivity, RexError>> {
-        if self.ready_pending {
-            self.ready_pending = false;
-            return Some(Ok(TerminalActivity::Ready));
-        }
-        if self.ended {
-            return None;
+        match self.phase {
+            RxPhase::Ready => {
+                self.phase = RxPhase::Live;
+                return Some(Ok(TerminalActivity::Ready));
+            }
+            RxPhase::Ended => return None,
+            RxPhase::Live => {}
         }
         match self.rx.recv().await {
             Ok(item) => self.map(item),
@@ -101,7 +112,7 @@ impl ActivityRx {
                 Some(Ok(TerminalActivity::Output { bytes: 0 }))
             }
             Err(broadcast::error::RecvError::Closed) => {
-                self.ended = true;
+                self.phase = RxPhase::Ended;
                 None
             }
         }
@@ -110,12 +121,13 @@ impl ActivityRx {
     /// Non-blocking variant of [`Self::recv`]; `Err(())` means nothing is queued right now.
     #[allow(clippy::result_unit_err)]
     pub(crate) fn try_recv(&mut self) -> Result<Result<TerminalActivity, RexError>, ()> {
-        if self.ready_pending {
-            self.ready_pending = false;
-            return Ok(Ok(TerminalActivity::Ready));
-        }
-        if self.ended {
-            return Err(());
+        match self.phase {
+            RxPhase::Ready => {
+                self.phase = RxPhase::Live;
+                return Ok(Ok(TerminalActivity::Ready));
+            }
+            RxPhase::Ended => return Err(()),
+            RxPhase::Live => {}
         }
         match self.rx.try_recv() {
             Ok(item) => self.map(item).ok_or(()),
@@ -160,8 +172,7 @@ impl ActivityHub {
             return Ok(ActivityRx {
                 _shared: shared,
                 rx,
-                ready_pending: true,
-                ended: false,
+                phase: RxPhase::Ready,
             });
         }
         let mut source = None;
@@ -212,8 +223,7 @@ impl ActivityHub {
         Ok(ActivityRx {
             _shared: shared,
             rx,
-            ready_pending: true,
-            ended: false,
+            phase: RxPhase::Ready,
         })
     }
 }

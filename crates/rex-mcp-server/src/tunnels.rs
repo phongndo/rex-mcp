@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -239,14 +239,29 @@ struct Forward {
     target: String,
     address: String,
     connections: Arc<AtomicU64>,
-    stopped: Arc<Mutex<Option<String>>>,
+    stopped: Arc<Stopped>,
     task: AbortHandle,
     client: Arc<RexHostClient>,
 }
 
+/// Why a forward stopped. Whichever failure comes first sets it, once, and stops the forward
+/// accepting connections in the same step.
+#[derive(Default)]
+struct Stopped {
+    reason: OnceLock<String>,
+    accepting: tokio_util::sync::CancellationToken,
+}
+
+impl Stopped {
+    fn halt(&self, reason: String) {
+        let _ = self.reason.set(reason);
+        self.accepting.cancel();
+    }
+}
+
 impl Forward {
     fn summary(&self, id: &str) -> ForwardSummary {
-        let stopped = self.stopped.lock().expect("forward lock").clone();
+        let stopped = self.stopped.reason.get().cloned();
         ForwardSummary {
             forward_id: id.to_owned(),
             address: self.address.clone(),
@@ -324,7 +339,7 @@ impl Forwards {
             )
             .await?;
         let connections = Arc::new(AtomicU64::new(0));
-        let stopped = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(Stopped::default());
         let task = {
             let client = client.clone();
             let session = session.to_owned();
@@ -332,26 +347,19 @@ impl Forwards {
             let connections = connections.clone();
             let stopped = stopped.clone();
             tokio::spawn(async move {
-                let stop = Arc::new(tokio::sync::Notify::new());
-                let halt = |reason: String| {
-                    let mut slot = stopped.lock().expect("forward lock");
-                    if slot.is_none() {
-                        *slot = Some(reason);
-                    }
-                };
                 loop {
                     let accepted = tokio::select! {
                         accepted = listener.accept() => accepted,
-                        _ = stop.notified() => return,
+                        _ = stopped.accepting.cancelled() => return,
                     };
                     let mut socket = match accepted {
                         Ok((socket, _)) => socket,
-                        Err(e) => return halt(format!("listener failed: {e}")),
+                        Err(e) => return stopped.halt(format!("listener failed: {e}")),
                     };
                     match client.open_tunnel_stream(&session, &block, None).await {
                         Ok(mut stream) => {
                             connections.fetch_add(1, Ordering::Relaxed);
-                            let (stopped, stop) = (stopped.clone(), stop.clone());
+                            let stopped = stopped.clone();
                             tokio::spawn(async move {
                                 let _ =
                                     tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
@@ -359,16 +367,12 @@ impl Forwards {
                                 if let Err(e) = stream.finish().await
                                     && is_fatal(&e)
                                 {
-                                    let mut slot = stopped.lock().expect("forward lock");
-                                    if slot.is_none() {
-                                        *slot = Some(e.to_string());
-                                    }
-                                    stop.notify_one();
+                                    stopped.halt(e.to_string());
                                 }
                             });
                         }
                         // Typically the block closed. Rex never hands ownership back, so stop.
-                        Err(e) if is_fatal(&e) => return halt(e.to_string()),
+                        Err(e) if is_fatal(&e) => return stopped.halt(e.to_string()),
                         Err(_) => {}
                     }
                 }
@@ -431,6 +435,19 @@ impl Forwards {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_reason_a_forward_stops_is_kept_and_it_stops_accepting() {
+        let stopped = Stopped::default();
+        assert!(stopped.reason.get().is_none());
+        stopped.halt("block closed".into());
+        stopped.halt("listener failed".into());
+        assert_eq!(
+            stopped.reason.get().map(String::as_str),
+            Some("block closed")
+        );
+        assert!(stopped.accepting.is_cancelled());
+    }
 
     #[test]
     fn validates_targets_and_ports() {
