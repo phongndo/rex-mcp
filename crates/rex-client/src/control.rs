@@ -162,14 +162,42 @@ struct ControlResponse {
     payload: Value,
 }
 
-type PendingRequests =
-    Arc<Mutex<HashMap<String, oneshot::Sender<Result<ControlResponse, RexError>>>>>;
+/// How a request ended, for the caller waiting on it.
+enum Reply {
+    /// Rex answered, or failed it.
+    Answer(Result<ControlResponse, RexError>),
+    /// The connection ended while it was still queued: it never left, and nothing ran.
+    Unsent,
+}
+
+type PendingRequests = Arc<Mutex<HashMap<String, oneshot::Sender<Reply>>>>;
+
+/// A request queued for a connection's writer.
+struct Outbound {
+    id: String,
+    text: String,
+}
+
+/// Ends a connection's requests once its reader stops. The queue closes first, so from then a
+/// request is refused when queued, and the caller knows it never left. One still queued never
+/// left either, and hears so. One the writer took may have reached Rex: its waiter is dropped,
+/// and the caller hears it may have run.
+async fn end_requests(outbound: &mut mpsc::Receiver<Outbound>, pending: &PendingRequests) {
+    outbound.close();
+    let mut pending = pending.lock().await;
+    while let Ok(request) = outbound.try_recv() {
+        if let Some(waiter) = pending.remove(&request.id) {
+            let _ = waiter.send(Reply::Unsent);
+        }
+    }
+    pending.clear();
+}
 
 /// One dialed control connection. Requests go through a handle to it rather than through
 /// "whichever connection is current", so a session attachment and the request that needs it
 /// can't land on different connections, and the sessions it attached to are its own.
 struct Connection {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Outbound>,
     pending: PendingRequests,
     attached: std::sync::Mutex<HashSet<String>>,
     welcome: RexWelcomeInfo,
@@ -190,7 +218,7 @@ struct Request<'a> {
 
 /// Resolves when one particular control connection closes, even if `RexControl` later dials a
 /// replacement. Waits use it to tell a lost event feed from a quiet one.
-pub struct Disconnected(Option<mpsc::Sender<String>>);
+pub struct Disconnected(Option<mpsc::Sender<Outbound>>);
 
 impl Disconnected {
     pub async fn wait(self) {
@@ -403,8 +431,9 @@ impl RexControl {
         Ok(Request { id, method, text })
     }
 
-    /// Sends a request on `conn` and waits for its reply. `sent` says whether it left: until it
-    /// does, nothing ran.
+    /// Sends a request on `conn` and waits for its reply. `sent` says whether the writer took
+    /// it, so it may have reached Rex: until then, nothing ran. A request that timed out counts
+    /// as sent, since it may still go.
     async fn send_on(
         &self,
         conn: &Connection,
@@ -423,17 +452,24 @@ impl RexControl {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         conn.pending.lock().await.insert(id.clone(), resp_tx);
-        if conn.tx.send(text.clone()).await.is_err() {
+        let unsent = || {
+            RexError::ConnectionLost("control connection closed before request was sent".to_owned())
+        };
+        let queued = Outbound {
+            id: id.clone(),
+            text: text.clone(),
+        };
+        if conn.tx.send(queued).await.is_err() {
             conn.pending.lock().await.remove(id);
-            return Err(RexError::ConnectionLost(
-                "control connection closed before request was sent".to_owned(),
-            ));
+            return Err(unsent());
         }
-        *sent = true;
 
         let deadline = timeout.unwrap_or(self.config.request_timeout);
-        match tokio::time::timeout(deadline, resp_rx).await {
-            Ok(Ok(result)) => result,
+        let reply = tokio::time::timeout(deadline, resp_rx).await;
+        *sent = !matches!(reply, Ok(Ok(Reply::Unsent)));
+        match reply {
+            Ok(Ok(Reply::Answer(result))) => result,
+            Ok(Ok(Reply::Unsent)) => Err(unsent()),
             Ok(Err(_)) => Err(RexError::ConnectionLost(format!(
                 "connection dropped while waiting for `{method}` (it may have executed)"
             ))),
@@ -562,7 +598,7 @@ impl RexControl {
             features,
         };
 
-        let (tx, mut rx) = mpsc::channel::<String>(256);
+        let (tx, mut rx) = mpsc::channel::<Outbound>(256);
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
         let events_tx = self.events.clone();
@@ -573,8 +609,8 @@ impl RexControl {
                 tokio::select! {
                     outbound = rx.recv() => {
                         match outbound {
-                            Some(text) => {
-                                if ws.send(Message::Text(text.into())).await.is_err() {
+                            Some(request) => {
+                                if ws.send(Message::Text(request.text.into())).await.is_err() {
                                     break;
                                 }
                             }
@@ -598,11 +634,11 @@ impl RexControl {
                                                 let code = err.get("code").and_then(Value::as_str).unwrap_or("internal");
                                                 let status = err.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
                                                 let message = err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned();
-                                                let _ = waiter.send(Err(RexError::from_server_error(code, status, message)));
+                                                let _ = waiter.send(Reply::Answer(Err(RexError::from_server_error(code, status, message))));
                                             } else {
                                                 let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
                                                 let payload = val["payload"].take();
-                                                let _ = waiter.send(Ok(ControlResponse { seq, payload }));
+                                                let _ = waiter.send(Reply::Answer(Ok(ControlResponse { seq, payload })));
                                             }
                                         }
                                     }
@@ -632,13 +668,9 @@ impl RexControl {
                 connection_ended: true,
                 ..RexEventMessage::default()
             });
-            // Then close the outbound queue, before waking the waiters: from here a send fails,
-            // so a request is either refused as unsent or already pending, and cleared below.
-            // None waits for a reply that can't come, and a caller woken below finds the
-            // connection closed.
-            drop(rx);
-            // Drop all pending waiters so callers receive RexConnectionLost cleanly.
-            pending_reader.lock().await.clear();
+            // Then end the requests. None waits for a reply that can't come, and a caller woken
+            // here finds the connection closed.
+            end_requests(&mut rx, &pending_reader).await;
         });
 
         Ok(Connection {
@@ -662,4 +694,37 @@ fn needs_auto_attach(method: &str) -> bool {
             | "client.list"
             | "client.perform"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn requests_still_queued_when_a_connection_ends_never_left() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let pending = PendingRequests::default();
+        let mut waiters = Vec::new();
+        for id in ["taken", "queued"] {
+            let (waiter, reply) = oneshot::channel();
+            pending.lock().await.insert(id.to_owned(), waiter);
+            waiters.push(reply);
+            let text = String::new();
+            tx.send(Outbound {
+                id: id.to_owned(),
+                text,
+            })
+            .await
+            .unwrap();
+        }
+        // The writer took the first before the connection ended.
+        assert_eq!(rx.recv().await.unwrap().id, "taken");
+        end_requests(&mut rx, &pending).await;
+
+        assert!(tx.is_closed(), "later requests are refused as unsent");
+        let queued = waiters.pop().unwrap().await;
+        assert!(matches!(queued, Ok(Reply::Unsent)));
+        let taken = waiters.pop().unwrap().await;
+        assert!(taken.is_err(), "the taken one may have run");
+    }
 }
