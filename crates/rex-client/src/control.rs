@@ -165,10 +165,13 @@ struct ControlResponse {
 type PendingRequests =
     Arc<Mutex<HashMap<String, oneshot::Sender<Result<ControlResponse, RexError>>>>>;
 
+/// The sessions one control connection has attached to.
+type AttachedSessions = Arc<Mutex<HashSet<String>>>;
+
 struct ActiveConnection {
     tx: mpsc::Sender<String>,
     pending: PendingRequests,
-    attached: Arc<Mutex<HashSet<String>>>,
+    attached: AttachedSessions,
     welcome: RexWelcomeInfo,
 }
 
@@ -279,17 +282,16 @@ impl RexControl {
         if already {
             return Ok(());
         }
-        let _ = self
-            .raw_request(
+        let (_, attached) = self
+            .request_on_current(
                 "session.attach",
                 Some(json!({ "session_id": session_id })),
                 None,
             )
             .await?;
-        let guard = self.conn.lock().await;
-        if let Some(active) = guard.as_ref() {
-            active.attached.lock().await.insert(session_id.to_owned());
-        }
+        // Record the attachment on the connection that carried the request. If that one has
+        // dropped since, a replacement was never attached: it must not be marked so.
+        attached.lock().await.insert(session_id.to_owned());
         Ok(())
     }
 
@@ -370,8 +372,21 @@ impl RexControl {
         payload: Option<Value>,
         timeout: Option<Duration>,
     ) -> Result<ControlResponse, RexError> {
+        self.request_on_current(method, payload, timeout)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// Sends a request on the current connection, and returns that connection's attachment set
+    /// with the reply.
+    async fn request_on_current(
+        &self,
+        method: &str,
+        payload: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<(ControlResponse, AttachedSessions), RexError> {
         let _ = self.connect().await?;
-        let (tx, pending, max_bytes) = {
+        let (tx, pending, attached, max_bytes) = {
             let guard = self.conn.lock().await;
             let active = guard
                 .as_ref()
@@ -379,6 +394,7 @@ impl RexControl {
             (
                 active.tx.clone(),
                 active.pending.clone(),
+                active.attached.clone(),
                 active.welcome.max_message_bytes,
             )
         };
@@ -412,7 +428,7 @@ impl RexControl {
 
         let deadline = timeout.unwrap_or(self.config.request_timeout);
         match tokio::time::timeout(deadline, resp_rx).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => result.map(|reply| (reply, attached)),
             Ok(Err(_)) => Err(RexError::ConnectionLost(format!(
                 "connection dropped while waiting for `{method}` (it may have executed)"
             ))),
