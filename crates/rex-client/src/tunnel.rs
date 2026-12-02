@@ -2,9 +2,11 @@
 //!
 //! A dial tunnel block connects to a fixed `host:port` on the Rex server's machine for every
 //! `rex.data.bytes.v1` stream its owner opens (like `ssh -L`). Each stream carries one TCP
-//! connection: an empty binary message is a half-close (TCP FIN), Close `1000` after both sides
-//! half-closed is success, and any other close resets the connection. Only the client that created
-//! the block owns it, and ownership ends when that client's control connection drops.
+//! connection: an empty binary message is a half-close (TCP FIN), Close `1000` after either side
+//! half-closed is success, and any other close resets the connection. One FIN is enough because a
+//! peer may close once it has sent everything, as an HTTP server does after its response, before
+//! the other side finished sending. Only the client that created the block owns it, and ownership
+//! ends when that client's control connection drops.
 
 use std::io;
 use std::pin::Pin;
@@ -44,7 +46,8 @@ pub struct RexTunnelStream {
 }
 
 impl RexTunnelStream {
-    /// Waits until Rex confirms the connection finished cleanly (both FINs, then Close 1000).
+    /// Sends this side's FIN and waits until Rex confirms the connection finished cleanly
+    /// (Close 1000 after a FIN; see the module docs).
     pub async fn finish(mut self) -> Result<(), RexError> {
         let _ = self.io.shutdown().await;
         match self.done.take() {
@@ -416,6 +419,9 @@ mod tests {
     #[test]
     fn classifies_tunnel_closes() {
         assert!(classify_tunnel_close(Some(1000), "", true, true).is_ok());
+        // A server that closes after its response, before the client half-closed, finished.
+        assert!(classify_tunnel_close(Some(1000), "", false, true).is_ok());
+        assert!(classify_tunnel_close(Some(1000), "", true, false).is_ok());
         assert!(classify_tunnel_close(Some(1000), "", false, false).is_err());
         assert!(matches!(
             classify_tunnel_close(Some(1001), "data provider canceled", false, false),
