@@ -165,14 +165,27 @@ struct ControlResponse {
 type PendingRequests =
     Arc<Mutex<HashMap<String, oneshot::Sender<Result<ControlResponse, RexError>>>>>;
 
-/// The sessions one control connection has attached to.
-type AttachedSessions = Arc<Mutex<HashSet<String>>>;
-
-struct ActiveConnection {
+/// One dialed control connection. Requests go through a handle to it rather than through
+/// "whichever connection is current", so a session attachment and the request that needs it
+/// can't land on different connections, and the sessions it attached to are its own.
+struct Connection {
     tx: mpsc::Sender<String>,
     pending: PendingRequests,
-    attached: AttachedSessions,
+    attached: std::sync::Mutex<HashSet<String>>,
     welcome: RexWelcomeInfo,
+}
+
+impl Connection {
+    fn is_attached(&self, session_id: &str) -> bool {
+        self.attached.lock().unwrap().contains(session_id)
+    }
+}
+
+/// A request encoded once, to send on a connection, or again on a fresh one.
+struct Request<'a> {
+    id: String,
+    method: &'a str,
+    text: String,
 }
 
 /// Resolves when one particular control connection closes, even if `RexControl` later dials a
@@ -191,7 +204,7 @@ impl Disconnected {
 #[derive(Clone)]
 pub struct RexControl {
     config: RexConfig,
-    conn: Arc<Mutex<Option<ActiveConnection>>>,
+    conn: Arc<Mutex<Option<Arc<Connection>>>>,
     reconnect_token: Arc<RwLock<Option<String>>>,
     next_id: Arc<AtomicU64>,
     events: broadcast::Sender<RexEventMessage>,
@@ -236,19 +249,25 @@ impl RexControl {
 
     /// Ensures the control WebSocket is connected and handshaked, returning its welcome metadata.
     pub async fn connect(&self) -> Result<RexWelcomeInfo, RexError> {
+        Ok(self.connection().await?.welcome.clone())
+    }
+
+    /// The live connection, dialed if there is none.
+    async fn connection(&self) -> Result<Arc<Connection>, RexError> {
         let mut guard = self.conn.lock().await;
         if let Some(active) = guard.as_ref()
             && !active.tx.is_closed()
         {
-            return Ok(active.welcome.clone());
+            return Ok(active.clone());
         }
-        let active = self.dial_and_handshake().await?;
-        let info = active.welcome.clone();
-        *guard = Some(active);
-        Ok(info)
+        let active = Arc::new(self.dial_and_handshake().await?);
+        *guard = Some(active.clone());
+        Ok(active)
     }
 
     /// Calls a Rex control API method, automatically attaching to `session_id` when required.
+    /// The attachment and the call go over one connection. If it drops before the call was
+    /// sent, nothing ran, and the call is made once more on a fresh connection.
     pub async fn call(
         &self,
         method: &str,
@@ -261,70 +280,62 @@ impl RexControl {
             .and_then(Value::as_str)
             .filter(|_| needs_auto_attach(method))
             .map(str::to_owned);
-
-        if let Some(session_id) = session_to_attach {
-            self.ensure_attached(&session_id).await?;
+        let request = self.encode(method, payload)?;
+        let mut retried = false;
+        loop {
+            let conn = self.connection().await?;
+            let mut sent = false;
+            let result = async {
+                if let Some(session_id) = &session_to_attach {
+                    self.attach_on(&conn, session_id).await?;
+                }
+                self.send_on(&conn, &request, timeout, &mut sent).await
+            }
+            .await;
+            match result {
+                Err(RexError::ConnectionLost(_)) if !sent && !retried => retried = true,
+                result => return result.map(|reply| reply.payload),
+            }
         }
-
-        self.raw_request(method, payload, timeout)
-            .await
-            .map(|reply| reply.payload)
     }
 
     pub async fn ensure_attached(&self, session_id: &str) -> Result<(), RexError> {
-        let _ = self.connect().await?;
-        let already = {
-            let guard = self.conn.lock().await;
-            guard
-                .as_ref()
-                .is_some_and(|c| c.attached.try_lock().is_ok_and(|s| s.contains(session_id)))
-        };
-        if already {
-            return Ok(());
-        }
-        let (_, attached) = self
-            .request_on_current(
-                "session.attach",
-                Some(json!({ "session_id": session_id })),
-                None,
-            )
-            .await?;
-        // Record the attachment on the connection that carried the request. If that one has
-        // dropped since, a replacement was never attached: it must not be marked so.
-        attached.lock().await.insert(session_id.to_owned());
-        Ok(())
+        let conn = self.connection().await?;
+        self.attach_on(&conn, session_id).await
     }
 
-    async fn current_sender(&self) -> Option<mpsc::Sender<String>> {
-        self.conn.lock().await.as_ref().map(|c| c.tx.clone())
+    /// Attaches `conn` to a session, unless it already is.
+    async fn attach_on(&self, conn: &Connection, session_id: &str) -> Result<(), RexError> {
+        if conn.is_attached(session_id) {
+            return Ok(());
+        }
+        let request = self.encode("session.attach", Some(json!({ "session_id": session_id })))?;
+        self.send_on(conn, &request, None, &mut false).await?;
+        conn.attached.lock().unwrap().insert(session_id.to_owned());
+        Ok(())
     }
 
     /// Connects and returns a watch on the connection that will deliver events.
     pub async fn connect_watch(&self) -> Result<Disconnected, RexError> {
-        let _ = self.connect().await?;
-        match self.current_sender().await {
-            Some(tx) if !tx.is_closed() => Ok(Disconnected(Some(tx))),
-            _ => Err(RexError::ConnectionLost(
-                "control connection closed while connecting".to_owned(),
-            )),
-        }
+        let conn = self.connection().await?;
+        Self::watch(&conn, "connecting")
     }
 
     /// Attaches to `session_id` and returns a watch on the connection that holds the attachment.
-    /// Fails if that connection was replaced while attaching, since its events would be lost.
+    /// Fails if that connection dropped while attaching, since its events would be lost.
     pub async fn attach_watch(&self, session_id: &str) -> Result<Disconnected, RexError> {
-        let _ = self.connect().await?;
-        let before = self.current_sender().await;
-        self.ensure_attached(session_id).await?;
-        let after = self.current_sender().await;
-        match (before, after) {
-            (Some(before), Some(after)) if before.same_channel(&after) && !after.is_closed() => {
-                Ok(Disconnected(Some(after)))
-            }
-            _ => Err(RexError::ConnectionLost(
-                "control connection changed while attaching".to_owned(),
-            )),
+        let conn = self.connection().await?;
+        self.attach_on(&conn, session_id).await?;
+        Self::watch(&conn, "attaching")
+    }
+
+    fn watch(conn: &Connection, doing: &str) -> Result<Disconnected, RexError> {
+        if conn.tx.is_closed() {
+            return Err(RexError::ConnectionLost(format!(
+                "control connection closed while {doing}"
+            )));
         }
+        Ok(Disconnected(Some(conn.tx.clone())))
     }
 
     /// Returns the sequence of the snapshot, and labels for session policy checks.
@@ -372,33 +383,12 @@ impl RexControl {
         payload: Option<Value>,
         timeout: Option<Duration>,
     ) -> Result<ControlResponse, RexError> {
-        self.request_on_current(method, payload, timeout)
-            .await
-            .map(|(reply, _)| reply)
+        let request = self.encode(method, payload)?;
+        let conn = self.connection().await?;
+        self.send_on(&conn, &request, timeout, &mut false).await
     }
 
-    /// Sends a request on the current connection, and returns that connection's attachment set
-    /// with the reply.
-    async fn request_on_current(
-        &self,
-        method: &str,
-        payload: Option<Value>,
-        timeout: Option<Duration>,
-    ) -> Result<(ControlResponse, AttachedSessions), RexError> {
-        let _ = self.connect().await?;
-        let (tx, pending, attached, max_bytes) = {
-            let guard = self.conn.lock().await;
-            let active = guard
-                .as_ref()
-                .ok_or_else(|| RexError::ConnectionLost("control connection closed".to_owned()))?;
-            (
-                active.tx.clone(),
-                active.pending.clone(),
-                active.attached.clone(),
-                active.welcome.max_message_bytes,
-            )
-        };
-
+    fn encode<'a>(&self, method: &'a str, payload: Option<Value>) -> Result<Request<'a>, RexError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let mut msg = json!({
             "type": "request",
@@ -410,6 +400,20 @@ impl RexControl {
         }
         let text = serde_json::to_string(&msg)
             .map_err(|e| RexError::InvalidInput(format!("failed serializing request: {e}")))?;
+        Ok(Request { id, method, text })
+    }
+
+    /// Sends a request on `conn` and waits for its reply. `sent` says whether it left: until it
+    /// does, nothing ran.
+    async fn send_on(
+        &self,
+        conn: &Connection,
+        request: &Request<'_>,
+        timeout: Option<Duration>,
+        sent: &mut bool,
+    ) -> Result<ControlResponse, RexError> {
+        let Request { id, method, text } = request;
+        let max_bytes = conn.welcome.max_message_bytes;
         if text.len() > max_bytes {
             return Err(RexError::TooLarge(format!(
                 "request `{method}` ({} bytes) exceeds max_message_bytes ({max_bytes})",
@@ -418,31 +422,32 @@ impl RexControl {
         }
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        pending.lock().await.insert(id.clone(), resp_tx);
-        if tx.send(text).await.is_err() {
-            pending.lock().await.remove(&id);
+        conn.pending.lock().await.insert(id.clone(), resp_tx);
+        if conn.tx.send(text.clone()).await.is_err() {
+            conn.pending.lock().await.remove(id);
             return Err(RexError::ConnectionLost(
                 "control connection closed before request was sent".to_owned(),
             ));
         }
+        *sent = true;
 
         let deadline = timeout.unwrap_or(self.config.request_timeout);
         match tokio::time::timeout(deadline, resp_rx).await {
-            Ok(Ok(result)) => result.map(|reply| (reply, attached)),
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(RexError::ConnectionLost(format!(
                 "connection dropped while waiting for `{method}` (it may have executed)"
             ))),
             Err(_) => {
-                pending.lock().await.remove(&id);
+                conn.pending.lock().await.remove(id);
                 Err(RexError::RequestTimeout {
-                    method: method.to_owned(),
+                    method: (*method).to_owned(),
                     timeout_ms: deadline.as_millis() as u64,
                 })
             }
         }
     }
 
-    async fn dial_and_handshake(&self) -> Result<ActiveConnection, RexError> {
+    async fn dial_and_handshake(&self) -> Result<Connection, RexError> {
         let url = self.config.endpoint.ws_url("/api/control");
         let mut req = url
             .into_client_request()
@@ -559,7 +564,6 @@ impl RexControl {
 
         let (tx, mut rx) = mpsc::channel::<String>(256);
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
-        let attached = Arc::new(Mutex::new(HashSet::new()));
         let pending_reader = pending.clone();
         let events_tx = self.events.clone();
         let received = self.received.clone();
@@ -628,14 +632,19 @@ impl RexControl {
                 connection_ended: true,
                 ..RexEventMessage::default()
             });
+            // Then close the outbound queue, before waking the waiters: from here a send fails,
+            // so a request is either refused as unsent or already pending, and cleared below.
+            // None waits for a reply that can't come, and a caller woken below finds the
+            // connection closed.
+            drop(rx);
             // Drop all pending waiters so callers receive RexConnectionLost cleanly.
             pending_reader.lock().await.clear();
         });
 
-        Ok(ActiveConnection {
+        Ok(Connection {
             tx,
             pending,
-            attached,
+            attached: std::sync::Mutex::default(),
             welcome,
         })
     }
