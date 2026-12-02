@@ -111,6 +111,48 @@ pub(crate) async fn open_tunnel_stream(
     })
 }
 
+/// How far a tunnel stream has got towards finishing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ends {
+    /// Both directions are open.
+    Open,
+    /// The caller sent its FIN; bytes still come from the far side.
+    Local,
+    /// The far side sent its FIN; the caller may still write.
+    Remote,
+    /// Both FINs were exchanged: only Rex's close is left.
+    Both,
+    /// Both FINs were exchanged and the caller dropped the stream: Rex's close is still read,
+    /// for nobody.
+    BothCallerGone,
+}
+
+impl Ends {
+    fn local_ended(self) -> bool {
+        matches!(self, Self::Local | Self::Both | Self::BothCallerGone)
+    }
+
+    fn remote_ended(self) -> bool {
+        matches!(self, Self::Remote | Self::Both | Self::BothCallerGone)
+    }
+
+    fn end_local(self) -> Self {
+        if self.remote_ended() {
+            Self::Both
+        } else {
+            Self::Local
+        }
+    }
+
+    fn end_remote(self) -> Self {
+        if self.local_ended() {
+            Self::Both
+        } else {
+            Self::Remote
+        }
+    }
+}
+
 /// Relays bytes between the caller's pipe and the WebSocket until both directions finish.
 ///
 /// If the caller drops the stream before both directions ended, the far connection is reset
@@ -122,22 +164,20 @@ async fn pump(
 ) -> Result<(), RexError> {
     let (mut from_caller, mut to_caller) = tokio::io::split(pipe);
     let mut buf = vec![0u8; SEND_CHUNK];
-    let mut local_ended = false;
-    let mut remote_ended = false;
-    let mut caller_gone = false;
+    let mut ends = Ends::Open;
     loop {
         tokio::select! {
-            _ = &mut cancel, if !caller_gone => {
-                caller_gone = true;
-                if !(local_ended && remote_ended) {
+            _ = &mut cancel, if ends != Ends::BothCallerGone => {
+                if ends != Ends::Both {
                     return abort(&mut ws, "caller dropped the stream").await;
                 }
                 // Both FINs were exchanged: just let Rex confirm with Close 1000.
+                ends = Ends::BothCallerGone;
             }
-            read = from_caller.read(&mut buf), if !local_ended && !caller_gone => {
+            read = from_caller.read(&mut buf), if !ends.local_ended() => {
                 match read {
                     Ok(0) => {
-                        local_ended = true;
+                        ends = ends.end_local();
                         ws.send(Message::Binary(Vec::new().into())).await?;
                     }
                     Ok(n) => ws.send(Message::Binary(buf[..n].to_vec().into())).await?,
@@ -148,14 +188,14 @@ async fn pump(
             message = ws.next() => {
                 match message.transpose().map_err(|e| RexError::ConnectionLost(e.to_string()))? {
                     Some(Message::Binary(chunk)) if chunk.is_empty() => {
-                        if remote_ended {
+                        if ends.remote_ended() {
                             return abort(&mut ws, "server sent a second half-close").await;
                         }
-                        remote_ended = true;
+                        ends = ends.end_remote();
                         let _ = to_caller.shutdown().await;
                     }
                     Some(Message::Binary(chunk)) => {
-                        if remote_ended {
+                        if ends.remote_ended() {
                             return abort(&mut ws, "server sent bytes after its half-close").await;
                         }
                         if to_caller.write_all(&chunk).await.is_err() {
@@ -165,7 +205,7 @@ async fn pump(
                     Some(Message::Close(frame)) => {
                         let code = frame.as_ref().map(|f| u16::from(f.code));
                         let reason = frame.as_ref().map(|f| f.reason.to_string()).unwrap_or_default();
-                        return classify_tunnel_close(code, &reason, local_ended, remote_ended);
+                        return classify_tunnel_close(code, &reason, ends.local_ended(), ends.remote_ended());
                     }
                     Some(Message::Ping(_) | Message::Pong(_)) => {}
                     Some(_) => return abort(&mut ws, "unexpected frame on tunnel stream").await,
@@ -414,6 +454,15 @@ mod tests {
             .expect("the dropped stream must be torn down, not left half-open")
             .unwrap();
         assert_eq!(code, Some(ABORT_CODE));
+    }
+
+    #[test]
+    fn ends_reach_both_from_either_side() {
+        assert_eq!(Ends::Open.end_local().end_remote(), Ends::Both);
+        assert_eq!(Ends::Open.end_remote().end_local(), Ends::Both);
+        assert!(Ends::Local.local_ended() && !Ends::Local.remote_ended());
+        assert!(Ends::Remote.remote_ended() && !Ends::Remote.local_ended());
+        assert!(Ends::BothCallerGone.local_ended() && Ends::BothCallerGone.remote_ended());
     }
 
     #[test]
