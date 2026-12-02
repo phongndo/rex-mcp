@@ -304,7 +304,8 @@ fn left_for_shell(owner: Option<i64>, foreground: Option<i64>, name: Option<&str
 }
 
 fn clear_status(agent: &mut AgentState, state: AgentStatus) {
-    // Exited is final: a later status removal for the same program doesn't undo it.
+    // A later status removal for the same program doesn't undo an exit. Only a new status
+    // report does (see `fill_from_record`): that is a new program in the same pane.
     if agent.state == AgentStatus::Exited {
         return;
     }
@@ -319,6 +320,12 @@ fn clear_status(agent: &mut AgentState, state: AgentStatus) {
 
 fn fill_from_record(agent: &mut AgentState, record: &Value) {
     let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
+    if agent.state == AgentStatus::Exited {
+        // A program reporting after an exit is a new one: the old one's exit code and
+        // process don't describe it.
+        agent.exit_code = None;
+        agent.owner_pid = None;
+    }
     agent.reported = true;
     agent.state = status_of(record.get("state").and_then(Value::as_str).unwrap_or(""));
     // `kind` and `progress` only mean something with the states that carry them.
@@ -1211,6 +1218,22 @@ mod tests {
         apply(&mut a, Change::Cleared("clear".into()));
         assert_eq!((a.state, a.exit_code), (AgentStatus::Exited, Some(0)));
         assert_eq!(status_of("paused"), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn a_new_program_after_an_exit_drops_the_old_exit_code_and_owner() {
+        let mut a = agent();
+        apply(
+            &mut a,
+            Change::Status(json!({ "state": "working", "owner": { "pid": 10 } })),
+        );
+        apply(&mut a, Change::Exited(Some(1)));
+        assert_eq!((a.state, a.exit_code), (AgentStatus::Exited, Some(1)));
+        apply(&mut a, Change::Status(json!({ "state": "working" })));
+        assert_eq!(
+            (a.state, a.previous_state, a.exit_code, a.owner_pid),
+            (AgentStatus::Working, Some(AgentStatus::Exited), None, None)
+        );
     }
 
     #[test]
