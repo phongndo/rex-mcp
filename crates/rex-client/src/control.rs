@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -172,6 +173,20 @@ enum Reply {
 
 type PendingRequests = Arc<Mutex<HashMap<String, oneshot::Sender<Reply>>>>;
 
+/// Whether to try a request once more, on a fresh connection: when the connection ended before
+/// the request left (`sent` stays false only then), so nothing ran, and it hasn't been retried.
+fn once_more<T>(result: &Result<T, RexError>, sent: bool, retried: &mut bool) -> bool {
+    let again = matches!(result, Err(RexError::ConnectionLost(_))) && !sent && !*retried;
+    *retried |= again;
+    again
+}
+
+/// What is left until `deadline`, so a retry shares its caller's timeout rather than restarting
+/// it.
+fn time_left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 /// A request queued for a connection's writer. The text is shared, not copied, when a request
 /// is sent again on a fresh connection.
 struct Outbound {
@@ -317,36 +332,50 @@ impl RexControl {
             .filter(|_| needs_auto_attach(method))
             .map(str::to_owned);
         let request = self.encode(method, payload)?;
+        let deadline = Instant::now() + timeout.unwrap_or(self.config.request_timeout);
         let mut retried = false;
         loop {
             let conn = self.connection().await?;
             let mut sent = false;
             let result = async {
                 if let Some(session_id) = &session_to_attach {
-                    self.attach_on(&conn, session_id).await?;
+                    // It's the request that mustn't run twice. An attachment may.
+                    self.attach_on(&conn, session_id, &mut false).await?;
                 }
-                self.send_on(&conn, &request, timeout, &mut sent).await
+                self.send_on(&conn, &request, Some(time_left(deadline)), &mut sent)
+                    .await
             }
             .await;
-            match result {
-                Err(RexError::ConnectionLost(_)) if !sent && !retried => retried = true,
-                result => return result.map(|reply| reply.payload),
+            if !once_more(&result, sent, &mut retried) {
+                return result.map(|reply| reply.payload);
             }
         }
     }
 
     pub async fn ensure_attached(&self, session_id: &str) -> Result<(), RexError> {
-        let conn = self.connection().await?;
-        self.attach_on(&conn, session_id).await
+        let mut retried = false;
+        loop {
+            let conn = self.connection().await?;
+            let mut sent = false;
+            let result = self.attach_on(&conn, session_id, &mut sent).await;
+            if !once_more(&result, sent, &mut retried) {
+                return result;
+            }
+        }
     }
 
     /// Attaches `conn` to a session, unless it already is.
-    async fn attach_on(&self, conn: &Connection, session_id: &str) -> Result<(), RexError> {
+    async fn attach_on(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+        sent: &mut bool,
+    ) -> Result<(), RexError> {
         if conn.is_attached(session_id) {
             return Ok(());
         }
         let request = self.encode("session.attach", Some(json!({ "session_id": session_id })))?;
-        self.send_on(conn, &request, None, &mut false).await?;
+        self.send_on(conn, &request, None, sent).await?;
         conn.attached.lock().unwrap().insert(session_id.to_owned());
         Ok(())
     }
@@ -360,9 +389,16 @@ impl RexControl {
     /// Attaches to `session_id` and returns a watch on the connection that holds the attachment.
     /// Fails if that connection dropped while attaching, since its events would be lost.
     pub async fn attach_watch(&self, session_id: &str) -> Result<Disconnected, RexError> {
-        let conn = self.connection().await?;
-        self.attach_on(&conn, session_id).await?;
-        Self::watch(&conn, "attaching")
+        let mut retried = false;
+        loop {
+            let conn = self.connection().await?;
+            let mut sent = false;
+            let result = self.attach_on(&conn, session_id, &mut sent).await;
+            if !once_more(&result, sent, &mut retried) {
+                result?;
+                return Self::watch(&conn, "attaching");
+            }
+        }
     }
 
     fn watch(conn: &Connection, doing: &str) -> Result<Disconnected, RexError> {
@@ -420,8 +456,18 @@ impl RexControl {
         timeout: Option<Duration>,
     ) -> Result<ControlResponse, RexError> {
         let request = self.encode(method, payload)?;
-        let conn = self.connection().await?;
-        self.send_on(&conn, &request, timeout, &mut false).await
+        let deadline = Instant::now() + timeout.unwrap_or(self.config.request_timeout);
+        let mut retried = false;
+        loop {
+            let conn = self.connection().await?;
+            let mut sent = false;
+            let result = self
+                .send_on(&conn, &request, Some(time_left(deadline)), &mut sent)
+                .await;
+            if !once_more(&result, sent, &mut retried) {
+                return result;
+            }
+        }
     }
 
     fn encode<'a>(&self, method: &'a str, payload: Option<Value>) -> Result<Request<'a>, RexError> {
@@ -711,6 +757,105 @@ fn needs_auto_attach(method: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake Rex that answers attaches, and leaves every other request unanswered. Returns
+    /// the methods it received.
+    #[allow(
+        clippy::result_large_err,
+        reason = "tungstenite fixes the callback error type"
+    )]
+    async fn fake_rex() -> (RexConfig, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config =
+            RexConfig::with_address(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = methods.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                socket,
+                |_: &_, mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        crate::CONTROL_SUBPROTOCOL.parse().unwrap(),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            ws.next().await.unwrap().unwrap();
+            let welcome = json!({"type": "welcome", "protocol": crate::CONTROL_SUBPROTOCOL, "api_revision": 18});
+            ws.send(Message::text(welcome.to_string())).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                log.lock().unwrap().push(method.clone());
+                if method == "session.attach" {
+                    let msg = json!({"type": "response", "id": req["id"], "payload": {}});
+                    ws.send(Message::text(msg.to_string())).await.unwrap();
+                }
+            }
+        });
+        (config, methods)
+    }
+
+    /// Makes `control`'s current connection one that is ending: it holds the first request it
+    /// is given for `hold`, then answers that it never left, and closes.
+    async fn plant_an_ending_connection(control: &RexControl, hold: Duration) {
+        let (tx, mut rx) = mpsc::channel::<Outbound>(8);
+        let pending = PendingRequests::default();
+        let conn = Arc::new(Connection {
+            tx,
+            pending: pending.clone(),
+            attached: Default::default(),
+            welcome: RexWelcomeInfo {
+                api_revision: 18,
+                api_server_revision: 18,
+                max_message_bytes: 1 << 20,
+                client_id: None,
+                resumed: false,
+                features: Vec::new(),
+            },
+        });
+        tokio::spawn(async move {
+            let request = rx.recv().await.unwrap();
+            tokio::time::sleep(hold).await;
+            let waiter = pending.lock().await.remove(&request.id).unwrap();
+            drop(rx);
+            let _ = waiter.send(Reply::Unsent);
+        });
+        *control.conn.lock().await = Some(conn);
+    }
+
+    #[tokio::test]
+    async fn an_attach_that_never_left_goes_out_on_a_fresh_connection() {
+        let (config, methods) = fake_rex().await;
+        let control = RexControl::new(config);
+        plant_an_ending_connection(&control, Duration::ZERO).await;
+        control.ensure_attached("session:s").await.unwrap();
+        assert_eq!(*methods.lock().unwrap(), ["session.attach"]);
+    }
+
+    #[tokio::test]
+    async fn a_request_sent_again_gets_only_what_is_left_of_its_timeout() {
+        let (config, methods) = fake_rex().await;
+        let control = RexControl::new(config);
+        let (hold, timeout) = (Duration::from_millis(400), Duration::from_millis(600));
+        plant_an_ending_connection(&control, hold).await;
+        let start = Instant::now();
+        let result = control
+            .raw_request("system.ping", None, Some(timeout))
+            .await;
+        let took = start.elapsed();
+        // It left on the fresh connection, which never answers.
+        assert_eq!(*methods.lock().unwrap(), ["system.ping"]);
+        assert!(result.is_err());
+        assert!(
+            took < timeout + Duration::from_millis(250),
+            "took {took:?}, though its timeout was {timeout:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_request_whose_send_began_before_the_end_never_left_either() {
