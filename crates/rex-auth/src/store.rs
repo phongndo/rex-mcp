@@ -44,6 +44,22 @@ pub enum TokenKind {
     OAuthRefresh,
 }
 
+impl TokenKind {
+    /// Its name in listings. The auth store keeps serde's own spelling (`o_auth_access`), so
+    /// older versions can still read a store a newer one wrote.
+    pub fn listed_name(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::OAuthAccess => "oauth_access",
+            Self::OAuthRefresh => "oauth_refresh",
+        }
+    }
+}
+
+fn serialize_listed_kind<S: serde::Serializer>(kind: &TokenKind, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(kind.listed_name())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredToken {
     id: String,
@@ -361,6 +377,7 @@ pub struct TokenSummary {
     /// by this ID works after the token itself is pruned.
     pub grant_id: String,
     pub label: String,
+    #[serde(serialize_with = "serialize_listed_kind")]
     pub kind: TokenKind,
     pub scopes: Vec<String>,
     pub audience: Option<String>,
@@ -1453,6 +1470,39 @@ mod tests {
         );
         store.revoke_token("oauth:client").unwrap();
         assert!(store.verify_bearer(&latest.access_token, None).is_err());
+    }
+
+    #[test]
+    fn listings_name_oauth_tokens_plainly_while_the_store_keeps_its_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let store = AuthStore::open(&path).unwrap();
+        let policy = GrantPolicy::from_preset(Preset::ReadOnly);
+        store
+            .db
+            .update(|state| {
+                Ok(mint_oauth_pair(
+                    state,
+                    "grant:a",
+                    Some("client"),
+                    "a",
+                    policy,
+                    None,
+                ))
+            })
+            .unwrap();
+        let listed = serde_json::to_value(store.list_tokens().unwrap()).unwrap();
+        let mut kinds: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["kind"].as_str().unwrap().to_owned())
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, ["oauth_access", "oauth_refresh"]);
+        // What older versions read stays as it was.
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("\"o_auth_access\"") && stored.contains("\"o_auth_refresh\""));
     }
 
     #[test]
