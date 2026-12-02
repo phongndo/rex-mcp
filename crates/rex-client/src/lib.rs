@@ -99,17 +99,35 @@ mod tests {
              world\x1b_rex1;{nonce};{{\"type\":\"child_exited\",\"exit_code\":0}}\x1b\\!"
         );
         let bytes = payload.as_bytes();
-        // Feed 1 byte at a time to test every split point.
-        let mut parser = TerminalStreamParser::new(nonce);
-        let mut total_out = 0;
-        let mut exits = Vec::new();
-        for b in bytes {
-            let (out, ex) = parser.push(&[*b]);
-            total_out += out;
-            exits.extend(ex);
+        // Only our channel's frame is hidden: the spoofed one is program output.
+        let ours = format!("\x1b_rex1;{nonce};{{\"type\":\"child_exited\",\"exit_code\":0}}\x1b\\");
+        let expected_out = bytes.len() - ours.len();
+        // Feed it in pieces of every size, so every split point is tried.
+        for size in 1..=bytes.len() {
+            let mut parser = TerminalStreamParser::new(nonce);
+            let mut total_out = 0;
+            let mut exits = Vec::new();
+            for piece in bytes.chunks(size) {
+                let (out, ex) = parser.push(piece);
+                total_out += out;
+                exits.extend(ex);
+            }
+            assert_eq!(
+                (total_out, exits),
+                (expected_out, vec![0]),
+                "pieces of {size}"
+            );
         }
-        assert_eq!(exits, vec![0]);
-        assert!(total_out > "helloworld!".len());
+    }
+
+    #[test]
+    fn apc_parser_counts_lone_and_doubled_escapes_as_output() {
+        let mut parser = TerminalStreamParser::new(1);
+        // A lone ESC, an ESC before another ESC, and an ESC inside a foreign APC body.
+        let (out, exits) = parser.push(b"a\x1bb\x1b\x1b[0m\x1b_x\x1by\x1b\\z");
+        assert_eq!(exits, Vec::<i64>::new());
+        // "a", ESC, "b", ESC ESC, "[0m": 8; the foreign APC whole: 2 + 3 + 2; then "z".
+        assert_eq!(out, 8 + 7 + 1);
     }
 
     #[test]

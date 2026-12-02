@@ -133,18 +133,32 @@ struct RexApcEnvelope {
 /// across arbitrary WebSocket chunk boundaries.
 pub struct TerminalStreamParser {
     prefix: Vec<u8>,
+    /// The body of the APC sequence being read, without its `ESC _` and `ESC \`.
     buf: Vec<u8>,
-    in_apc: bool,
-    saw_esc_in_apc: bool,
+    state: ParseState,
 }
+
+/// Where the parser is between two bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParseState {
+    /// Program output.
+    Text,
+    /// An ESC in program output, which may start an APC sequence.
+    Esc,
+    /// Inside an APC sequence.
+    Apc,
+    /// An ESC inside an APC sequence, which may end it.
+    ApcEsc,
+}
+
+const ESC: u8 = 0x1b;
 
 impl TerminalStreamParser {
     pub fn new(channel_nonce: u64) -> Self {
         Self {
             prefix: format!("rex1;{channel_nonce};").into_bytes(),
             buf: Vec::new(),
-            in_apc: false,
-            saw_esc_in_apc: false,
+            state: ParseState::Text,
         }
     }
 
@@ -155,68 +169,74 @@ impl TerminalStreamParser {
         let mut i = 0;
 
         while i < chunk.len() {
-            if !self.in_apc {
-                if self.buf.is_empty() {
-                    if let Some(rel) = chunk[i..].iter().position(|&b| b == 0x1b) {
+            match self.state {
+                ParseState::Text => match chunk[i..].iter().position(|&b| b == ESC) {
+                    Some(rel) => {
                         output_bytes += rel;
-                        i += rel;
-                        self.buf.push(0x1b);
-                        i += 1;
-                    } else {
-                        output_bytes += chunk.len() - i;
-                        break;
+                        i += rel + 1;
+                        self.state = ParseState::Esc;
                     }
-                } else if self.buf.len() == 1 && self.buf[0] == 0x1b {
+                    None => {
+                        output_bytes += chunk.len() - i;
+                        i = chunk.len();
+                    }
+                },
+                ParseState::Esc => {
                     if chunk[i] == b'_' {
-                        self.buf.clear();
-                        self.in_apc = true;
-                        self.saw_esc_in_apc = false;
                         i += 1;
+                        self.state = ParseState::Apc;
                     } else {
-                        // Not an APC start; flush pending ESC as normal output.
+                        // Not an APC start: the ESC was program output. The byte after it is
+                        // read again as text.
                         output_bytes += 1;
-                        self.buf.clear();
+                        self.state = ParseState::Text;
                     }
                 }
-            } else {
-                let b = chunk[i];
-                i += 1;
-                if self.saw_esc_in_apc {
-                    if b == b'\\' {
-                        // Complete APC sequence: inspect whether it matches our channel nonce.
-                        if self.buf.starts_with(&self.prefix) {
-                            let json_slice = &self.buf[self.prefix.len()..];
-                            if let Ok(msg) = serde_json::from_slice::<RexApcEnvelope>(json_slice)
-                                && msg.kind == "child_exited"
-                                && let Some(code) = msg.exit_code
-                            {
-                                exits.push(code);
-                            }
-                        } else {
-                            // Unmatched nonce (or non-Rex APC): program-printed bytes.
-                            output_bytes += 2 + self.buf.len() + 2;
-                        }
-                        self.buf.clear();
-                        self.in_apc = false;
-                        self.saw_esc_in_apc = false;
+                ParseState::Apc => {
+                    let b = chunk[i];
+                    i += 1;
+                    if b == ESC {
+                        self.state = ParseState::ApcEsc;
                     } else {
-                        self.buf.push(0x1b);
-                        if b == 0x1b {
-                            self.saw_esc_in_apc = true;
-                        } else {
+                        self.buf.push(b);
+                    }
+                }
+                ParseState::ApcEsc => {
+                    let b = chunk[i];
+                    i += 1;
+                    if b == b'\\' {
+                        output_bytes += self.finish_apc(&mut exits);
+                        self.state = ParseState::Text;
+                    } else {
+                        // Not the terminator: the ESC is part of the body.
+                        self.buf.push(ESC);
+                        if b != ESC {
                             self.buf.push(b);
-                            self.saw_esc_in_apc = false;
+                            self.state = ParseState::Apc;
                         }
                     }
-                } else if b == 0x1b {
-                    self.saw_esc_in_apc = true;
-                } else {
-                    self.buf.push(b);
                 }
             }
         }
 
         (output_bytes, exits)
+    }
+
+    /// Handles a complete APC sequence: a Rex message on this channel yields its exit code, and
+    /// anything else (another nonce, another program's APC) counts as program output, which this
+    /// returns.
+    fn finish_apc(&mut self, exits: &mut Vec<i64>) -> usize {
+        let body = std::mem::take(&mut self.buf);
+        let Some(json) = body.strip_prefix(self.prefix.as_slice()) else {
+            return 2 + body.len() + 2;
+        };
+        if let Ok(msg) = serde_json::from_slice::<RexApcEnvelope>(json)
+            && msg.kind == "child_exited"
+            && let Some(code) = msg.exit_code
+        {
+            exits.push(code);
+        }
+        0
     }
 }
 
