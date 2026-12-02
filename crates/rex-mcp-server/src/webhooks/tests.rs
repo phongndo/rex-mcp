@@ -538,35 +538,36 @@ async fn an_initial_feed_failure_releases_its_registry_entry() {
     broker.shutdown_all().await;
 }
 
+/// A lease still registering, for the session `session:work`.
+fn lease(cancel: CancellationToken) -> Lease {
+    let (_, principal, policy) = setup();
+    let (tx, _) = mpsc::channel(1);
+    Lease {
+        state: LeaseState::Registering(tx),
+        bytes: Arc::new(Semaphore::new(1)),
+        principal: principal.clone(),
+        policy: policy.clone(),
+        summary: WebhookSummary {
+            id: "hook".into(),
+            url: "http://127.0.0.1/hook".into(),
+            host: "local".into(),
+            session_id: Some("session:work".into()),
+            block_id: None,
+            events: vec![],
+            once: false,
+            expires_at_epoch_sec: 0,
+            deliveries: 0,
+            dropped: 0,
+            interruptions: 0,
+            failed_deliveries: 0,
+        },
+        cancel,
+        finished: watch::channel(false).1,
+    }
+}
+
 #[test]
 fn a_lease_activates_only_while_registering_and_a_destroyed_session_never_lists_it() {
-    let (_, principal, policy) = setup();
-    let lease = |cancel: CancellationToken| {
-        let (tx, _) = mpsc::channel(1);
-        Lease {
-            state: LeaseState::Registering(tx),
-            bytes: Arc::new(Semaphore::new(1)),
-            principal: principal.clone(),
-            policy: policy.clone(),
-            summary: WebhookSummary {
-                id: "hook".into(),
-                url: "http://127.0.0.1/hook".into(),
-                host: "local".into(),
-                session_id: Some("session:work".into()),
-                block_id: None,
-                events: vec![],
-                once: false,
-                expires_at_epoch_sec: 0,
-                deliveries: 0,
-                dropped: 0,
-                interruptions: 0,
-                failed_deliveries: 0,
-            },
-            cancel,
-            finished: watch::channel(false).1,
-        }
-    };
-
     // Its session goes while it registers: it is cancelled, not listed, and can't activate.
     let mut registering = lease(CancellationToken::new());
     registering.end_session();
@@ -589,4 +590,33 @@ fn a_lease_activates_only_while_registering_and_a_destroyed_session_never_lists_
     assert!(active.registered() && active.queue().is_none());
     assert!(!active.cancel.is_cancelled());
     assert!(active.activate().is_err(), "a lease activates once");
+}
+
+#[test]
+fn a_reconnect_without_the_session_lets_its_leases_deliver_what_was_queued() {
+    let mut active = lease(CancellationToken::new());
+    active.activate().unwrap();
+    let mut draining = lease(CancellationToken::new());
+    draining.activate().unwrap();
+    draining.end_session();
+    let registering = lease(CancellationToken::new());
+    let mut feed = Feed {
+        cancel: CancellationToken::new(),
+        ready: watch::channel(FeedStatus::Connecting).0,
+        labels: HashMap::new(),
+        leases: HashMap::from([
+            ("active".to_owned(), active),
+            ("draining".to_owned(), draining),
+            ("registering".to_owned(), registering),
+        ]),
+    };
+    // The new connection's snapshot doesn't have the session.
+    feed.resync(HashMap::from([("session:other".to_owned(), String::new())]));
+    for id in ["active", "draining"] {
+        let lease = &feed.leases[id];
+        assert!(lease.registered() && lease.queue().is_none(), "{id} drains");
+        assert!(!lease.cancel.is_cancelled(), "{id} isn't cut short");
+    }
+    assert!(!feed.leases["registering"].cancel.is_cancelled());
+    assert!(feed.labels.contains_key("session:other"));
 }

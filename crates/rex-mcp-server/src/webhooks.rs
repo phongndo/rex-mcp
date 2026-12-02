@@ -155,8 +155,10 @@ impl Lease {
         }
     }
 
-    /// Its session was destroyed, after the final matching event was queued. An active lease
-    /// drains its queue and ends; one still registering fails, and is never listed.
+    /// Its session is gone: destroyed after the final matching event was queued, or missing
+    /// from a new connection's snapshot. An active lease drains its queue and ends, so what was
+    /// queued is still delivered; one already draining carries on; one still registering fails,
+    /// and is never listed.
     fn end_session(&mut self) {
         match self.state {
             LeaseState::Registering(_) => self.cancel.cancel(),
@@ -270,6 +272,25 @@ struct Feed {
     ready: watch::Sender<FeedStatus>,
     labels: HashMap<String, String>,
     leases: HashMap<String, Lease>,
+}
+
+impl Feed {
+    /// Takes a new connection's session snapshot. A registered lease whose session is missing
+    /// from it ends as if the session was destroyed. Registering leases check the snapshot
+    /// themselves before they activate.
+    fn resync(&mut self, labels: HashMap<String, String>) {
+        for lease in self.leases.values_mut().filter(|lease| {
+            lease.registered()
+                && lease
+                    .summary
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| !labels.contains_key(id))
+        }) {
+            lease.end_session();
+        }
+        self.labels = labels;
+    }
 }
 
 #[derive(Default)]
@@ -550,18 +571,7 @@ impl WebhookBroker {
                         let Some(feed) = reg.feeds.get_mut(&host) else {
                             return;
                         };
-                        for lease in feed.leases.values() {
-                            if lease.registered()
-                                && lease
-                                    .summary
-                                    .session_id
-                                    .as_ref()
-                                    .is_some_and(|id| !labels.contains_key(id))
-                            {
-                                lease.cancel.cancel();
-                            }
-                        }
-                        feed.labels = labels;
+                        feed.resync(labels);
                         feed.ready.send_replace(FeedStatus::Ready);
                     }
                     established = true;
