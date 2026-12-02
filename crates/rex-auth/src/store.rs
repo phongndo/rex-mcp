@@ -189,6 +189,7 @@ impl PersistedState {
         resource: Option<String>,
         policy: GrantPolicy,
     ) -> String {
+        prune_spent(self, now_unix());
         let raw_code = format!("rex_code_{}", random_b64(32));
         let id = format!("code_{}", Uuid::now_v7());
         let stored = StoredAuthCode {
@@ -602,6 +603,7 @@ impl AuthStore {
             revoked: false,
         };
         self.db.update(|state| {
+            prune_spent(state, now);
             state.insert_token(stored);
             Ok(())
         })?;
@@ -637,6 +639,7 @@ impl AuthStore {
             consumed: false,
         };
         self.db.update(|state| {
+            prune_spent(state, now);
             state.pairing_codes.insert(id.clone(), stored);
             Ok(())
         })?;
@@ -974,6 +977,37 @@ fn prune_approvals(state: &mut PersistedState, now: i64) {
     });
 }
 
+/// Expired tokens stay listed this long, like decided approvals, before they are pruned.
+const SPENT_TOKEN_RETENTION_SECS: i64 = 24 * 3600;
+
+/// Drops credentials that can never be used again, so the store doesn't grow with every
+/// refresh: used or expired pairing and authorization codes, and tokens a day past their
+/// expiry. A replaced refresh token is kept until it expires, so presenting it again still
+/// revokes its family; and a legacy record stays while a newer family is named after it.
+fn prune_spent(state: &mut PersistedState, now: i64) {
+    state
+        .pairing_codes
+        .retain(|_, c| !c.consumed && c.expires_at_unix > now);
+    state
+        .auth_codes
+        .retain(|_, c| !c.consumed && c.expires_at_unix > now);
+    let named: std::collections::HashSet<String> = state
+        .tokens
+        .values()
+        .filter_map(|t| t.principal_id.strip_prefix("legacy:"))
+        .map(str::to_owned)
+        .collect();
+    let before = state.tokens.len();
+    state.tokens.retain(|id, t| {
+        t.expires_at_unix
+            .is_none_or(|expires| expires + SPENT_TOKEN_RETENTION_SECS > now)
+            || named.contains(id)
+    });
+    if state.tokens.len() != before {
+        state.rebuild_token_index();
+    }
+}
+
 fn revoke_family(state: &mut PersistedState, id: &str) -> Result<(), AuthError> {
     let token = state
         .tokens
@@ -1050,6 +1084,7 @@ fn mint_oauth_pair(
     audience: Option<String>,
 ) -> OAuthTokenPair {
     let now = now_unix();
+    prune_spent(state, now);
     let access_ttl = 3600u64;
     let refresh_ttl = 30 * 24 * 3600i64;
     let access_raw = format!("rex_at_{}", random_b64(32));
@@ -1149,6 +1184,93 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spent_credentials_are_pruned_once_they_can_never_be_used() {
+        let policy = GrantPolicy::from_preset(Preset::ReadOnly);
+        let mut state = PersistedState::default();
+        let now = now_unix();
+        let kept_bearer = StoredToken {
+            id: "tok_forever".into(),
+            label: "script".into(),
+            token_hash: sha256_hex(b"forever"),
+            principal_id: "bearer:tok_forever".into(),
+            client_id: None,
+            kind: TokenKind::Bearer,
+            policy: policy.clone(),
+            audience: None,
+            created_at_unix: now,
+            expires_at_unix: None,
+            revoked: false,
+        };
+        state.insert_token(kept_bearer);
+        // A legacy record that a newer family is named after, and that family's token.
+        let legacy = StoredToken {
+            id: "rt_legacy".into(),
+            token_hash: sha256_hex(b"legacy"),
+            principal_id: "oauth:client".into(),
+            kind: TokenKind::OAuthRefresh,
+            expires_at_unix: Some(now),
+            ..state.tokens["tok_forever"].clone()
+        };
+        state.insert_token(legacy);
+        mint_oauth_pair(
+            &mut state,
+            "legacy:rt_legacy",
+            Some("client"),
+            "l",
+            policy.clone(),
+            None,
+        );
+        for _ in 0..3 {
+            mint_oauth_pair(
+                &mut state,
+                "grant:a",
+                Some("client"),
+                "a",
+                policy.clone(),
+                None,
+            );
+        }
+        state.insert_auth_code(
+            "client".into(),
+            "a".into(),
+            "http://127.0.0.1/cb".into(),
+            "challenge".into(),
+            None,
+            policy.clone(),
+        );
+        assert_eq!(state.tokens.len(), 2 + 2 * 4);
+
+        // Still usable or replayable: nothing goes.
+        prune_spent(&mut state, now + 60);
+        assert_eq!(state.tokens.len(), 2 + 2 * 4);
+        assert_eq!(state.auth_codes.len(), 1);
+
+        // Past the access tokens' expiry and retention, and the code's: those go.
+        prune_spent(&mut state, now + 3600 + SPENT_TOKEN_RETENTION_SECS + 1);
+        assert!(state.auth_codes.is_empty());
+        assert!(
+            state
+                .tokens
+                .values()
+                .all(|t| t.kind != TokenKind::OAuthAccess)
+        );
+
+        // Past the refresh tokens' too: only the bearer token and the named legacy record stay.
+        prune_spent(
+            &mut state,
+            now + 31 * 24 * 3600 + SPENT_TOKEN_RETENTION_SECS,
+        );
+        let mut left: Vec<_> = state.tokens.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["rt_legacy", "tok_forever"]);
+        assert_eq!(
+            state.token_ids.len(),
+            2,
+            "the hash index follows the pruning"
+        );
+    }
 
     #[tokio::test]
     async fn independent_writers_keep_all_grants_and_observe_revocation() {
