@@ -188,6 +188,146 @@ pub enum CodeModeError {
     Engine(String),
 }
 
+/// A script that failed, with what it had done by then: a caller that loses the IDs of the
+/// panes a script opened can't clean them up or carry on from them.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct CodeModeFailure {
+    pub error: CodeModeError,
+    pub progress: ScriptProgress,
+}
+
+impl From<CodeModeError> for CodeModeFailure {
+    fn from(error: CodeModeError) -> Self {
+        Self {
+            error,
+            progress: ScriptProgress::default(),
+        }
+    }
+}
+
+/// What a script did: its console output and each tool call it made, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptProgress {
+    pub console: Vec<String>,
+    pub calls: Vec<CallRecord>,
+    /// Tool calls and searches made, as `CodeModeOutput::tool_calls` counts them.
+    pub tool_calls: usize,
+}
+
+/// One tool call a script made, and how it ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CallRecord {
+    pub tool: String,
+    #[serde(flatten)]
+    pub outcome: CallOutcome,
+}
+
+/// How a script's tool call ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum CallOutcome {
+    /// Still running when the script stopped, so it may have taken effect.
+    Unfinished,
+    /// It returned. `result` keeps its IDs and short fields, or a preview of it.
+    Returned { result: JsonValue },
+    /// It failed with this error code.
+    Failed { code: String },
+}
+
+/// Longest preview of a result with no ID or short field to keep.
+const PREVIEW_CHARS: usize = 160;
+
+/// A result's IDs (`blockId`, `agent.sessionId`) and short top-level fields (`exitCode`,
+/// `timedOut`), which are what a caller needs to clean up or carry on; anything else becomes a
+/// short preview.
+fn summarize(value: &JsonValue) -> JsonValue {
+    fn is_id(key: &str) -> bool {
+        key.ends_with("Id") || key.ends_with("Ids")
+    }
+    fn ids_in(
+        prefix: &str,
+        object: &serde_json::Map<String, JsonValue>,
+        out: &mut serde_json::Map<String, JsonValue>,
+    ) {
+        for (key, field) in object {
+            // Rex's snake_case IDs come with camelCase copies; keep one.
+            if key.contains('_') && object.contains_key(&camel(key)) {
+                continue;
+            }
+            if (is_id(key) || key.ends_with("_id") || key.ends_with("_ids"))
+                && (field.is_string()
+                    || field
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(JsonValue::is_string)))
+            {
+                out.insert(format!("{prefix}{key}"), field.clone());
+            }
+        }
+    }
+    fn camel(snake: &str) -> String {
+        let mut out = String::with_capacity(snake.len());
+        let mut upper = false;
+        for c in snake.chars() {
+            if c == '_' {
+                upper = true;
+            } else if upper {
+                out.extend(c.to_uppercase());
+                upper = false;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    let JsonValue::Object(object) = value else {
+        return preview(value);
+    };
+    let mut kept = serde_json::Map::new();
+    ids_in("", object, &mut kept);
+    for (key, field) in object {
+        match field {
+            JsonValue::Bool(_) | JsonValue::Number(_) => {
+                kept.insert(key.clone(), field.clone());
+            }
+            JsonValue::Object(inner) => ids_in(&format!("{key}."), inner, &mut kept),
+            _ => {}
+        }
+    }
+    if kept.is_empty() {
+        preview(value)
+    } else {
+        JsonValue::Object(kept)
+    }
+}
+
+fn preview(value: &JsonValue) -> JsonValue {
+    let text = value.to_string();
+    if text.chars().count() <= PREVIEW_CHARS {
+        return value.clone();
+    }
+    let cut: String = text.chars().take(PREVIEW_CHARS).collect();
+    JsonValue::String(format!("{cut}…"))
+}
+
+impl CallRecord {
+    fn finish(&mut self, outcome: &Result<JsonValue, ToolFailure>) {
+        self.outcome = match outcome {
+            Ok(value) => CallOutcome::Returned {
+                result: summarize(value),
+            },
+            Err(failure) => CallOutcome::Failed {
+                code: failure
+                    .error
+                    .get("code")
+                    .and_then(JsonValue::as_str)
+                    .map_or_else(|| "Error".to_owned(), str::to_owned),
+            },
+        };
+    }
+}
+
 /// Abstract sandbox engine boundary so `rex-mcp-server` stays decoupled from `djs-embed`'s crate API.
 pub trait CodeModeEngine: Send + Sync {
     fn execute<'a>(
@@ -196,7 +336,7 @@ pub trait CodeModeEngine: Send + Sync {
         here: JsonValue,
         limits: CodeModeLimits,
         dispatcher: Arc<dyn ToolDispatcher>,
-    ) -> Pin<Box<dyn Future<Output = Result<CodeModeOutput, CodeModeError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<CodeModeOutput, CodeModeFailure>> + Send + 'a>>;
 }
 
 /// Pure-Rust `djs-embed` Code Mode engine supporting JS and TypeScript scripts with async host calls.
@@ -216,7 +356,7 @@ impl CodeModeEngine for DjsCodeModeEngine {
         here: JsonValue,
         limits: CodeModeLimits,
         dispatcher: Arc<dyn ToolDispatcher>,
-    ) -> Pin<Box<dyn Future<Output = Result<CodeModeOutput, CodeModeError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CodeModeOutput, CodeModeFailure>> + Send + 'a>> {
         Box::pin(async move { run_djs(code, here, limits, dispatcher).await })
     }
 }
@@ -226,8 +366,29 @@ async fn run_djs(
     here: JsonValue,
     limits: CodeModeLimits,
     dispatcher: Arc<dyn ToolDispatcher>,
-) -> Result<CodeModeOutput, CodeModeError> {
+) -> Result<CodeModeOutput, CodeModeFailure> {
     let started = Instant::now();
+    let mut progress = ScriptProgress::default();
+    // Every way out of the script, a throw from inside the VM included, keeps what it did.
+    match drive(code, here, limits, dispatcher, started, &mut progress).await {
+        Ok(value) => Ok(CodeModeOutput {
+            value,
+            console: progress.console,
+            wall_time_ms: started.elapsed().as_millis() as u64,
+            tool_calls: progress.tool_calls,
+        }),
+        Err(error) => Err(CodeModeFailure { error, progress }),
+    }
+}
+
+async fn drive(
+    code: &str,
+    here: JsonValue,
+    limits: CodeModeLimits,
+    dispatcher: Arc<dyn ToolDispatcher>,
+    started: Instant,
+    progress: &mut ScriptProgress,
+) -> Result<JsonValue, CodeModeError> {
     let deadline = started + limits.timeout;
     let wrapped = format!("export async function __rex_main__() {{\n{code}\n}}");
 
@@ -254,12 +415,12 @@ async fn run_djs(
     vm.start_export("script.ts", "__rex_main__", &[])
         .map_err(map_djs_error)?;
 
-    let mut console_lines: Vec<String> = Vec::new();
     let mut console_bytes: usize = 0;
-    let mut tool_calls: usize = 0;
 
-    type PendingFut =
-        Pin<Box<dyn Future<Output = (CallId, Result<JsonValue, ToolFailure>)> + Send>>;
+    // Each settles with its call's ID and, for a tool call, its index in `progress.calls`.
+    type PendingFut = Pin<
+        Box<dyn Future<Output = (CallId, Option<usize>, Result<JsonValue, ToolFailure>)> + Send>,
+    >;
     let mut in_flight: FuturesUnordered<PendingFut> = FuturesUnordered::new();
     // Timers the host is waiting on, and those cleared before it started to.
     let mut timers: HashMap<u64, AbortHandle> = HashMap::new();
@@ -275,12 +436,7 @@ async fn run_djs(
                     .result()
                     .and_then(|v| v.to_data())
                     .map_err(map_djs_error)?;
-                return Ok(CodeModeOutput {
-                    value: data_to_json(&data),
-                    console: console_lines,
-                    wall_time_ms: started.elapsed().as_millis() as u64,
-                    tool_calls,
-                });
+                return Ok(data_to_json(&data));
             }
             Step::Yield => {
                 if Instant::now() >= deadline {
@@ -309,11 +465,11 @@ async fn run_djs(
                             .unwrap_or_else(|| "log".to_owned());
                         let args_data = call.arg(1).to_data().unwrap_or(Data::Array(Vec::new()));
                         let formatted = format_console_line(&level, &args_data);
-                        if console_lines.len() < MAX_CONSOLE_LINES
+                        if progress.console.len() < MAX_CONSOLE_LINES
                             && console_bytes + formatted.len() <= MAX_CONSOLE_BYTES
                         {
                             console_bytes += formatted.len();
-                            console_lines.push(formatted);
+                            progress.console.push(formatted);
                         }
                         call.reply(Ok(Value::Undefined)).map_err(map_djs_error)?;
                     }
@@ -348,11 +504,16 @@ async fn run_djs(
                                 .unwrap_or_default();
                             let args_data = call.arg(1).to_data().unwrap_or(Data::Undefined);
                             let args_json = data_to_json(&args_data);
-                            tool_calls += 1;
+                            progress.tool_calls += 1;
+                            let index = progress.calls.len();
+                            progress.calls.push(CallRecord {
+                                tool: name.clone(),
+                                outcome: CallOutcome::Unfinished,
+                            });
                             let disp = dispatcher.clone();
                             in_flight.push(Box::pin(async move {
                                 let res = disp.call(name, args_json).await;
-                                (id, res)
+                                (id, Some(index), res)
                             }));
                         }
                         FN_SLEEP => {
@@ -379,16 +540,17 @@ async fn run_djs(
                             }
                             // A cleared timer settles at once; the shim then skips its callback.
                             let wait = Abortable::new(tokio::time::sleep(pause), registration);
-                            in_flight.push(Box::pin(wait.map(move |_| (id, Ok(JsonValue::Null)))));
+                            in_flight
+                                .push(Box::pin(wait.map(move |_| (id, None, Ok(JsonValue::Null)))));
                         }
                         FN_SEARCH => {
                             let args_data = call.arg(0).to_data().unwrap_or(Data::Undefined);
                             let args_json = data_to_json(&args_data);
-                            tool_calls += 1;
+                            progress.tool_calls += 1;
                             let disp = dispatcher.clone();
                             in_flight.push(Box::pin(async move {
                                 let res = disp.search(args_json).await;
-                                (id, res)
+                                (id, None, res)
                             }));
                         }
                         other => {
@@ -411,7 +573,10 @@ async fn run_djs(
                             "script deadlocked on an unsettled promise".to_owned(),
                         ));
                     }
-                    Ok(Some((done_id, outcome))) => {
+                    Ok(Some((done_id, index, outcome))) => {
+                        if let Some(record) = index.and_then(|i| progress.calls.get_mut(i)) {
+                            record.finish(&outcome);
+                        }
                         // The shim turns `{ ok: false, error }` into a thrown RexToolError, which
                         // carries the error's code and details; a bare Throw could carry only text.
                         let reply = match outcome {
@@ -602,6 +767,15 @@ mod tests {
     }
 
     async fn run(code: &str, timeout: Duration) -> Result<CodeModeOutput, CodeModeError> {
+        run_keeping_progress(code, timeout)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn run_keeping_progress(
+        code: &str,
+        timeout: Duration,
+    ) -> Result<CodeModeOutput, CodeModeFailure> {
         let limits = CodeModeLimits {
             timeout,
             ..CodeModeLimits::default()
@@ -609,6 +783,76 @@ mod tests {
         DjsCodeModeEngine::new()
             .execute(code, json!({}), limits, Arc::new(MockDispatcher))
             .await
+    }
+
+    #[tokio::test]
+    async fn a_script_that_throws_keeps_what_its_calls_returned() {
+        let failure = run_keeping_progress(
+            r#"
+            console.log("starting");
+            const { markId } = await tools.rex_terminals_writeLine({ text: "make" });
+            const pending = tools.rex_sleep({});
+            try { await tools.rex_fail({}); } catch (e) {}
+            await tools.rex_open({});
+            "#,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(failure.error, CodeModeError::Runtime(_)),
+            "{}",
+            failure.error
+        );
+        let progress = failure.progress;
+        assert_eq!(progress.console, vec!["starting"]);
+        let outcomes: Vec<(&str, &CallOutcome)> = progress
+            .calls
+            .iter()
+            .map(|c| (c.tool.as_str(), &c.outcome))
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                (
+                    "rex_terminals_writeLine",
+                    &CallOutcome::Returned {
+                        result: json!({ "markId": "mark-1" })
+                    }
+                ),
+                ("rex_sleep", &CallOutcome::Unfinished),
+                (
+                    "rex_fail",
+                    &CallOutcome::Failed {
+                        code: "RexSessionNotFound".into()
+                    }
+                ),
+                (
+                    "rex_open",
+                    &CallOutcome::Failed {
+                        code: "Error".into()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_summary_keeps_ids_and_short_fields() {
+        assert_eq!(
+            summarize(&json!({
+                "block_ids": ["block:1"], "blockIds": ["block:1"], "window_id": "window:1",
+                "agent": { "blockId": "block:2", "msg": "long text" },
+                "exitCode": 3, "timedOut": false, "output": "lots of output",
+            })),
+            json!({
+                "blockIds": ["block:1"], "window_id": "window:1", "agent.blockId": "block:2",
+                "exitCode": 3, "timedOut": false,
+            })
+        );
+        assert_eq!(summarize(&json!({ "ok": "yes" })), json!({ "ok": "yes" }));
+        let long = summarize(&json!({ "text": "x".repeat(500) }));
+        assert!(long.as_str().unwrap().ends_with('…'), "{long}");
     }
 
     #[tokio::test]
@@ -859,7 +1103,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, CodeModeError::OutOfFuel));
+        assert!(matches!(err.error, CodeModeError::OutOfFuel));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use std::fmt;
 
 use rex_client::RexError;
-use rex_codemode::CodeModeError;
+use rex_codemode::{CallOutcome, CodeModeError, CodeModeFailure, ScriptProgress};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -299,6 +299,77 @@ impl From<CodeModeError> for ToolError {
     }
 }
 
+/// Most tool calls and console lines a failed script's error lists; the newest are kept.
+const MAX_LISTED_CALLS: usize = 20;
+const MAX_LISTED_CONSOLE: usize = 10;
+const MAX_CONSOLE_LINE_CHARS: usize = 500;
+
+impl From<CodeModeFailure> for ToolError {
+    /// The engine's error, then what the script did before it stopped: the calls that returned
+    /// (with their IDs), failed, or were still running, and its last console lines. The first
+    /// line stays the error's own, which `causeCode` is read from.
+    fn from(failure: CodeModeFailure) -> Self {
+        let CodeModeFailure { error, progress } = failure;
+        let e = ToolError::from(error);
+        if progress.calls.is_empty() && progress.console.is_empty() {
+            return e;
+        }
+        let calls = &progress.calls[progress.calls.len().saturating_sub(MAX_LISTED_CALLS)..];
+        let console: Vec<String> = progress.console
+            [progress.console.len().saturating_sub(MAX_LISTED_CONSOLE)..]
+            .iter()
+            .map(|line| line.chars().take(MAX_CONSOLE_LINE_CHARS).collect())
+            .collect();
+        let message = format!("{}{}", e.message.trim_end(), describe_progress(&progress));
+        ToolError { message, ..e }
+            .with("calls", serde_json::to_value(calls).unwrap_or_default())
+            .with("console", console)
+    }
+}
+
+fn describe_progress(progress: &ScriptProgress) -> String {
+    let mut text = String::new();
+    let total = progress.calls.len();
+    if total > 0 {
+        let shown = total.min(MAX_LISTED_CALLS);
+        text.push_str(&format!(
+            "\n\nBefore it stopped, the script made {total} tool call{}{}:",
+            if total == 1 { "" } else { "s" },
+            if shown < total {
+                format!(", the last {shown} shown")
+            } else {
+                String::new()
+            }
+        ));
+        for call in &progress.calls[total - shown..] {
+            let outcome = match &call.outcome {
+                CallOutcome::Returned { result } => format!("returned {result}"),
+                CallOutcome::Failed { code } => format!("failed with {code}"),
+                CallOutcome::Unfinished => {
+                    "was still running, so it may have taken effect".to_owned()
+                }
+            };
+            text.push_str(&format!("\n- {} {outcome}", call.tool));
+        }
+    }
+    if !progress.console.is_empty() {
+        let lines = &progress.console[progress.console.len().saturating_sub(MAX_LISTED_CONSOLE)..];
+        text.push_str(&format!(
+            "\n\nIts console, last {} line{}:",
+            lines.len(),
+            if lines.len() == 1 { "" } else { "s" }
+        ));
+        for line in lines {
+            text.push('\n');
+            text.extend(line.chars().take(MAX_CONSOLE_LINE_CHARS));
+            if line.chars().count() > MAX_CONSOLE_LINE_CHARS {
+                text.push('…');
+            }
+        }
+    }
+    text
+}
+
 /// Codes any Rex tool can fail with: policy, input validation, and the connection to Rex.
 pub const COMMON_ERRORS: &[ErrorCode] = &[
     ErrorCode::PolicyDenied,
@@ -349,6 +420,54 @@ pub fn error_schema(codes: &[ErrorCode]) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failed_script_lists_what_its_calls_did_after_its_own_error() {
+        use rex_codemode::CallRecord;
+        let failure = CodeModeFailure {
+            error: CodeModeError::Runtime(
+                "RexInvalidInput: rex_terminals_waitForOutput: missing field `match`\n    at <anonymous> (script.ts:6:50)".into(),
+            ),
+            progress: ScriptProgress {
+                console: vec!["x".repeat(600)],
+                calls: vec![
+                    CallRecord {
+                        tool: "rex_blocks_splitBeside".into(),
+                        outcome: CallOutcome::Returned { result: serde_json::json!({ "blockIds": ["block:new"] }) },
+                    },
+                    CallRecord {
+                        tool: "rex_terminals_waitForOutput".into(),
+                        outcome: CallOutcome::Failed { code: "RexInvalidInput".into() },
+                    },
+                    CallRecord { tool: "rex_terminals_run".into(), outcome: CallOutcome::Unfinished },
+                ],
+                tool_calls: 3,
+            },
+        };
+        let e = ToolError::from(failure);
+        assert_eq!(e.code, ErrorCode::ScriptError);
+        assert_eq!(e.details["causeCode"], "RexInvalidInput");
+        let text = e.to_string();
+        assert!(
+            text.starts_with(
+                "ScriptError: RexInvalidInput: rex_terminals_waitForOutput: missing field `match`\n"
+            ),
+            "{text}"
+        );
+        for expected in [
+            "Before it stopped, the script made 3 tool calls:",
+            "- rex_blocks_splitBeside returned {\"blockIds\":[\"block:new\"]}",
+            "- rex_terminals_waitForOutput failed with RexInvalidInput",
+            "- rex_terminals_run was still running, so it may have taken effect",
+            "Its console, last 1 line:",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+        assert!(text.contains(&format!("{}…", "x".repeat(500))));
+        assert_eq!(e.details["calls"][0]["outcome"], "returned");
+        assert_eq!(e.details["calls"][2]["outcome"], "unfinished");
+    }
+
     use super::*;
 
     #[test]

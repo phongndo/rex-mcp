@@ -70,6 +70,7 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 - `here` is the caller's `{ sessionId, blockId }` when rex-mcp runs inside a Rex terminal.
 - `sleep(ms)`, `setTimeout` and `clearTimeout` pause on the host's clock, up to the script's deadline.
 - `console.log` output is returned with the result.
+- When a script fails, its error still says what it did: after the error itself, it lists each tool call with the IDs it returned, its error code, or that it was still running, and the last console lines. The same list is in the error's `calls` and `console` fields.
 
 ```ts
 const { sessionId } = here;
