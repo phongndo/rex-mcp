@@ -139,6 +139,22 @@ pub(crate) fn action_keys(agent: &Agent, action: &str) -> Result<Vec<String>, To
 }
 
 /// The states that mean this agent finished a turn.
+/// Whether `paste` reads as a slash command, such as `/new` or `/model opus`: its first word
+/// is a slash and a name, not a path like `/home/me/x`.
+pub(crate) fn looks_like_slash_command(paste: &str) -> bool {
+    let Some(first) = paste.split_whitespace().next() else {
+        return false;
+    };
+    let Some(name) = first.strip_prefix('/') else {
+        return false;
+    };
+    !paste.trim().contains('\n')
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+}
+
 pub(crate) fn finished_states(agent: &Agent) -> Vec<AgentStatus> {
     profile_for(agent.app.as_deref(), agent.process.as_deref())
         .and_then(|p| p.finished.clone())
@@ -1288,6 +1304,30 @@ pub(crate) fn input_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_commands_are_told_from_paths_and_prompts() {
+        for command in [
+            "/new",
+            "/model opus",
+            "/compact keep the plan",
+            "/mcp:tools",
+            "/clear\n",
+        ] {
+            assert!(looks_like_slash_command(command), "{command}");
+        }
+        for other in [
+            "/home/dp/x is broken",
+            "fix /new",
+            "/",
+            "/1password",
+            "/new\nand more",
+            "",
+            "new",
+        ] {
+            assert!(!looks_like_slash_command(other), "{other}");
+        }
+    }
 
     fn event(payload: Value) -> RexEventMessage {
         RexEventMessage {

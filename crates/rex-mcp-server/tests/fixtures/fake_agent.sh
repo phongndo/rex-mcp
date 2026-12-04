@@ -9,6 +9,11 @@
 #   a prompt with twice -> as with ask, then a second permission prompt right after the first
 #   a prompt with late -> reports done, animates a spinner for a moment, then prints its reply,
 #                        as Claude Code does while its hooks run
+#   /new              -> prints "NEW CONVERSATION" and changes no state, as a slash command can
+#   /reset            -> reports working, then idle, as Claude Code's /clear does: a turn that
+#                        never reports done
+#   /review           -> starts a turn like a prompt does
+#   /slow             -> starts a turn, but reports working only after a second
 #   /exit             -> exits 0
 
 report() { # state [kind] [msg]
@@ -26,6 +31,9 @@ while IFS= read -r line; do
   line=$(printf %s "$line" | sed "s/${esc}\[20[01]~//g")
   case $line in
     /exit) report done; printf '\033[?2004l'; exit 0 ;;
+    /new) echo "NEW CONVERSATION"; continue ;;
+    /reset) report working; sleep 0.2; echo "CLEARED"; report idle; continue ;;
+    /slow) sleep 1 ;;
     '') continue ;;
   esac
   report working '' "thinking about it"

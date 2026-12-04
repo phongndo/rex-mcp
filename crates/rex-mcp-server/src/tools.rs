@@ -1616,7 +1616,9 @@ pub struct AgentsActArgs {
     /// Wait for one of these states before sending, such as ["idle", "done"] for a prompt.
     pub when: Option<Vec<AgentStatus>>,
     /// States that confirm the input took effect, such as ["working"]. Default: any change,
-    /// within 15 s unless the agent was working.
+    /// within 15 s unless the agent was working. `[]` is for input that changes no state:
+    /// the screen changing confirms it, within 3 s. A slash command such as /new is confirmed
+    /// that way too, by either.
     pub expect: Option<Vec<AgentStatus>>,
     /// Quiet time before sending, in milliseconds (default 300; 0 sends at once).
     pub settle_ms: Option<Millis>,

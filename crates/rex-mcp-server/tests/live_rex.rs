@@ -985,6 +985,123 @@ async fn agents_tools_drive_a_program_that_reports_its_status() {
     .await;
 }
 
+/// Found in use: `/new` changes no state, so `agents_act` waited 15 s to confirm it and the
+/// calling script ran out of time.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_slash_command_is_confirmed_by_the_screen_without_waiting_out_the_window() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, _| async move {
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_agent.sh");
+        let call = |name: &'static str, args: Value| {
+            let live = live.clone();
+            Box::pin(async move {
+                live.full
+                    .dispatch(name, args)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"))
+            })
+        };
+        let started = call(
+            "agents_start",
+            json!({ "sessionId": session, "command": ["sh", fake], "label": "agent-slash" }),
+        )
+        .await;
+        let a = started["agent"]["blockId"].as_str().unwrap().to_owned();
+
+        let begun = std::time::Instant::now();
+        let acted = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "/new", "finish": true,
+                    "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await;
+        assert_eq!(
+            (acted["sent"].as_bool(), acted["confirmed"].as_bool()),
+            (Some(true), Some(true)),
+            "{acted}"
+        );
+        assert_eq!(acted["finished"], true, "it started no turn: {acted}");
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(6),
+            "{:?}",
+            begun.elapsed()
+        );
+
+        // `expect: []` says the same of any input.
+        let acted = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "/new", "expect": [],
+                    "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await;
+        assert_eq!(acted["confirmed"], true, "{acted}");
+
+        // One that starts a turn is waited for, like a prompt.
+        let reviewed = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "/review", "finish": true,
+                    "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await;
+        assert_eq!(
+            (
+                reviewed["confirmed"].as_bool(),
+                reviewed["finished"].as_bool()
+            ),
+            (Some(true), Some(true)),
+            "{reviewed}"
+        );
+        let tail = call(
+            "terminals_readTail",
+            json!({ "sessionId": session, "blockId": a, "trim": true }),
+        )
+        .await;
+        assert!(tail.to_string().contains("REPLY: /review"), "{tail}");
+
+        // Found against Claude Code: /clear goes to working, then back to idle, and `finish`
+        // waited out its whole timeout for a done that never came.
+        let begun = std::time::Instant::now();
+        let reset = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "/reset", "finish": true,
+                    "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await;
+        assert_eq!(
+            (reset["confirmed"].as_bool(), reset["finished"].as_bool()),
+            (Some(true), Some(true)),
+            "{reset}"
+        );
+        assert_eq!(reset["agent"]["state"], "idle", "{reset}");
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(6),
+            "{:?}",
+            begun.elapsed()
+        );
+
+        // A turn that shows a moment late is still waited for.
+        let slow = call(
+            "agents_act",
+            json!({ "sessionId": session, "blockId": a, "paste": "/slow", "finish": true,
+                    "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await;
+        assert_eq!(
+            (slow["finished"].as_bool(), &slow["agent"]["state"]),
+            (Some(true), &json!("done")),
+            "{slow}"
+        );
+        let tail = call(
+            "terminals_readTail",
+            json!({ "sessionId": session, "blockId": a, "trim": true }),
+        )
+        .await;
+        assert!(tail.to_string().contains("REPLY: /slow"), "{tail}");
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
 async fn a_dropped_run_still_closes_its_pane_once_the_program_exits() {

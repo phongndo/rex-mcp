@@ -147,7 +147,13 @@ async fn fake_rex() -> (RexConfig, Fake) {
                             "process" => json!({ "foreground":
                                 state.foreground.lock().unwrap().get(&block).cloned() }),
                             "program_resume_records" => json!({ "records": [] }),
-                            "format" => json!({ "content": "", "total": 0 }),
+                            // The screen shows what the block was sent, so input changes it.
+                            "format" => {
+                                let sent = state.input.lock().unwrap().iter()
+                                    .filter(|(b, _)| *b == block).count();
+                                let content = if sent == 0 { String::new() } else { format!("{sent} inputs\n") };
+                                json!({ "content": content, "total": content.len() })
+                            }
                             other => panic!("unexpected block method {other}"),
                         },
                         _ => json!({}),
@@ -494,4 +500,80 @@ async fn a_prompt_can_clear_the_input_and_wait_for_the_turn_to_finish() {
         keys_sent(&fake, "block:a"),
         ["ctrl+key_u", "paste:fix it", "enter"]
     );
+}
+
+/// A slash command such as /new changes nothing but the screen, and Claude Code's /clear goes
+/// to working, then back to idle: neither waits out the confirm window or the timeout.
+#[tokio::test]
+async fn slash_commands_confirm_by_the_screen_and_finish_without_done() {
+    let (config, fake) = fake_rex().await;
+    fake.set("block:a", json!({ "state": "idle", "app": "claude-code" }));
+    let disp = dispatcher(config);
+    let begun = std::time::Instant::now();
+    let new = disp
+        .dispatch(
+            "agents_act",
+            json!({ "sessionId": S1, "blockId": "block:a", "paste": "/new",
+                                        "finish": true, "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (new["confirmed"].as_bool(), new["finished"].as_bool()),
+        (Some(true), Some(true)),
+        "{new}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        begun.elapsed()
+    );
+
+    let (f, d) = (fake.clone(), disp.clone());
+    let begun = std::time::Instant::now();
+    let clearing = tokio::spawn(async move {
+        d.dispatch(
+            "agents_act",
+            json!({ "sessionId": S1, "blockId": "block:a", "paste": "/clear",
+                                         "finish": true, "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    f.report(
+        S1,
+        "block:a",
+        json!({ "state": "working", "app": "claude-code" }),
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.report(
+        S1,
+        "block:a",
+        json!({ "state": "idle", "app": "claude-code" }),
+    );
+    let cleared = clearing.await.unwrap().unwrap();
+    assert_eq!(
+        (
+            cleared["confirmed"].as_bool(),
+            cleared["finished"].as_bool()
+        ),
+        (Some(true), Some(true)),
+        "{cleared}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        begun.elapsed()
+    );
+
+    // `expect: []` asks for the same of any input.
+    let typed = disp
+        .dispatch(
+            "agents_act",
+            json!({ "sessionId": S1, "blockId": "block:a", "paste": "y",
+                                        "expect": [], "settleMs": 0, "timeoutMs": 30000 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(typed["confirmed"], true, "{typed}");
 }

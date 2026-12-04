@@ -1855,6 +1855,19 @@ impl RexDispatcher {
             args.submit.unwrap_or(true),
             &keys,
         );
+        // A slash command such as /new often changes no state, and `expect: []` says the input
+        // needs none: the screen changing confirms those, as well as a change of state.
+        let by_screen = args.expect.as_ref().is_some_and(Vec::is_empty)
+            || (args.expect.is_none()
+                && args
+                    .paste
+                    .as_deref()
+                    .is_some_and(agents::looks_like_slash_command));
+        let screen_before = if by_screen {
+            Some(screen_text(client, &session_id, &block_id, timeout).await?)
+        } else {
+            None
+        };
         client
             .send_input_in_turn(turn, &session_id, &block_id, steps, timeout)
             .await?;
@@ -1887,32 +1900,69 @@ impl RexDispatcher {
         // A change counts, including a second prompt right after the first. Without `expect`
         // any change confirms; with it, a change into one of its states does, and stopping at
         // blocked, error or exited ends the wait unconfirmed.
-        let confirmed = can_confirm && {
-            // Once it has moved, coming back to where it was counts too: done, working, done
-            // is a whole new turn.
-            let mut moved = false;
-            let waited = Box::pin(watch.wait_until(client, confirm_by, timeout, |_, a| {
-                moved |= agents::seen_key(a) != before_key;
-                moved
-                    && expect
-                        .as_ref()
-                        .is_none_or(|s| s.contains(&a.state()) || stops.contains(&a.state()))
-            }))
-            .await?;
-            let now = watch.agents[&block_id].state();
-            let matched = matches!(waited, agents::Waited::Matched(_));
-            matched && expect.as_ref().is_none_or(|s| s.contains(&now))
+        let confirmed = if let Some(screen_before) = &screen_before {
+            let confirm_by = deadline.min(tokio::time::Instant::now() + SCREEN_CONFIRM_WINDOW);
+            let mut confirmed = false;
+            while !confirmed && tokio::time::Instant::now() < confirm_by {
+                let step = confirm_by.min(tokio::time::Instant::now() + SCREEN_POLL);
+                let waited = Box::pin(watch.wait_until(client, step, timeout, |_, a| {
+                    agents::seen_key(a) != before_key
+                }))
+                .await?;
+                confirmed = matches!(waited, agents::Waited::Matched(_))
+                    || screen_text(client, &session_id, &block_id, timeout).await?
+                        != *screen_before;
+            }
+            confirmed
+        } else {
+            can_confirm && {
+                // Once it has moved, coming back to where it was counts too: done, working, done
+                // is a whole new turn.
+                let mut moved = false;
+                let waited = Box::pin(watch.wait_until(client, confirm_by, timeout, |_, a| {
+                    moved |= agents::seen_key(a) != before_key;
+                    moved
+                        && expect
+                            .as_ref()
+                            .is_none_or(|s| s.contains(&a.state()) || stops.contains(&a.state()))
+                }))
+                .await?;
+                let now = watch.agents[&block_id].state();
+                let matched = matches!(waited, agents::Waited::Matched(_));
+                matched && expect.as_ref().is_none_or(|s| s.contains(&now))
+            }
         };
         let acted = if !confirmed {
             Acted::Unconfirmed
         } else if !wait_for_finish {
             Acted::Confirmed { finished: None }
         } else {
+            // Input the screen confirmed may still start a turn, such as /review: give it a
+            // moment to. One that starts none, such as /clear, may still move the agent, from
+            // done to idle say, but never to working: there is nothing to wait for.
+            let busy = |state: t::AgentStatus| {
+                matches!(state, t::AgentStatus::Working | t::AgentStatus::Blocked)
+            };
+            let mut started_none = false;
+            if screen_before.is_some() && !busy(watch.agents[&block_id].state()) {
+                let grace = deadline.min(tokio::time::Instant::now() + SLASH_TURN_GRACE);
+                let waited = Box::pin(watch.wait_until(client, grace, timeout, |_, a| {
+                    busy(a.state()) || stops.contains(&a.state())
+                }))
+                .await?;
+                started_none = matches!(waited, agents::Waited::TimedOut);
+            }
             // Waits only wake on a change, so once the input is confirmed, a finished state is
             // this turn's: the agent left the state the input found it in. That holds for
             // OpenCode too, which finishes on idle, where it also starts.
+            // Such input can end its turn back at idle: Claude Code's /clear goes to working,
+            // then idle, and never done.
+            let mut finished_states = finished_states.clone();
+            if screen_before.is_some() && !finished_states.contains(&t::AgentStatus::Idle) {
+                finished_states.push(t::AgentStatus::Idle);
+            }
             let now = watch.agents[&block_id].state();
-            let finished = if finished_states.contains(&now) {
+            let finished = if started_none || finished_states.contains(&now) {
                 true
             } else if stops.contains(&now) {
                 false
@@ -2620,9 +2670,33 @@ impl Acted {
     }
 }
 
+/// The text on a terminal's screen, to tell whether input changed it.
+async fn screen_text(
+    client: &rex_client::RexHostClient,
+    session_id: &str,
+    block_id: &str,
+    timeout: Option<Duration>,
+) -> Result<Vec<String>, ToolError> {
+    Ok(client
+        .read_tail(session_id, block_id, Some(SCREEN_BYTES), timeout)
+        .await?
+        .line_strings())
+}
+
+/// How much of the screen `agents_act` compares, before and after input.
+const SCREEN_BYTES: usize = 16 * 1024;
+
 /// How long `agents_act` waits for input to change an agent's state, when it wasn't busy,
 /// before saying it wasn't confirmed.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+/// How long `agents_act` waits for the screen or the state to change after a slash command
+/// or input sent with `expect: []`.
+const SCREEN_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+/// How often `agents_act` looks at the screen while it waits for that.
+const SCREEN_POLL: Duration = Duration::from_millis(200);
+/// How long, after the screen confirmed such input, `agents_act` with `finish` waits for the
+/// agent to start working before deciding the input started no turn.
+const SLASH_TURN_GRACE: Duration = Duration::from_secs(2);
 /// How long `agents_act` waits for a quiet screen before sending, unless told otherwise.
 const AGENT_SETTLE: Duration = Duration::from_millis(300);
 /// The most `agents_act` waits, after a turn finishes, for the screen to settle.
