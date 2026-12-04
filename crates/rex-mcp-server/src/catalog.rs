@@ -15,7 +15,7 @@ pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces)
 
 Workflow:
 1. Call rex_search({}) first to get `here` ({ sessionId, blockId }) and available namespaces/tools allowed by your grant.
-2. In Code Mode, use rex_execute to combine search, split, writeLine, waitForOutput, and readTail in one script — returning only the summary you need.
+2. In Code Mode, rex_execute runs an async script where each tool is a function on `tools`, `here` is your location and `sleep(ms)` pauses, for example: `const r = await tools.rex_terminals_run({ script: "cargo test", timeoutMs: 600000 }); return { exitCode: r.exitCode, tail: r.output.slice(-2000) };`. Combine search, split, writeLine, waitForOutput, and readTail in one script, returning only the summary you need.
 3. sessionId, blockId, anchorId and windowId take a full ID, a label, or the end of an ID (a window also takes its position, such as 2); blocks and windows are looked up in the call's session.
 4. Pass `host` (e.g. "z" or a server URL) on any operation to target another Rex host when your grant allows it; omit `host` for the local Rex server.
 5. To run a command and get its exit code and output, call rex_terminals_run: one call opens a pane, waits for the exit, reads the output and closes the pane. To press keys such as ctrl+c, up or enter, call rex_terminals_sendKeys. For an interactive program or a terminal that's already open: rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.

@@ -63,9 +63,10 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 
 `rex_execute` runs a JavaScript or TypeScript function body. Use `await` at the top level and `return` the result. Inside the script:
 
-- `tools.rex_*` are the Rex operations. Calls are async, so independent calls can run concurrently.
+- `tools.rex_*` are the Rex operations. Calls are async, so independent calls can run concurrently. `rex.<namespace>.<op>` is the same call: `rex.terminals.run(args)` is `tools.rex_terminals_run(args)`.
 - `rex_search` and `describeTool` look up operations.
 - `here` is the caller's `{ sessionId, blockId }` when rex-mcp runs inside a Rex terminal.
+- `sleep(ms)`, `setTimeout` and `clearTimeout` pause on the host's clock, up to the script's deadline.
 - `console.log` output is returned with the result.
 
 ```ts

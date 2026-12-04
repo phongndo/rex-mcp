@@ -1,13 +1,15 @@
 //! Embedded JavaScript and TypeScript Code Mode runtime, built on the `djs` engine.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use djs_embed::{CallId, Data, HostFn, Image, Limits, Source, Step, Throw, Value};
-use futures_util::StreamExt;
+use futures_util::future::{AbortHandle, Abortable};
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
@@ -16,6 +18,8 @@ const FN_CALL: u32 = 1;
 const FN_SEARCH: u32 = 2;
 const FN_DESCRIBE: u32 = 3;
 const FN_LOG: u32 = 4;
+const FN_SLEEP: u32 = 5;
+const FN_CANCEL_SLEEP: u32 = 6;
 
 const MAX_CONSOLE_LINES: usize = 2_000;
 const MAX_CONSOLE_BYTES: usize = 256 * 1024;
@@ -53,6 +57,41 @@ const tools = new Proxy(Object.create(null), {
     };
   }
 });
+// `rex.terminals.run(args)` is `tools.rex_terminals_run(args)`, for scripts written that way.
+const rex = new Proxy(Object.create(null), {
+  get(_target, namespace) {
+    if (typeof namespace !== "string") return undefined;
+    return new Proxy(Object.create(null), {
+      get(_inner, op) {
+        if (typeof op !== "string") return undefined;
+        return tools[`rex_${namespace}_${op}`];
+      }
+    });
+  }
+});
+// Timers run on the host's clock and end with the script's deadline. Each is due `ms` after
+// it is set, though the host starts waiting only once the script does; timer 0 is a plain sleep.
+function __rex_wait(ms, timer) {
+  const delay = Math.max(0, Number(ms) || 0);
+  return __rex_sleep(delay, Date.now() + delay, timer).then(() => undefined);
+}
+function sleep(ms) {
+  return __rex_wait(ms, 0);
+}
+const __rex_timers = new Set();
+let __rex_next_timer = 1;
+function setTimeout(callback, ms, ...args) {
+  const id = __rex_next_timer++;
+  __rex_timers.add(id);
+  __rex_wait(ms, id).then(() => {
+    if (__rex_timers.delete(id)) callback(...args);
+  });
+  return id;
+}
+function clearTimeout(id) {
+  // The host stops waiting for it, so a cleared timer doesn't keep the script alive.
+  if (__rex_timers.delete(id)) __rex_cancel_sleep(id);
+}
 function rex_search(args) {
   const site = new RexToolError({ message: "" });
   return __rex_invoke(__rex_search(args === undefined ? {} : args), site);
@@ -197,6 +236,8 @@ async fn run_djs(
         .host_fn(HostFn::asynchronous(FN_SEARCH, "__rex_search"))
         .host_fn(HostFn::sync(FN_DESCRIBE, "__rex_describe"))
         .host_fn(HostFn::sync(FN_LOG, "__rex_log"))
+        .host_fn(HostFn::asynchronous(FN_SLEEP, "__rex_sleep"))
+        .host_fn(HostFn::sync(FN_CANCEL_SLEEP, "__rex_cancel_sleep"))
         .global("here", json_to_data(&here))
         .source(Source::script("rex-shim.js", REX_SHIM_JS))
         .source(Source::typescript_module("script.ts", wrapped))
@@ -220,6 +261,9 @@ async fn run_djs(
     type PendingFut =
         Pin<Box<dyn Future<Output = (CallId, Result<JsonValue, ToolFailure>)> + Send>>;
     let mut in_flight: FuturesUnordered<PendingFut> = FuturesUnordered::new();
+    // Timers the host is waiting on, and those cleared before it started to.
+    let mut timers: HashMap<u64, AbortHandle> = HashMap::new();
+    let mut cleared: HashSet<u64> = HashSet::new();
 
     loop {
         // The VM never reads a system clock: refresh `Date.now()` before every resume so time
@@ -273,6 +317,16 @@ async fn run_djs(
                         }
                         call.reply(Ok(Value::Undefined)).map_err(map_djs_error)?;
                     }
+                    FN_CANCEL_SLEEP => {
+                        let timer = timer_id(call.arg(0).to_data().ok());
+                        match timers.remove(&timer) {
+                            Some(handle) => handle.abort(),
+                            None => {
+                                cleared.insert(timer);
+                            }
+                        }
+                        call.reply(Ok(Value::Undefined)).map_err(map_djs_error)?;
+                    }
                     other => {
                         call.reply(Err(Throw::error(format!(
                             "unknown sync host fn id {other}"
@@ -300,6 +354,32 @@ async fn run_djs(
                                 let res = disp.call(name, args_json).await;
                                 (id, res)
                             }));
+                        }
+                        FN_SLEEP => {
+                            let number = |arg: Option<Data>| match arg {
+                                Some(Data::Number(n)) if n.is_finite() => Some(n),
+                                _ => None,
+                            };
+                            let ms = number(call.arg(0).to_data().ok()).unwrap_or(0.0);
+                            // Count from when the script asked, which may be a while ago if it
+                            // kept running before it waited.
+                            let left = number(call.arg(1).to_data().ok())
+                                .map_or(ms, |due| due - epoch_ms())
+                                .clamp(0.0, ms.max(0.0));
+                            let timer = timer_id(call.arg(2).to_data().ok());
+                            // A pause past the deadline ends in the script's timeout, below.
+                            let pause = if timer != 0 && cleared.remove(&timer) {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_secs_f64(left.min(86_400_000.0) / 1000.0)
+                            };
+                            let (handle, registration) = AbortHandle::new_pair();
+                            if timer != 0 {
+                                timers.insert(timer, handle);
+                            }
+                            // A cleared timer settles at once; the shim then skips its callback.
+                            let wait = Abortable::new(tokio::time::sleep(pause), registration);
+                            in_flight.push(Box::pin(wait.map(move |_| (id, Ok(JsonValue::Null)))));
                         }
                         FN_SEARCH => {
                             let args_data = call.arg(0).to_data().unwrap_or(Data::Undefined);
@@ -354,6 +434,14 @@ async fn run_djs(
                 }
             }
         }
+    }
+}
+
+/// A timer's ID from the shim, or 0 for a plain sleep.
+fn timer_id(arg: Option<Data>) -> u64 {
+    match arg {
+        Some(Data::Number(n)) if n.is_finite() && n >= 1.0 => n as u64,
+        _ => 0,
     }
 }
 
@@ -511,6 +599,150 @@ mod tests {
         fn describe(&self, name: &str) -> JsonValue {
             json!({ "name": name, "description": "mock tool" })
         }
+    }
+
+    async fn run(code: &str, timeout: Duration) -> Result<CodeModeOutput, CodeModeError> {
+        let limits = CodeModeLimits {
+            timeout,
+            ..CodeModeLimits::default()
+        };
+        DjsCodeModeEngine::new()
+            .execute(code, json!({}), limits, Arc::new(MockDispatcher))
+            .await
+    }
+
+    #[tokio::test]
+    async fn rex_namespaces_call_the_same_tools() {
+        let out = run(
+            r#"const w = await rex.terminals.writeLine({ text: "ls" }); return w.markId;"#,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value, json!("mark-1"));
+        assert_eq!(out.tool_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn timers_pause_on_the_host_clock() {
+        let out = run(
+            r#"
+            const started = Date.now();
+            await sleep(120);
+            const order: string[] = [];
+            const cancelled = setTimeout(() => order.push("cancelled"), 10);
+            clearTimeout(cancelled);
+            await new Promise((done) => setTimeout((tag: string) => { order.push(tag); done(null); }, 30, "fired"));
+            return { slept: Date.now() - started, order };
+            "#,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.value["slept"].as_f64().unwrap() >= 140.0,
+            "{}",
+            out.value
+        );
+        assert_eq!(out.value["order"], json!(["fired"]));
+        assert_eq!(out.tool_calls, 0, "a pause isn't a tool call");
+    }
+
+    /// A timer still pending when the script returns doesn't hold up the result.
+    #[tokio::test]
+    async fn pending_timers_do_not_delay_the_result() {
+        let started = Instant::now();
+        let out = run(
+            r#"
+            setTimeout(() => {}, 60_000);
+            const cancelled = setTimeout(() => {}, 60_000);
+            clearTimeout(cancelled);
+            const winner = await Promise.race([sleep(60_000).then(() => "late"), sleep(10).then(() => "soon")]);
+            return winner;
+            "#,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value, json!("soon"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Found in review: a cleared timer's wait went on, so a script stuck on a promise waited
+    /// it out before the deadlock was reported.
+    #[tokio::test]
+    async fn a_cleared_timer_stops_waiting() {
+        let started = Instant::now();
+        let err = run(
+            r#"
+            const timer = setTimeout(() => {}, 60_000);
+            await sleep(10);
+            clearTimeout(timer);
+            clearTimeout(setTimeout(() => {}, 60_000));
+            await new Promise(() => {});
+            "#,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("never settles") || message.contains("deadlocked"),
+            "{message}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Found in review: a timer's wait began only once the script next waited, so one set
+    /// before a stretch of work fired that much late.
+    #[tokio::test]
+    async fn a_timer_counts_from_when_it_was_set() {
+        // The busy loop must not run out of fuel first, however fast the machine.
+        let limits = CodeModeLimits {
+            timeout: Duration::from_secs(10),
+            fuel: u64::MAX / 4,
+            ..CodeModeLimits::default()
+        };
+        let out = DjsCodeModeEngine::new()
+            .execute(
+                r#"
+            const t0 = Date.now();
+            const fired = new Promise((done) => setTimeout(() => done(Date.now()), 300));
+            while (Date.now() - t0 < 600) {}
+            const busy = Date.now() - t0;
+            return { busy, late: (await fired) - t0 - busy };
+            "#,
+                json!({}),
+                limits,
+                Arc::new(MockDispatcher),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.value["busy"].as_f64().unwrap() >= 600.0,
+            "{}",
+            out.value
+        );
+        // Already due when the script waits, rather than 300ms after.
+        assert!(out.value["late"].as_f64().unwrap() < 150.0, "{}", out.value);
+    }
+
+    #[tokio::test]
+    async fn a_pause_past_the_deadline_ends_with_the_timeout() {
+        let started = Instant::now();
+        let err = run("await sleep(60_000); return 1;", Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CodeModeError::Timeout(200)), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

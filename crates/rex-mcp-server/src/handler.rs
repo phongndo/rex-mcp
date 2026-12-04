@@ -451,7 +451,7 @@ fn rex_describe_tool() -> Tool {
 fn rex_execute_tool(catalog: &[OperationSpec], principal: &Principal) -> Tool {
     let mut tool = Tool::new(
         "rex_execute",
-        "Run a sandboxed JavaScript/TypeScript script (djs engine) with async `tools.rex_*`, `rex_search`, `describeTool`, `here`, and `console.log`. Combine split, writeLine, waitForOutput, and readTail in one turn. A failed tool call throws a RexToolError: branch on `e.code` (see describeTool(name).errors).",
+        "Run a sandboxed JavaScript/TypeScript script (djs engine) with async `tools.rex_*` (also `rex.<namespace>.<op>`, such as `rex.terminals.run`), `rex_search`, `describeTool`, `here`, `sleep(ms)`, `setTimeout`, and `console.log`. Combine split, writeLine, waitForOutput, and readTail in one turn. A failed tool call throws a RexToolError: branch on `e.code` (see describeTool(name).errors).",
         json_object(schema::input_schema::<ExecuteArgs>()),
     );
     let mut result_schema = schema::output_schema::<ExecuteResult>();
