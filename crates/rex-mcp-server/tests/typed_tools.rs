@@ -310,6 +310,36 @@ async fn guessed_names_work_in_both_modes() {
         );
         assert!(!error.contains("?.") && !error.contains(".."), "{error}");
     }
+    // Names written as a JSON string, a search, and a script sent to rex_describe.
+    let listed = call(
+        &client,
+        "rex_describe",
+        json!({ "names": "[\"rex_sessions_view\",\"rex_terminals_readTail\"]" }),
+    )
+    .await;
+    let listed: Value = serde_json::from_str(&listed.content[0].as_text().unwrap().text).unwrap();
+    let described: Vec<&str> = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(described, ["rex_sessions_view", "rex_terminals_readTail"]);
+    let searched = call(&client, "rex_describe", json!({ "query": "tail" })).await;
+    let searched: Value =
+        serde_json::from_str(&searched.content[0].as_text().unwrap().text).unwrap();
+    assert!(
+        searched["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "rex_terminals_readTail" && t.get("inputSchema").is_some()),
+        "{searched}"
+    );
+    let script = call(&client, "rex_describe", json!({ "code": "return 1" })).await;
+    assert_eq!(script.is_error, Some(true));
+    let text = &script.content[0].as_text().unwrap().text;
+    assert!(text.contains("call rex_execute({ code })"), "{text}");
     // An operation is found in its own namespace, whichever one it was guessed in.
     let error = unknown["tools"][0]["error"].as_str().unwrap();
     assert!(

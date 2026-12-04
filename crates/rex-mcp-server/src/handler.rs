@@ -213,10 +213,27 @@ impl RexMcpHandler {
             "rex_search" => dispatcher.run_search(args).await,
             "rex_describe" if self.mode == ExposureMode::CodeMode => {
                 let args: DescribeArgs = serde_json::from_value(args).map_err(invalid)?;
-                let names = args
+                let mut names = args
                     .names
                     .or(args.name.map(|n| vec![n]))
                     .unwrap_or_default();
+                if names.is_empty() && args.code.is_some() {
+                    return Err(ToolError::invalid_input(
+                        "rex_describe describes tools and runs nothing: to run a script, call rex_execute({ code })",
+                    ));
+                }
+                // A search sent here describes what it finds.
+                if names.is_empty() && (args.query.is_some() || args.namespace.is_some()) {
+                    let found = dispatcher
+                        .run_search(json!({ "query": args.query, "namespace": args.namespace }))
+                        .await?;
+                    names = found["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                        .collect();
+                }
                 if names.is_empty() {
                     return Err(ToolError::invalid_input(
                         "rex_describe: pass `name` or `names`, such as { names: [\"rex_terminals_run\"] }; rex_search lists the tools",

@@ -459,6 +459,38 @@ async fn send_keys_takes_one_to_256_keys() {
         assert_eq!(error_code(&result), "RexInvalidInput");
     }
     assert!(requests(&log, "block.event").is_empty());
+    // One key may be a string.
+    ok(&call(
+        config,
+        Preset::Full,
+        "rex_terminals_sendKeys",
+        json!({ "sessionId": SESSION, "blockId": NEW_BLOCK, "keys": "ctrl+c" }),
+    )
+    .await);
+    let events = requests(&log, "block.event");
+    assert_eq!(events.len(), 2, "a press and a release: {events:?}");
+}
+
+#[tokio::test]
+async fn a_split_goes_right_unless_told_otherwise() {
+    let (config, log) = fake_rex(None).await;
+    for args in [json!({}), json!({ "placement": "below" })] {
+        let mut args = args;
+        args["sessionId"] = json!(SESSION);
+        ok(&call(config.clone(), Preset::Full, "rex_blocks_splitBeside", args).await);
+    }
+    let splits = requests(&log, "session.new_split");
+    let sides: Vec<_> = splits
+        .iter()
+        .map(|s| (s["direction"].clone(), s["side"].clone()))
+        .collect();
+    assert_eq!(
+        sides,
+        [
+            (json!("horizontal"), json!("after")),
+            (json!("vertical"), json!("after"))
+        ]
+    );
 }
 
 #[tokio::test]

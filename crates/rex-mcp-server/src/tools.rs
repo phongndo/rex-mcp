@@ -880,7 +880,8 @@ pub struct SplitBesideArgs {
     pub anchor_id: Option<String>,
     /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
     pub window_id: Option<String>,
-    pub placement: Placement,
+    /// Where the new pane goes beside the anchor. Defaults to right, as `rex split` does.
+    pub placement: Option<Placement>,
     pub ratio: Option<f64>,
     pub focus: Option<bool>,
     /// How the new terminal starts, unless `layout` is given.
@@ -1138,8 +1139,9 @@ pub struct SendKeysArgs {
     /// Keys to press in order, as `rex send-key` writes them: `enter`, `ctrl+c`, `shift+tab`,
     /// `alt+left`, `up`, `esc`, `f5`, `A`, `?`, or a physical key such as `[KeyQ]`. Modifiers
     /// are shift, ctrl, alt and super (cmd). Printable keys use a US layout; to type text, use
-    /// rex_terminals_write.
+    /// rex_terminals_write. One key may be passed as a string.
     #[schemars(length(min = 1, max = 256))]
+    #[serde(deserialize_with = "crate::schema::one_or_more")]
     pub keys: Vec<String>,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -1761,7 +1763,7 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     BlocksSplitBeside = "blocks_splitBeside" {
-        "Open a new terminal or block beside an anchor block at placement right, left, above, or below. Returns new blockIds.",
+        "Open a new terminal or block beside an anchor block: on its right, or at `placement` left, above or below. Returns new blockIds.",
         scope: RexLayout, mutation: true, destructive: true,
         kind: Composed,
         input: SplitBesideArgs, output: RexResponse,
@@ -2381,9 +2383,20 @@ pub struct SearchArgs {
 #[serde(deny_unknown_fields)]
 pub struct DescribeArgs {
     /// Tool names, with or without the `rex_` prefix.
+    #[serde(default, alias = "tools", deserialize_with = "crate::schema::names")]
     pub names: Option<Vec<String>>,
     /// One tool name.
     pub name: Option<String>,
+    /// Keywords, which `rex_search` takes: accepted here so a search sent to the wrong tool
+    /// still describes what it finds.
+    #[schemars(skip)]
+    pub query: Option<String>,
+    /// A namespace, as for `query`.
+    #[schemars(skip)]
+    pub namespace: Option<String>,
+    /// A script, which `rex_execute` runs: read only to say so.
+    #[schemars(skip)]
+    pub code: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]

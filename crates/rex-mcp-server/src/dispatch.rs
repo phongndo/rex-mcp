@@ -2228,7 +2228,7 @@ impl RexDispatcher {
             }
             t::BlocksSplitBeside::NAME => {
                 let args = parse_input::<t::BlocksSplitBeside>(obj)?;
-                let (direction, side) = args.placement.split();
+                let (direction, side) = args.placement.unwrap_or(t::Placement::Right).split();
                 let layout = match args.layout {
                     Some(explicit) => Value::Object(explicit),
                     None => args.terminal.layout(args.label.as_deref()),

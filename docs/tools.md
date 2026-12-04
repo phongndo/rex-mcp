@@ -14,6 +14,7 @@ Each client sees only the operations its preset allows. `rex_search` and `rex_de
 Every operation is defined once in Rust (`crates/rex-mcp-server/src/tools.rs`): an input type, an output type, and the error codes it can fail with. Both modes run on that one definition and use the same handlers and permission checks.
 
 - `rex_describe` and `describeTool(name)` return each operation's `inputSchema`, `outputSchema` and `errors`, a list of `{ code, description }`.
+- `rex_describe` also takes `names` written as a JSON string, as some clients send arrays, and a search sent to it (`query` or `namespace`) describes the tools `rex_search` would find. A script sent to it is refused with a pointer to `rex_execute`.
 - `describeTool(name)` lists every code the operation can fail with. To keep `rex_describe` small, each of its tools lists only its own codes, and its `sharedErrors` names the groups of codes it shares with other tools: `rexApi` for operations that call Rex, and `common` for all of them. The response lists each group's codes once, in its top-level `sharedErrors`.
 - In `tools` mode, `tools/list` carries the input schema, and also `outputSchema` for operations whose results are always small objects, such as the waits. Every tool's `_meta["rex-mcp/errors"]` lists its error codes, and `_meta["rex-mcp/resultSchema"]` holds the result schema when `outputSchema` is left out.
 - Operations that wrap one Rex API call return Rex's response unchanged. Their output schema is Rex's own schema for that method, from a snapshot of what Rex's `help.all` reports. It is open to fields a newer Rex adds, which rex-mcp passes through. `rexMethod` (or `rexBlockMethod` for terminal methods) names the method.
@@ -202,6 +203,7 @@ rex-mcp keeps the last 4096 events for each Rex host once a wait has started.
 
 - **Key names:** a key is a name such as `enter`, `tab`, `esc`, `up` or `f5`, a character such as `a`, `A` or `?`, or a physical key such as `[KeyQ]`, with modifiers joined by `+`: `ctrl+c`, `shift+tab`, `alt+left`, `cmd+k`.
 - **Layout:** characters are read with a US keyboard layout. To type text exactly, use `terminals_write`.
+- **One key:** `keys` may be a string for a single key, such as `"ctrl+c"`.
 - **Validation:** every key is checked before any is sent, so a typo sends nothing.
 
 `sessions_listBlocks` lists a session's panes. With `details: true`, each terminal also says what it runs: its working directory (`cwd`), its foreground `program`, and `exited` with `exit_code` once its program has exited. A terminal whose details couldn't be read has `details_error` instead. Each terminal costs a call to Rex, so the details are only read when asked for. Check them before reusing a pane you didn't open, since a label says nothing about what is running there now.

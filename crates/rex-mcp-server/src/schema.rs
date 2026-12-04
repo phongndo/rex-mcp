@@ -293,6 +293,32 @@ impl JsonSchema for EnvValue {
     }
 }
 
+/// A list of strings that also takes one string as a list of one, such as the keys
+/// `rex_terminals_sendKeys` presses.
+pub fn one_or_more<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(one) => Ok(vec![one]),
+        value @ Value::Array(_) => serde_json::from_value(value).map_err(de::Error::custom),
+        _ => Err(de::Error::custom("pass a string or a list of strings")),
+    }
+}
+
+/// Tool names: a list, one name, or a list written as a JSON string, as some clients send an
+/// array argument.
+pub fn names<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(text) => match serde_json::from_str::<Vec<String>>(&text) {
+            Ok(list) => Ok(Some(list)),
+            Err(_) => Ok(Some(vec![text])),
+        },
+        value @ Value::Array(_) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(de::Error::custom),
+        _ => Err(de::Error::custom("pass a tool name or a list of them")),
+    }
+}
+
 /// What a terminal line must match. A plain string is text the line contains, the usual case;
 /// the tagged objects choose between that and a regular expression, and `{ regex }` or
 /// `{ substring }` are read as the tagged forms they name.
@@ -386,6 +412,38 @@ mod tests {
             out["properties"]["value"],
             json!({ "description": "The script's return value." })
         );
+    }
+
+    #[test]
+    fn keys_and_names_take_a_string_or_a_list() {
+        #[derive(Deserialize)]
+        struct Keys {
+            #[serde(deserialize_with = "one_or_more")]
+            keys: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Names {
+            #[serde(default, deserialize_with = "names")]
+            names: Option<Vec<String>>,
+        }
+        let keys = |v: Value| serde_json::from_value::<Keys>(v).map(|k| k.keys);
+        assert_eq!(keys(json!({ "keys": "ctrl+c" })).unwrap(), ["ctrl+c"]);
+        assert_eq!(
+            keys(json!({ "keys": ["up", "enter"] })).unwrap(),
+            ["up", "enter"]
+        );
+        assert!(keys(json!({ "keys": 3 })).is_err());
+        let names = |v: Value| serde_json::from_value::<Names>(v).unwrap().names;
+        assert_eq!(names(json!({})), None);
+        assert_eq!(
+            names(json!({ "names": "rex_blocks_close" })).unwrap(),
+            ["rex_blocks_close"]
+        );
+        assert_eq!(
+            names(json!({ "names": "[\"rex_blocks_close\",\"rex_terminals_run\"]" })).unwrap(),
+            ["rex_blocks_close", "rex_terminals_run"]
+        );
+        assert_eq!(names(json!({ "names": ["a", "b"] })).unwrap(), ["a", "b"]);
     }
 
     #[test]
