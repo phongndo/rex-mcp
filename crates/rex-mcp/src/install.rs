@@ -161,7 +161,7 @@ impl InstallEnv {
         }
     }
 
-    fn on_path(&self, program: &str) -> bool {
+    pub(crate) fn on_path(&self, program: &str) -> bool {
         self.path.iter().any(|dir| {
             fs::metadata(dir.join(program))
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -217,6 +217,13 @@ impl InstallEnv {
             InstallTarget::Muse => self.on_path("muse") || exists(self.config_dir.join("muse")),
             InstallTarget::All => false,
         }
+    }
+
+    /// Claude Code's own directory, which holds `settings.json` and `skills`.
+    pub(crate) fn claude_config_dir(&self) -> PathBuf {
+        self.claude_dir
+            .clone()
+            .unwrap_or_else(|| self.home.join(".claude"))
     }
 
     fn claude_json(&self) -> PathBuf {
@@ -293,16 +300,30 @@ pub enum Change {
     Unchanged,
 }
 
+/// What a plan edits in an agent's configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanKind {
+    /// The `rex` MCP server entry.
+    Server,
+    /// rex-mcp's SessionStart hook.
+    Hook,
+    /// rex-mcp's `rex` skill.
+    Skill,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlannedInstall {
     pub target: InstallTarget,
+    pub kind: PlanKind,
     pub harness: &'static str,
     pub path: PathBuf,
     pub resolved_mode: &'static str,
     pub updated_content: String,
     pub snippet: String,
     pub change: Change,
-    original_digest: Option<[u8; 32]>,
+    /// Delete the file instead of writing `updated_content`, then its directory if empty.
+    pub(crate) delete: bool,
+    pub(crate) original_digest: Option<[u8; 32]>,
 }
 
 pub fn resolve_home_dir() -> Result<PathBuf> {
@@ -643,12 +664,14 @@ fn plan_remove(target: InstallTarget, opts: &InstallOptions) -> Result<Option<Pl
     };
     Ok(Some(PlannedInstall {
         target,
+        kind: PlanKind::Server,
         harness,
         path,
         resolved_mode: mode,
         updated_content,
         snippet: String::new(),
         change: Change::Remove,
+        delete: false,
         original_digest: content_digest(Some(&original)),
     }))
 }
@@ -697,32 +720,56 @@ pub fn apply_plans(plans: &[PlannedInstall]) -> Result<()> {
             bail!("config destination changed during install");
         }
         let current = validate_destination(plan, &path)?;
+        if plan.delete {
+            if current.is_some() {
+                replacements.push((None, path, plan));
+            }
+            continue;
+        }
         if current.as_deref() == Some(&plan.updated_content) {
             continue;
         }
         let dir = path.parent().context("missing config directory")?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        if let Ok(metadata) = fs::metadata(&path) {
-            tmp.as_file().set_permissions(fs::Permissions::from_mode(
-                metadata.permissions().mode() & 0o600,
-            ))?;
+        let mode = match (fs::metadata(&path), plan.kind) {
+            // A server entry can carry a token, so its file is kept to the user.
+            (Ok(metadata), PlanKind::Server) => Some(metadata.permissions().mode() & 0o600),
+            // rex-mcp writes nothing secret into a hook or a skill, so they keep their mode.
+            (Ok(metadata), _) => Some(metadata.permissions().mode() & 0o777),
+            (Err(_), PlanKind::Skill) => Some(0o644),
+            (Err(_), _) => None,
+        };
+        if let Some(mode) = mode {
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
         }
         tmp.write_all(plan.updated_content.as_bytes())?;
         tmp.as_file().sync_all()?;
-        replacements.push((tmp, path, plan));
+        replacements.push((Some(tmp), path, plan));
     }
     for (tmp, path, plan) in replacements {
         if resolve_write_path(&plan.path)? != path {
             bail!("config destination changed during install");
         }
         let existing = validate_destination(plan, &path)?.is_some();
-        if existing {
-            tmp.persist(&path)
-        } else {
-            tmp.persist_noclobber(&path)
-        }
-        .with_context(|| format!("replacing {}", path.display()))?;
         let dir = path.parent().context("missing config directory")?;
+        match tmp {
+            Some(tmp) => {
+                if existing {
+                    tmp.persist(&path)
+                } else {
+                    tmp.persist_noclobber(&path)
+                }
+                .with_context(|| format!("replacing {}", path.display()))?;
+            }
+            None => {
+                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+                // A skill has a directory of its own, which goes too once it is empty.
+                if plan.kind == PlanKind::Skill && fs::remove_dir(dir).is_ok() {
+                    continue;
+                }
+            }
+        }
         fs::File::open(dir)?
             .sync_all()
             .with_context(|| format!("syncing {}", dir.display()))?;
@@ -730,11 +777,11 @@ pub fn apply_plans(plans: &[PlannedInstall]) -> Result<()> {
     Ok(())
 }
 
-fn content_digest(text: Option<&str>) -> Option<[u8; 32]> {
+pub(crate) fn content_digest(text: Option<&str>) -> Option<[u8; 32]> {
     text.map(|value| Sha256::digest(value.as_bytes()).into())
 }
 
-fn read_config(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_config(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -782,7 +829,7 @@ fn validate_destination(plan: &PlannedInstall, path: &Path) -> Result<Option<Str
     Ok(current)
 }
 
-fn cst_input(value: &Value) -> CstInputValue {
+pub(crate) fn cst_input(value: &Value) -> CstInputValue {
     match value {
         Value::Null => CstInputValue::Null,
         Value::Bool(value) => (*value).into(),
@@ -800,7 +847,7 @@ fn cst_input(value: &Value) -> CstInputValue {
 
 // JSON consumers use the last occurrence of a property. Edit that occurrence in the
 // concrete syntax tree so comments, earlier duplicates, and unrelated fields survive.
-fn property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
+pub(crate) fn property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
     object
         .properties()
         .into_iter()
@@ -851,7 +898,7 @@ fn merge_fields(object: &CstObject, fields: &serde_json::Map<String, Value>) -> 
     Ok(())
 }
 
-const JSON_OPTIONS: ParseOptions = ParseOptions {
+pub(crate) const JSON_OPTIONS: ParseOptions = ParseOptions {
     allow_comments: true,
     allow_trailing_commas: true,
     allow_loose_object_property_names: false,
@@ -1028,12 +1075,14 @@ fn plan_json_merge(
     };
     Ok(PlannedInstall {
         target: InstallTarget::All,
+        kind: PlanKind::Server,
         harness,
         path,
         resolved_mode: mode,
         updated_content,
         snippet,
         change,
+        delete: false,
         original_digest: content_digest(original.as_deref()),
     })
 }
@@ -1131,12 +1180,14 @@ fn plan_codex_toml(
     };
     Ok(PlannedInstall {
         target: InstallTarget::Codex,
+        kind: PlanKind::Server,
         harness: "codex",
         path,
         resolved_mode: mode,
         updated_content,
         snippet: preview_doc.to_string().trim_end().to_owned(),
         change,
+        delete: false,
         original_digest: content_digest(original.as_deref()),
     })
 }

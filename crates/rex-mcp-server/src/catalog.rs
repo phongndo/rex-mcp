@@ -11,7 +11,7 @@ use crate::tools::RexTool;
 
 pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 
-pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces), windows (tabs), blocks (panes/terminals), layers (floating panes), clients, and events across local and remote Rex hosts.
+pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces), windows (tabs), blocks (panes/terminals), layers (floating panes), clients, and events across local and remote Rex hosts. Use these tools for Rex work rather than the `rex` command-line tool, which is a fallback for what they don't cover.
 
 Workflow:
 1. Call rex_search({}) first to get `here` ({ sessionId, blockId }) and available namespaces/tools allowed by your grant.

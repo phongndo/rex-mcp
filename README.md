@@ -76,10 +76,11 @@ gh attestation verify rex-mcp-v0.1.0-aarch64-apple-darwin.tar.gz --repo phongndo
 rex-mcp setup                          # every agent it finds, after asking
 rex-mcp setup --target claude,codex    # just these
 rex-mcp setup --dry-run                # show each agent's config without writing it
+rex-mcp setup --prefer-mcp=false       # keep Rex's own skill and hook, and remember that
 rex-mcp setup --remove                 # take rex-mcp out again
 ```
 
-Setup keeps your comments and other settings, and running it again brings out-of-date entries up to date. [Agents](docs/agents.md) lists where each agent's config lives, how rex-mcp learns which Rex pane it's in, and how to configure other MCP clients by hand.
+Setup keeps your comments and other settings, and running it again brings out-of-date entries up to date. It also gives Claude Code, Codex, OpenCode and Pi rex-mcp's own `rex` skill and SessionStart hook, in place of the ones `rex skill setup` installs, which steer agents to the `rex` CLI ([details](docs/agents.md#preferring-rex-mcp-over-rexs-own-skill-and-hook)). [Agents](docs/agents.md) also lists where each agent's config lives, how rex-mcp learns which Rex pane it's in, and how to configure other MCP clients by hand.
 
 Any MCP client can also run the server over stdio directly:
 

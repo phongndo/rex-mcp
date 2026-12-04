@@ -54,6 +54,31 @@ Rex sets `REX_SESSION`, `REX_BLOCK` and `REX_SERVER` in each terminal. With them
 
 If an agent passes a placeholder through unexpanded, rex-mcp treats it as unset.
 
+## Preferring rex-mcp over Rex's own skill and hook
+
+`rex skill setup` gives Claude Code and Codex a SessionStart hook, and Claude Code, Codex, OpenCode and Pi a `rex` skill. Both teach the `rex` CLI, so an agent that also has rex-mcp is told two ways to do the same work, and often picks the CLI. Setup gives these agents rex-mcp's own hook and skill instead:
+
+```sh
+rex-mcp setup                       # add rex-mcp's hook and skill, or refresh them
+rex-mcp setup --prefer-mcp=false    # remove them, give Rex's back where they replaced it, and remember
+rex-mcp setup --prefer-mcp          # add them again and forget the opt-out
+rex-mcp setup --session-naming      # also have agents name their Rex session after their work
+```
+
+- **The hook** tells the agent which Rex pane it's in and to use the MCP server, with the `rex` CLI as a fallback. Like Rex's, it never fails. It keeps Rex's choice about naming sessions unless you pass `--session-naming` or `--session-naming=false`.
+- **The skill** maps the `rex` commands agents know, such as `rex capture` and `rex split`, to the tools that do the same. It's marked as rex-mcp's, so `rex skill setup` leaves it in place.
+- **Rex's other copies,** such as an old skill in `~/.codex/skills/rex`, go too. Setup asks Rex's own uninstaller what it would remove, with `rex skill remove --dry-run`, and lists that with its other changes. It asks again just before removing; if Rex then finds more, setup removes nothing and prints the command to run.
+- **Left alone:** a `rex` skill that neither Rex nor rex-mcp installed, and any other hook that mentions Rex, including one that runs Rex's hook command among other things. Setup prints a note for each. An agent whose MCP server entry setup can't write gets no hook or skill either.
+- **Opting out:** `--prefer-mcp=false` sets up everything else without them. Setup records the choice in `~/.config/rex-mcp/setup.json`, so later runs, including the install script's, leave them out. The choice covers every agent, since Codex, OpenCode and Pi share one skill file.
+- **Turning it off** runs `rex skill setup` for the agents where setup replaced Rex's hook or skill, keeping each agent's session-naming choice. A machine that never had Rex's integration doesn't get it.
+  - Because of the shared skill, if any of Codex, OpenCode and Pi had Rex's, all three get it back.
+  - Turning it off for only some of them leaves the shared skill while another still has rex-mcp's server, and setup says so.
+- **If Rex's hook runs too,** because `rex skill setup` ran again or a project's `.claude/settings.json`, `.claude/settings.local.json` or `.codex/hooks.json` has it, rex-mcp's hook tells the agent the MCP server still comes first. Running `rex-mcp setup` again takes back a user-wide hook. Setup doesn't edit repositories: run `rex skill remove --project` in one to undo `rex skill setup --project`.
+- **Checking:** `rex-mcp doctor` reports each agent's hook and skill under `agentIntegration`, and `both` when both hooks are installed.
+- **Removing rex-mcp** with `rex-mcp setup --remove` takes the hook and skill too, and prints the `rex skill setup` commands that bring back any of Rex's they replaced.
+- **Codex** skips a new or changed hook until you approve it with `/hooks`.
+- **After upgrading,** run `rex-mcp setup` to refresh the skill file; the hook's text comes from the installed binary. The install script does this for you.
+
 ## Agent notes
 
 - **OpenCode** runs MCP servers from a shared background service, so rex-mcp sees the pane that started the service, not yours. Run `opencode --standalone` inside Rex panes.

@@ -1,4 +1,6 @@
 mod install;
+mod prefer;
+mod rex_skill;
 mod setup;
 mod tailscale;
 
@@ -35,6 +37,9 @@ Examples:
   rex-mcp setup                      Configure every agent found, after asking
   rex-mcp setup --target claude,codex --yes
   rex-mcp setup --dry-run            Show the config each agent would get
+  rex-mcp setup --prefer-mcp=false   Keep Rex's own agent skill and hook, and remember that
+  rex-mcp setup --prefer-mcp         Replace them with rex-mcp's again
+  rex-mcp setup --session-naming     Have rex-mcp's hook ask agents to name their session
   rex-mcp setup --remove             Remove rex-mcp from every agent";
 
 #[derive(Parser)]
@@ -89,6 +94,36 @@ enum Command {
         /// Command agents run to start rex-mcp [default: the rex-mcp on PATH]
         #[arg(long)]
         bin_path: Option<String>,
+        /// Replace Rex's own `rex` skill and SessionStart hook, which steer agents to the rex
+        /// CLI, with rex-mcp's, and have `rex skill remove` take any other copies of Rex's.
+        /// `--prefer-mcp=false` removes rex-mcp's and gives back Rex's where they replaced
+        /// it. Setup remembers either choice [default: the choice made last, or true]
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            conflicts_with = "remove"
+        )]
+        prefer_mcp: Option<bool>,
+        /// Whether rex-mcp's hook asks agents to name their Rex session after their work
+        /// [default: keep the choice Rex's or rex-mcp's hook made]
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            conflicts_with = "remove"
+        )]
+        session_naming: Option<bool>,
+    },
+    /// Print what an agent hook tells the agent
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
     },
     /// Run an MCP server over stdio for a local agent
     Stdio {
@@ -254,6 +289,22 @@ enum Command {
         /// Auth store path [default: ~/.local/state/rex-mcp/auth.json]
         #[arg(long)]
         auth_store: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookEvent {
+    /// The context a SessionStart hook gives the agent: where it is and how to reach Rex
+    SessionStart {
+        /// The agent running the hook, such as claude or codex
+        #[arg(long)]
+        agent: String,
+        /// Tell the agent to name its Rex session after the task
+        #[arg(long, value_name = "BOOL", default_value_t = false, action = clap::ArgAction::Set)]
+        feature_session_naming: bool,
+        /// Set by `setup` when this hook took the place of Rex's; it changes nothing here
+        #[arg(long, hide = true)]
+        replaces_rex: bool,
     },
 }
 
@@ -717,6 +768,8 @@ async fn run(cli: Cli) -> Result<()> {
             mode,
             preset,
             bin_path,
+            prefer_mcp,
+            session_naming,
         } => {
             let (preset_val, _) = parse_policy(&preset, None)?;
             setup::run(setup::SetupArgs {
@@ -727,7 +780,31 @@ async fn run(cli: Cli) -> Result<()> {
                 mode,
                 preset: preset_val.as_str().to_owned(),
                 bin_path,
+                prefer_mcp,
+                session_naming,
             })?;
+        }
+        Command::Hook {
+            event:
+                HookEvent::SessionStart {
+                    agent,
+                    feature_session_naming,
+                    ..
+                },
+        } => {
+            // The agent starts its hooks in the project, where its project settings live.
+            let rex_hooks = match (install::InstallEnv::from_process(), std::env::current_dir()) {
+                (Ok(env), Ok(cwd)) => prefer::rex_hooks_also_running(&agent, &cwd, &env),
+                _ => Vec::new(),
+            };
+            print!(
+                "{}",
+                prefer::session_start_context(
+                    &AmbientContext::from_env(),
+                    feature_session_naming,
+                    &rex_hooks,
+                )
+            );
         }
         Command::Install {
             target,
@@ -842,6 +919,9 @@ async fn run(cli: Cli) -> Result<()> {
                 (None, Some(b)) => local.session_for_block(b).await.ok().flatten(),
                 (None, None) => None,
             };
+            let integration = InstallEnv::from_process()
+                .map(|env| prefer::status(&env, &resolve_bin_path(&env).0))
+                .ok();
             let store_path = auth_store.unwrap_or_else(default_auth_store_path);
             // Report store problems alongside connectivity instead of aborting the diagnosis.
             let (token_count, store_error) =
@@ -866,7 +946,10 @@ async fn run(cli: Cli) -> Result<()> {
                         "path": store_path.display().to_string(),
                         "tokens": token_count,
                         "error": store_error,
-                    }
+                    },
+                    // Per agent, whose SessionStart hook and `rex` skill are installed:
+                    // rex, rex-mcp, both (run `rex-mcp setup` again), other or none.
+                    "agentIntegration": integration,
                 }))?
             );
         }
@@ -884,6 +967,30 @@ mod tests {
         let art = qr_art("https://devbox.tail1234.ts.net/mcp").unwrap();
         assert!(art.lines().count() > 10);
         assert!(art.contains('█') || art.contains('▀'));
+    }
+
+    /// A hook command the CLI rejected would fail silently behind `|| true`.
+    #[test]
+    fn setup_writes_hook_commands_the_cli_accepts() {
+        for (naming, replaces_rex) in [(false, false), (true, true)] {
+            let command = prefer::hook_command("codex", "rex-mcp", naming, replaces_rex);
+            let inner = command
+                .strip_prefix("/bin/sh -c '")
+                .and_then(|rest| rest.strip_suffix(" 2>/dev/null || true'"))
+                .unwrap();
+            let cli = Cli::try_parse_from(inner.split(' ')).unwrap();
+            let Command::Hook {
+                event:
+                    HookEvent::SessionStart {
+                        feature_session_naming,
+                        ..
+                    },
+            } = cli.command
+            else {
+                panic!("not the hook command");
+            };
+            assert_eq!(feature_session_naming, naming);
+        }
     }
 
     #[test]
