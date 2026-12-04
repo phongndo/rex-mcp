@@ -23,6 +23,9 @@ const MAX_INLINE_BASE64: usize = 11 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_FILES: usize = 64;
 const CURSOR_IDLE: Duration = Duration::from_secs(60);
+/// How long a transfer waits for one of its caller's slots before giving up. Slots free up as
+/// other transfers end, and an abandoned chunked read frees its slots after `CURSOR_IDLE`.
+const ADMIT_WAIT: Duration = Duration::from_secs(20);
 const CHUNK_GUIDANCE: &str = "use readFile with chunkBytes and encoding base64 for a larger file";
 
 pub(crate) struct Target<'a> {
@@ -78,22 +81,31 @@ impl Default for FileTransfers {
 }
 
 impl FileTransfers {
-    fn admit(
+    /// Takes a slot for one transfer, waiting up to `wait` for one to free up, so a few
+    /// transfers started together run in turn rather than fail.
+    async fn admit(
         &self,
         owner: &str,
+        wait: Duration,
     ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), ToolError> {
-        let principal = self
-            .principals
-            .slots(owner, 2)
-            .try_acquire_owned()
-            .map_err(|_| {
-                ToolError::new(ErrorCode::RexBusy, "principal file transfer limit reached")
-            })?;
-        let global = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ToolError::new(ErrorCode::RexBusy, "file transfer limit reached"))?;
+        let deadline = tokio::time::Instant::now() + wait;
+        let principal =
+            tokio::time::timeout_at(deadline, self.principals.slots(owner, 2).acquire_owned())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    ToolError::new(
+                        ErrorCode::RexBusy,
+                        "principal file transfer limit reached: two transfers are still running; \
+                 finish or close a chunked read (closeCursor) first",
+                    )
+                })?;
+        let global = tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| ToolError::new(ErrorCode::RexBusy, "file transfer limit reached"))?;
         Ok((principal, global))
     }
 
@@ -149,7 +161,9 @@ impl FileTransfers {
                 .min(inline_limit as u64)
         };
         let validator = args.if_none_match.as_deref();
-        let slot = self.admit(target.owner)?;
+        let slot = self
+            .admit(target.owner, timeout.unwrap_or(ADMIT_WAIT).min(ADMIT_WAIT))
+            .await?;
         let explain = |e: RexError| {
             let guide = chunk.is_none()
                 && limit == inline_limit as u64
@@ -376,7 +390,9 @@ impl FileTransfers {
                 "files must contain between 1 and 64 entries",
             ));
         }
-        let _slot = self.admit(target.owner)?;
+        let _slot = self
+            .admit(target.owner, timeout.unwrap_or(ADMIT_WAIT).min(ADMIT_WAIT))
+            .await?;
         let mut sources = Vec::with_capacity(batch.len());
         let mut total = 0usize;
         for (i, file) in batch.iter().enumerate() {
@@ -433,15 +449,37 @@ fn page(info: &RexFileInfo, bytes: &[u8], offset: u64, cursor: Option<Uuid>) -> 
 mod file_transfer_tests {
     use super::*;
 
-    #[test]
-    fn transfers_reserve_capacity_for_other_principals() {
+    #[tokio::test]
+    async fn transfers_reserve_capacity_for_other_principals() {
         let transfers = FileTransfers::default();
-        let first = transfers.admit("one").unwrap();
-        let _second = transfers.admit("one").unwrap();
-        assert!(transfers.admit("one").is_err());
-        assert!(transfers.admit("two").is_ok());
+        let quick = Duration::from_millis(50);
+        let first = transfers.admit("one", quick).await.unwrap();
+        let _second = transfers.admit("one", quick).await.unwrap();
+        // A third waits for a slot, and gives up when none frees in time.
+        let err = transfers.admit("one", quick).await.unwrap_err();
+        assert!(err.message.contains("closeCursor"), "{err}");
+        assert!(transfers.admit("two", quick).await.is_ok());
         drop(first);
-        assert!(transfers.admit("one").is_ok());
+        assert!(transfers.admit("one", quick).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_waits_for_a_slot_to_free_up() {
+        let transfers = FileTransfers::default();
+        let quick = Duration::from_millis(50);
+        let first = transfers.admit("one", quick).await.unwrap();
+        let _second = transfers.admit("one", quick).await.unwrap();
+        let waiting = {
+            let transfers = transfers.clone();
+            tokio::spawn(async move { transfers.admit("one", Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiting.is_finished(),
+            "it waits while both slots are taken"
+        );
+        drop(first);
+        assert!(waiting.await.unwrap().is_ok());
     }
 
     #[tokio::test]

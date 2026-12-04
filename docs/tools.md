@@ -263,7 +263,7 @@ Follows and waits on the same terminal share one Rex data connection, so they ca
 2. While `done` is false, call again with the same target and path, the returned `cursor`, and `offset` set to the previous offset plus `bytesRead`.
 3. To stop early, pass the cursor with `closeCursor: true`.
 
-A cursor expires after 60 seconds without a request. Each client can run two transfers at a time.
+A cursor expires after 60 seconds without a request. Each client can run two transfers at a time; a third waits up to 20 seconds for one to finish, then fails with `RexBusy`. An open chunked read holds its slot until its last chunk, `closeCursor`, or the cursor expiring.
 
 Reading files and listing directories need the `rex:files` scope.
 
