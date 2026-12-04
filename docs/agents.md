@@ -87,6 +87,19 @@ rex-mcp setup --session-naming      # also have agents name their Rex session af
 - **fx** expands `${REX_*}` everywhere except in ACP sessions. There, rex-mcp runs without a current pane.
 - **Antigravity** loads MCP tools on demand through its tool search.
 
+## Testing the guidance with fresh agents
+
+What an agent knows about Rex comes from rex-mcp's instructions, skill and hook, so a change to them is worth trying on agents that know nothing else. `scripts/agent-eval.py` does that for Claude Code:
+
+```sh
+scripts/agent-eval.py --arm new=target/debug/rex-mcp --arm base=/path/to/older/rex-mcp --runs 3
+```
+
+- **Arms:** each build gets a throwaway home set up by its own `rex-mcp setup`. The first build also drives Rex for the runs. Build an older one in a `git worktree`.
+- **Runs:** each run starts a new agent in its own Rex session and sends it one request in a user's words: list this tab's panes, open a server pane, restart it, rename the tab, stop the server with ctrl+c, open and close a tab. A run is done when the agent finished, the tab is renamed, only its own two panes are left and the server no longer answers.
+- **Scores:** from each agent's transcript, the tool names it used that its build doesn't have (aliases rescue those silently), errors for unknown names, and every failed Rex call with its arguments. `--model` picks models (Opus, Sonnet and Haiku by default) and `--runs` how many runs each gets.
+- **Cost and cleanup:** every run is a real agent and costs tokens. The homes, transcripts and `results.json` stay in the work directory, which the script prints, until you delete it. On Linux each home links to your Claude Code login rather than copying it.
+
 ## Configuring an agent by hand
 
 For an MCP client not listed here, add a stdio server that runs `rex-mcp stdio`. Use the absolute path, and pass the `REX_*` variables if the client clears its environment:
