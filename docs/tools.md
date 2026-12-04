@@ -113,6 +113,19 @@ It returns `{ timedOut, exitCode, output, truncated, blockId, closed }`. Pass `c
 
 Every tool that opens a terminal takes `env`: a string sets a variable for the program and `null` removes it.
 
+`terminals_restart` restarts a terminal's program, such as a dev server that crashed or needs to pick up new settings. Rex can't start a pane's program again, so it opens a new terminal beside the old one, closes the old one (stopping its program if it still runs), and gives the new one the old one's place, label and zoom. A detached terminal is replaced by a detached one.
+
+```json
+{ "sessionId": "work", "blockId": "dev", "script": "npm run dev" }
+```
+
+- **Command:** pass `command` or `script`. Rex doesn't keep the command a pane was started with.
+- **Directory:** `cwd` defaults to the old program's working directory. Once that program has exited its directory is gone, so pass `cwd` then.
+- **Keeping output:** `keepOpen` defaults to true, so a program that fails again leaves its output to read.
+- **Result:** `{ blockId, previousBlockId, label, previousExitCode, previousOutput }`. When the old program had exited, `previousExitCode` and `previousOutput` (its last lines) say why, since they closed with its pane.
+- **Partial failure:** if the old pane doesn't close, or the new one can't take its label or zoom, the error names both panes in `blockId` and `previousBlockId`.
+- **Permissions:** it closes a pane, so it needs `rex:session:admin`, and it starts a program in a new pane, so it also needs `rex:write` and `rex:layout`.
+
 `terminals_run`, `blocks_splitBeside`, `windows_create` and `sessions_create` take the same options for the terminal they start:
 
 | Option | Effect |

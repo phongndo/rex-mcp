@@ -187,6 +187,7 @@ impl OperationSpec {
                 | "terminals_write"
                 | "terminals_writeLine"
                 | "terminals_run"
+                | "terminals_restart"
                 | "agents_start"
                 | "agents_act"
                 | "terminals_sendKeys"

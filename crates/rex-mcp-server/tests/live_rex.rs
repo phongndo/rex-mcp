@@ -985,6 +985,138 @@ async fn agents_tools_drive_a_program_that_reports_its_status() {
     .await;
 }
 
+/// A restarted terminal takes the old one's place, label and zoom, keeps its directory while
+/// its program runs, and hands back what an exited program printed.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_restarted_terminal_takes_the_old_ones_place() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, scratch| async move {
+        let call = |name: &'static str, args: Value| {
+            let live = live.clone();
+            Box::pin(async move { live.full.dispatch(name, args).await })
+        };
+        let split = call(
+            "blocks_splitBeside",
+            json!({ "sessionId": session, "label": "dev", "placement": "right",
+            "cwd": "/tmp", "command": ["sh", "-c", "echo first run; exit 4"], "keepOpen": true }),
+        )
+        .await
+        .unwrap();
+        let first = split["block_ids"][0].as_str().unwrap().to_owned();
+        call(
+            "terminals_waitForExit",
+            json!({ "sessionId": session, "blockId": first, "timeoutMs": 10000 }),
+        )
+        .await
+        .unwrap();
+
+        // Its program exited, so its directory is gone: the call says to pass one.
+        let error = call(
+            "terminals_restart",
+            json!({ "sessionId": session, "blockId": "dev",
+            "script": "echo second run; sleep 60" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains("cwd"), "{error}");
+
+        let second = call(
+            "terminals_restart",
+            json!({ "sessionId": session, "blockId": "dev",
+            "script": "echo second run; sleep 60", "cwd": "/tmp" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (&second["previousExitCode"], &second["label"]),
+            (&json!(4), &json!("dev")),
+            "{second}"
+        );
+        assert!(
+            second["previousOutput"]
+                .as_str()
+                .unwrap()
+                .contains("first run"),
+            "{second}"
+        );
+        let second_id = second["blockId"].as_str().unwrap().to_owned();
+        call(
+            "terminals_waitForOutput",
+            json!({ "sessionId": session, "blockId": "dev",
+            "match": "second run", "timeoutMs": 10000 }),
+        )
+        .await
+        .unwrap();
+        // The user's focus stays where it was.
+        let view = call("sessions_view", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        assert_eq!(
+            view["windows"][0]["focused_block_id"],
+            scratch.as_str(),
+            "{view}"
+        );
+
+        // Running, it keeps its directory and zoom, and its program is stopped.
+        call(
+            "blocks_zoom",
+            json!({ "sessionId": session, "blockId": "dev", "zoomed": true }),
+        )
+        .await
+        .unwrap();
+        let third = call(
+            "terminals_restart",
+            json!({ "sessionId": session, "blockId": "dev",
+            "script": "pwd; sleep 60" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(third["previousExitCode"], Value::Null, "{third}");
+        assert_eq!(third["previousBlockId"], second_id.as_str());
+        let third_id = third["blockId"].as_str().unwrap().to_owned();
+        let matched = call(
+            "terminals_waitForOutput",
+            json!({ "sessionId": session, "blockId": "dev",
+            "match": "/tmp", "timeoutMs": 10000 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched["timedOut"], false, "{matched}");
+        let view = call("sessions_view", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        let zoomed: Vec<&Value> = view["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| &w["zoomed_block_id"])
+            .collect();
+        assert!(zoomed.contains(&&json!(third_id)), "{view}");
+        let listed = call("sessions_listBlocks", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = listed["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["block_id"].as_str())
+            .collect();
+        assert!(
+            !ids.contains(&first.as_str()) && !ids.contains(&second_id.as_str()),
+            "{listed}"
+        );
+        let labelled = listed["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["label"] == "dev")
+            .count();
+        assert_eq!(labelled, 1, "{listed}");
+    })
+    .await;
+}
+
 /// Found in use: `/new` changes no state, so `agents_act` waited 15 s to confirm it and the
 /// calling script ran out of time.
 #[tokio::test]

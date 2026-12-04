@@ -96,7 +96,16 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
                   "flavor": "com.superlogical.terminal.shell" },
                 { "block_id": "block:web", "label": "docs", "window_id": "window:1",
                   "flavor": "com.superlogical.browser" },
+                { "block_id": "block:dev", "label": "dev", "window_id": "window:1",
+                  "flavor": "com.superlogical.terminal.shell" },
+                { "block_id": "block:loose", "label": "server", "placement": "detached",
+                  "flavor": "com.superlogical.terminal.shell" },
             ] }),
+            "session.view" => json!({ "session_id": SESSION, "windows": [
+                { "window_id": "window:1", "zoomed_block_id": "block:dev" },
+            ] }),
+            "session.new_block" => json!({ "block_id": "block:detached-new", "revision": 1 }),
+            "session.set_block_label" | "session.zoom_block" => json!({ "revision": 1 }),
             "block.method" => match req["payload"]["method"].as_str().unwrap() {
                 "process" => match exit_code {
                     Some(code) => json!({ "last_exit": { "exit_code": code } }),
@@ -725,7 +734,135 @@ async fn listing_blocks_with_details_says_what_each_terminal_runs() {
         .into_iter()
         .map(|p| p["block_id"].clone())
         .collect();
-    assert_eq!(asked, [json!(HERE_BLOCK)]);
+    assert_eq!(
+        asked,
+        [json!(HERE_BLOCK), json!("block:dev"), json!("block:loose")]
+    );
+}
+
+/// A restart opens the new terminal before it closes the old one, so a failure never leaves
+/// the program stopped with nothing in its place, and the new one takes the old one's place,
+/// label and zoom.
+#[tokio::test]
+async fn restart_replaces_a_terminal_in_place() {
+    let (config, log) = fake_rex(Some(3)).await;
+    let restart = |args: Value| call(config.clone(), Preset::Full, "rex_terminals_restart", args);
+    // Restarting the caller's own pane would stop the caller.
+    let own =
+        restart(json!({ "sessionId": SESSION, "blockId": HERE_BLOCK, "script": "x", "cwd": "/" }))
+            .await;
+    assert_eq!(error_code(&own), "RexInvalidInput");
+    // Rex doesn't keep the command, and an exited program's directory is gone.
+    let no_command = restart(json!({ "sessionId": SESSION, "blockId": "block:dev" })).await;
+    assert_eq!(error_code(&no_command), "RexInvalidInput");
+    let no_cwd =
+        restart(json!({ "sessionId": SESSION, "blockId": "block:dev", "script": "npm run dev" }))
+            .await;
+    assert_eq!(error_code(&no_cwd), "RexInvalidInput");
+    assert!(format!("{no_cwd:?}").contains("cwd"), "{no_cwd:?}");
+    assert!(requests(&log, "session.new_split").is_empty());
+
+    let restarted = ok(
+        &restart(json!({ "sessionId": SESSION, "blockId": "block:dev",
+        "script": "npm run dev", "cwd": "/work" }))
+        .await,
+    );
+    assert_eq!(restarted["blockId"], NEW_BLOCK);
+    assert_eq!(restarted["previousBlockId"], "block:dev");
+    assert_eq!(restarted["label"], "dev");
+    assert_eq!(restarted["previousExitCode"], 3);
+    assert!(
+        restarted["previousOutput"]
+            .as_str()
+            .unwrap()
+            .ends_with("test result: ok"),
+        "{restarted}"
+    );
+    let split = &requests(&log, "session.new_split")[0];
+    assert_eq!(split["anchor_id"], "block:dev");
+    let options = &split["layout"]["block"]["options"];
+    assert_eq!(options["command"], json!(["sh", "-c", "npm run dev"]));
+    assert_eq!(
+        (&options["cwd"], &options["exit"]["on_completion"]),
+        (&json!("/work"), &json!(false))
+    );
+    let order: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r["method"].as_str().unwrap().to_owned())
+        .filter(|m| {
+            [
+                "session.new_split",
+                "block.close",
+                "session.set_block_label",
+                "session.zoom_block",
+            ]
+            .contains(&m.as_str())
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "session.new_split",
+            "block.close",
+            "session.set_block_label",
+            "session.zoom_block"
+        ]
+    );
+    assert_eq!(requests(&log, "block.close")[0]["block_id"], "block:dev");
+    assert_eq!(
+        requests(&log, "session.set_block_label")[0]["block_id"],
+        NEW_BLOCK
+    );
+    assert_eq!(
+        requests(&log, "session.zoom_block")[0]["block_id"],
+        NEW_BLOCK
+    );
+
+    // A detached terminal is replaced by a detached one.
+    let detached = ok(
+        &restart(json!({ "sessionId": SESSION, "blockId": "block:loose",
+        "command": ["sleep", "1"], "cwd": "/work" }))
+        .await,
+    );
+    assert_eq!(
+        (&detached["blockId"], &detached["label"]),
+        (&json!("block:detached-new"), &json!("server"))
+    );
+    assert_eq!(
+        requests(&log, "session.new_block")[0]["options"]["command"],
+        json!(["sleep", "1"])
+    );
+
+    // It closes a pane, so a grant that can't close one can't restart one either.
+    let denied = call(
+        config.clone(),
+        Preset::ReadOnly,
+        "rex_terminals_restart",
+        json!({ "sessionId": SESSION, "blockId": "block:dev", "script": "x", "cwd": "/" }),
+    )
+    .await;
+    assert_eq!(error_code(&denied), "PolicyDenied");
+    // Nor can one that may close panes but not start programs.
+    let mut admin_only = Principal::local_stdio(Preset::ReadOnly);
+    admin_only
+        .policy
+        .scopes
+        .insert(rex_policy::Scope::RexSessionAdmin);
+    admin_only
+        .policy
+        .scopes
+        .insert(rex_policy::Scope::RexLayout);
+    let denied = call_as(
+        config,
+        admin_only,
+        "rex_terminals_restart",
+        json!({ "sessionId": SESSION, "blockId": "block:dev", "script": "x", "cwd": "/" }),
+    )
+    .await;
+    assert_eq!(error_code(&denied), "PolicyDenied");
+    assert_eq!(requests(&log, "session.new_split").len(), 1);
 }
 
 /// Found in review: a malformed `sessionId` was replaced by the caller's own session, so a

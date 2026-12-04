@@ -729,13 +729,23 @@ impl RexDispatcher {
         {
             return Err(ToolError::denied("launching a command requires rex:write"));
         }
-        // `terminals_run` and `agents_start` need rex:write for their scope and open a pane,
-        // which is layout.
-        if matches!(op.name, t::TerminalsRun::NAME | t::AgentsStart::NAME)
-            && !self
-                .principal
-                .policy
-                .has_scope(rex_policy::Scope::RexLayout)
+        // `terminals_restart` needs rex:session:admin for its scope, since it closes a pane, and
+        // starts a program too.
+        if op.name == t::TerminalsRestart::NAME
+            && !self.principal.policy.has_scope(rex_policy::Scope::RexWrite)
+            && !self.waived(op.name)
+        {
+            return Err(ToolError::denied("launching a command requires rex:write"));
+        }
+        // `terminals_run` and `agents_start` need rex:write for their scope; they and
+        // `terminals_restart` open a pane, which is layout.
+        if matches!(
+            op.name,
+            t::TerminalsRun::NAME | t::AgentsStart::NAME | t::TerminalsRestart::NAME
+        ) && !self
+            .principal
+            .policy
+            .has_scope(rex_policy::Scope::RexLayout)
             && !self.waived(op.name)
         {
             return Err(ToolError::denied("opening a pane requires rex:layout"));
@@ -1399,6 +1409,189 @@ impl RexDispatcher {
             truncated: tail.truncated,
             block_id,
             closed,
+        })
+    }
+
+    /// Replaces a terminal with a new one in the same place. Rex can't start a pane's program
+    /// again, so the new pane opens beside the old one, which is then closed, leaving the new
+    /// one its space; it takes the old one's label and zoom. A detached terminal is replaced by
+    /// a detached one.
+    async fn restart_terminal(
+        &self,
+        host: &str,
+        client: &rex_client::RexHostClient,
+        args: t::RestartArgs,
+        timeout: Option<Duration>,
+    ) -> Result<t::RestartResult, ToolError> {
+        // Closing the caller's own pane would stop the caller.
+        if host == "local"
+            && self.resolve_here().await["blockId"] == args.block_id.to_string().as_str()
+        {
+            return Err(ToolError::invalid_input(
+                "rex_terminals_restart: that's your own pane, and closing it would stop you",
+            ));
+        }
+        let mut terminal = args.terminal;
+        match (&args.script, &terminal.command) {
+            (Some(script), None) => {
+                terminal.command = Some(vec!["sh".into(), "-c".into(), script.clone()]);
+            }
+            (None, Some(_)) => {}
+            _ => {
+                return Err(ToolError::invalid_input(
+                    "rex_terminals_restart: pass exactly one of `command` and `script`: Rex \
+                     doesn't keep the command a pane was started with",
+                ));
+            }
+        }
+        let session_id = args.session_id.to_string();
+        let old = args.block_id.to_string();
+        let listed = client
+            .call(
+                "session.list_blocks",
+                Some(json!({ "session_id": session_id })),
+                timeout,
+            )
+            .await?;
+        let block = listed["blocks"]
+            .as_array()
+            .and_then(|blocks| blocks.iter().find(|b| b["block_id"] == old.as_str()))
+            .cloned()
+            .ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::RexNotFound,
+                    format!("block {old} not found in session {session_id}"),
+                )
+            })?;
+        if block["flavor"] != t::TERMINAL_FLAVOR {
+            return Err(ToolError::invalid_input(format!(
+                "rex_terminals_restart: {old} isn't a terminal"
+            )));
+        }
+        let process = client
+            .call_block_method(&session_id, &old, "process", None, timeout)
+            .await?;
+        let running = ["foreground", "child"]
+            .iter()
+            .find_map(|key| process.get(*key).filter(|p| p.is_object()));
+        if terminal.cwd.is_none() {
+            let cwd = running.and_then(|p| p["cwd"].as_str()).ok_or_else(|| {
+                ToolError::invalid_input(format!(
+                    "rex_terminals_restart: pass `cwd`: {old}'s program has exited, so its \
+                     working directory is gone"
+                ))
+            })?;
+            terminal.cwd = Some(cwd.to_owned());
+        }
+        terminal.keep_open.get_or_insert(true);
+        // An exited program's last lines say why it stopped, and they close with its pane.
+        let (previous_exit_code, previous_output) = if running.is_none() {
+            let tail = client
+                .read_tail(&session_id, &old, Some(RESTART_TAIL_BYTES), timeout)
+                .await?;
+            let mut lines = tail.line_strings();
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let code = process
+                .pointer("/last_exit/exit_code")
+                .and_then(Value::as_i64);
+            (code, Some(lines.join("\n")))
+        } else {
+            (None, None)
+        };
+        let detached = block["placement"] == "detached";
+        let zoomed = !detached && {
+            let view = client
+                .call(
+                    "session.view",
+                    Some(json!({ "session_id": session_id })),
+                    timeout,
+                )
+                .await?;
+            view["windows"]
+                .as_array()
+                .is_some_and(|windows| windows.iter().any(|w| w["zoomed_block_id"] == old.as_str()))
+        };
+
+        let created = if detached {
+            let mut payload = json!({ "session_id": session_id, "flavor": t::TERMINAL_FLAVOR });
+            let options = terminal.to_rex_options();
+            if !options.is_empty() {
+                payload["options"] = Value::Object(options);
+            }
+            let created = client
+                .call("session.new_block", Some(payload), timeout)
+                .await?;
+            created["block_id"].clone()
+        } else {
+            let payload = json!({
+                "session_id": session_id,
+                "anchor_id": old,
+                "direction": "horizontal",
+                "side": "after",
+                "layout": terminal.layout(None),
+                // The user's focus stays where it is.
+                "focus": false,
+            });
+            let created = client
+                .call("session.new_split", Some(payload), timeout)
+                .await?;
+            created["block_ids"][0].clone()
+        };
+        let new = created
+            .as_str()
+            .ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::RexInvalidResponse,
+                    "Rex created the pane but returned no block ID",
+                )
+            })?
+            .to_owned();
+
+        // From here both panes exist: an error names them, so the caller can finish the job
+        // rather than start another program.
+        let both = |what: &str, e: rex_client::RexError| {
+            let e = ToolError::from(e);
+            let message = format!(
+                "{} ({what}; the new pane is {new}, the old one {old})",
+                e.message
+            );
+            ToolError::new(e.code, message)
+                .with("blockId", new.clone())
+                .with("previousBlockId", old.clone())
+        };
+        client
+            .call(
+                "block.close",
+                Some(json!({ "session_id": session_id, "block_id": old })),
+                timeout,
+            )
+            .await
+            .map_err(|e| both("the new pane started, but the old one didn't close", e))?;
+        let label = args
+            .label
+            .or_else(|| block["label"].as_str().map(str::to_owned));
+        if let Some(label) = &label {
+            let payload = json!({ "session_id": session_id, "block_id": new, "label": label });
+            client
+                .call("session.set_block_label", Some(payload), timeout)
+                .await
+                .map_err(|e| both("the pane restarted, but its label wasn't set", e))?;
+        }
+        if zoomed {
+            let payload = json!({ "session_id": session_id, "block_id": new, "zoom": true });
+            client
+                .call("session.zoom_block", Some(payload), timeout)
+                .await
+                .map_err(|e| both("the pane restarted, but wasn't zoomed again", e))?;
+        }
+        Ok(t::RestartResult {
+            block_id: new,
+            previous_block_id: old,
+            label,
+            previous_exit_code,
+            previous_output,
         })
     }
 
@@ -2172,6 +2365,12 @@ impl RexDispatcher {
                 let args = parse_input::<t::TerminalsRun>(obj)?;
                 emit::<t::TerminalsRun>(self.run_command(host, client, args, timeout).await?)
             }
+            t::TerminalsRestart::NAME => {
+                let args = parse_input::<t::TerminalsRestart>(obj)?;
+                let restarted =
+                    Box::pin(self.restart_terminal(host, client, args, timeout)).await?;
+                emit::<t::TerminalsRestart>(restarted)
+            }
             // Boxed: the agents handlers are large futures, and inlining them all into this
             // match would make every dispatch future large enough to overflow a stack.
             t::AgentsList::NAME => {
@@ -2867,6 +3066,8 @@ const TERMINAL_OPTION_KEYS: &[&str] = &[
 
 /// Default size of the output `terminals_run` returns.
 const RUN_TAIL_BYTES: usize = 16 * 1024;
+/// Most bytes of an exited program's output `terminals_restart` returns.
+const RESTART_TAIL_BYTES: usize = 4 * 1024;
 
 /// Where a tool's arguments differ from the Rex method's payload.
 fn adapt_control_payload(op: &str, payload: &mut Map<String, Value>) -> Result<(), ToolError> {

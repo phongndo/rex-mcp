@@ -948,6 +948,45 @@ pub struct RunResult {
     pub closed: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// The terminal to restart: its ID (block:<uuid>), its label, or the end of its ID.
+    pub block_id: Id,
+    /// A shell command line, run with `sh -c`, such as "npm run dev". Pass this or `command`:
+    /// Rex doesn't keep the command a pane was started with.
+    pub script: Option<String>,
+    /// How the new terminal starts. `cwd` defaults to the old program's working directory,
+    /// which is gone once it has exited: pass it then. `keepOpen` defaults to true, so a
+    /// program that fails again leaves its output to read.
+    #[serde(flatten)]
+    pub terminal: TerminalOptions,
+    /// The new pane's label. Defaults to the old pane's.
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
+/// The outcome of `terminals_restart`.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartResult {
+    /// The new pane, in the old one's place.
+    pub block_id: String,
+    /// The pane that was closed.
+    pub previous_block_id: String,
+    /// The new pane's label.
+    pub label: Option<String>,
+    /// The old program's exit code, when it had exited. `null` when it was still running and
+    /// the restart stopped it.
+    pub previous_exit_code: Option<i64>,
+    /// When the old program had exited, the last lines it printed, newest last: they closed
+    /// with its pane.
+    pub previous_output: Option<String>,
+}
+
 /// Where a floating layer sits: `[x, y, w, h]` as fractions of its window's width and height.
 pub type Bounds = [f64; 4];
 
@@ -1749,6 +1788,13 @@ tools! {
         kind: Composed,
         input: RunArgs, output: RunResult,
         errors: [RexBlockClosed], rex_api: true, structured: true,
+    }
+    TerminalsRestart = "terminals_restart" {
+        "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label and zoom, then closes the old one, stopping its program if it still runs. Pass the command: Rex doesn't keep the one a pane was started with. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
+        scope: RexSessionAdmin, mutation: true, destructive: true,
+        kind: Composed,
+        input: RestartArgs, output: RestartResult,
+        errors: [], rex_api: true, structured: true,
     }
     TerminalsMark = "terminals_mark" {
         "Mark the current end of a terminal's output and return { markId }.",
