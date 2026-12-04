@@ -135,10 +135,10 @@ Every tool that opens a terminal takes `env`: a string sets a variable for the p
 { "sessionId": "work", "blockId": "dev", "script": "npm run dev" }
 ```
 
-- **Command:** pass `command` or `script`. Rex doesn't keep the command a pane was started with.
+- **Command:** pass `command` or `script`. Rex doesn't keep the command a pane was started with, so rex-mcp remembers the panes it starts with a command (from `blocks_splitBeside`, `terminals_run`, `agents_start` and an earlier restart) and reruns that command, with the same options, when you leave it out. It remembers them per grant and host, for as long as the server runs.
 - **Directory:** `cwd` defaults to the old program's working directory. Once that program has exited its directory is gone, so pass `cwd` then.
 - **Keeping output:** `keepOpen` defaults to true, so a program that fails again leaves its output to read.
-- **Result:** `{ blockId, previousBlockId, label, previousExitCode, previousOutput }`. When the old program had exited, `previousExitCode` and `previousOutput` (its last lines) say why, since they closed with its pane.
+- **Result:** `{ blockId, command, previousBlockId, label, previousExitCode, previousOutput }`, where `command` is what the new pane runs. When the old program had exited, `previousExitCode` and `previousOutput` (its last lines) say why, since they closed with its pane.
 - **Partial failure:** if the old pane doesn't close, or the new one can't take its label or zoom, the error names both panes in `blockId` and `previousBlockId`.
 - **Permissions:** it closes a pane, so it needs `rex:session:admin`, and it starts a program in a new pane, so it also needs `rex:write` and `rex:layout`.
 

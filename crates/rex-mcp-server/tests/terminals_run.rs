@@ -83,8 +83,14 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
                 "status": "resolved",
                 "target": { "session_id": BLOCKS_SESSION, "block_id": req["payload"]["queries"][0] },
             }] }),
+            // A pane labelled "dev" is block:dev, the one session.list_blocks lists.
             "session.new_split" => json!({
-                "anchor_id": req["payload"]["anchor_id"], "block_ids": [NEW_BLOCK],
+                "anchor_id": req["payload"]["anchor_id"],
+                "block_ids": [if req["payload"]["layout"]["block"]["label"] == "dev" {
+                    "block:dev"
+                } else {
+                    NEW_BLOCK
+                }],
                 "split_ids": ["split:new"], "revision": 1,
             }),
             "session.new_window" => {
@@ -770,6 +776,67 @@ async fn listing_blocks_with_details_says_what_each_terminal_runs() {
         asked,
         [json!(HERE_BLOCK), json!("block:dev"), json!("block:loose")]
     );
+}
+
+/// Rex doesn't keep a pane's command, so the server remembers the ones it starts, and a
+/// restart without a command reruns that one, in the same directory.
+#[tokio::test]
+async fn a_pane_this_server_started_restarts_without_its_command() {
+    let (config, log) = fake_rex(Some(3)).await;
+    let client = connect_as(config.clone(), Principal::local_stdio(Preset::Full)).await;
+    let same = |name: &str, args: Value| {
+        client.call_tool(
+            CallToolRequestParams::new(name.to_owned())
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+    };
+    ok(&same(
+        "rex_blocks_splitBeside",
+        json!({ "sessionId": SESSION, "label": "dev", "cwd": "/srv",
+                "command": ["python3", "-m", "http.server"], "env": { "PORT": "8000" } }),
+    )
+    .await
+    .unwrap());
+    // Another server, or another grant, didn't start it.
+    let elsewhere = call(
+        config,
+        Preset::Full,
+        "rex_terminals_restart",
+        json!({ "sessionId": SESSION, "blockId": "block:dev" }),
+    )
+    .await;
+    assert_eq!(error_code(&elsewhere), "RexInvalidInput");
+    assert!(
+        format!("{elsewhere:?}").contains("wasn't started by this server"),
+        "{elsewhere:?}"
+    );
+
+    let restarted = ok(&same(
+        "rex_terminals_restart",
+        json!({ "sessionId": SESSION, "blockId": "block:dev" }),
+    )
+    .await
+    .unwrap());
+    assert_eq!(
+        restarted["command"],
+        json!(["python3", "-m", "http.server"])
+    );
+    let options = &requests(&log, "session.new_split")[1]["layout"]["block"]["options"];
+    assert_eq!(options["command"], json!(["python3", "-m", "http.server"]));
+    assert_eq!(options["cwd"], "/srv", "{options}");
+    assert_eq!(options["env"], json!({ "PORT": "8000" }), "{options}");
+    // The closed pane is forgotten; the new one, block:new, is remembered in its place.
+    let closed = same(
+        "rex_terminals_restart",
+        json!({ "sessionId": SESSION, "blockId": "block:dev" }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        format!("{closed:?}").contains("wasn't started by this server"),
+        "{closed:?}"
+    );
+    client.cancel().await.unwrap();
 }
 
 /// A restart opens the new terminal before it closes the old one, so a failure never leaves

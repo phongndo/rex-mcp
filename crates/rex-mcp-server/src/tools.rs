@@ -263,6 +263,22 @@ pub struct TerminalSize {
 }
 
 impl TerminalOptions {
+    /// These options, with each one left out taken from `base`.
+    pub fn or(self, base: TerminalOptions) -> TerminalOptions {
+        TerminalOptions {
+            cwd: self.cwd.or(base.cwd),
+            command: self.command.or(base.command),
+            shell: self.shell.or(base.shell),
+            login: self.login.or(base.login),
+            interactive: self.interactive.or(base.interactive),
+            keep_open: self.keep_open.or(base.keep_open),
+            initial_input: self.initial_input.or(base.initial_input),
+            path_prepend: self.path_prepend.or(base.path_prepend),
+            size: self.size.or(base.size),
+            env: self.env.or(base.env),
+        }
+    }
+
     /// True when no option is set, so Rex's defaults apply.
     pub fn is_empty(&self) -> bool {
         self.to_rex_options().is_empty()
@@ -956,8 +972,9 @@ pub struct RestartArgs {
     pub session_id: Id,
     /// The terminal to restart: its ID (block:<uuid>), its label, or the end of its ID.
     pub block_id: Id,
-    /// A shell command line, run with `sh -c`, such as "npm run dev". Pass this or `command`:
-    /// Rex doesn't keep the command a pane was started with.
+    /// A shell command line, run with `sh -c`, such as "npm run dev". Pass this or `command`,
+    /// unless this server started the pane with a command: Rex doesn't keep the command a pane
+    /// was started with, so this server remembers the panes it starts.
     pub script: Option<String>,
     /// How the new terminal starts. `cwd` defaults to the old program's working directory,
     /// which is gone once it has exited: pass it then. `keepOpen` defaults to true, so a
@@ -976,6 +993,9 @@ pub struct RestartArgs {
 pub struct RestartResult {
     /// The new pane, in the old one's place.
     pub block_id: String,
+    /// The command the new pane runs: the one passed, or the one the old pane was started with
+    /// when this server started it.
+    pub command: Vec<String>,
     /// The pane that was closed.
     pub previous_block_id: String,
     /// The new pane's label.
@@ -1792,7 +1812,7 @@ tools! {
         errors: [RexBlockClosed], rex_api: true, structured: true,
     }
     TerminalsRestart = "terminals_restart" {
-        "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label and zoom, then closes the old one, stopping its program if it still runs. Pass the command: Rex doesn't keep the one a pane was started with. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
+        "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label and zoom, then closes the old one, stopping its program if it still runs. Rex doesn't keep the command a pane was started with: leave it out only for a pane this server started with one, which reruns that, and pass it otherwise. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
         scope: RexSessionAdmin, mutation: true, destructive: true,
         kind: Composed,
         input: RestartArgs, output: RestartResult,

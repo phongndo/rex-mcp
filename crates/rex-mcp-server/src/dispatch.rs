@@ -48,6 +48,7 @@ pub struct RexDispatcher {
     credential: Option<VerifiedCredential>,
     files: crate::files::FileTransfers,
     forwards: crate::tunnels::Forwards,
+    launched: crate::launched::Launched,
     approvals: Option<rex_auth::AuthStore>,
     /// Set only on the one-shot dispatcher that runs an approved call: the operation whose
     /// recorded denial the owner waived.
@@ -93,6 +94,7 @@ impl RexDispatcher {
             credential: None,
             files,
             forwards: Default::default(),
+            launched: Default::default(),
             approvals: None,
             approved_op: None,
         }
@@ -110,6 +112,11 @@ impl RexDispatcher {
 
     pub(crate) fn with_forwards(mut self, forwards: crate::tunnels::Forwards) -> Self {
         self.forwards = forwards;
+        self
+    }
+
+    pub(crate) fn with_launched(mut self, launched: crate::launched::Launched) -> Self {
+        self.launched = launched;
         self
     }
 
@@ -1399,6 +1406,10 @@ impl RexDispatcher {
                 .await
                 .is_ok();
         tidy.armed = false;
+        if !closed {
+            self.launched
+                .record(&self.principal.id, host, &block_id, &terminal);
+        }
         Ok(t::RunResult {
             timed_out: exit_code.is_none(),
             exit_code,
@@ -1428,21 +1439,31 @@ impl RexDispatcher {
                 "rex_terminals_restart: that's your own pane, and closing it would stop you",
             ));
         }
+        let session_id = args.session_id.to_string();
+        let old = args.block_id.to_string();
+        let grant = self.principal.id.as_str();
         let mut terminal = args.terminal;
         match (&args.script, &terminal.command) {
             (Some(script), None) => {
                 terminal.command = Some(vec!["sh".into(), "-c".into(), script.clone()]);
             }
             (None, Some(_)) => {}
-            _ => {
+            (None, None) => match self.launched.get(grant, host, &old) {
+                Some(started) => terminal = terminal.or(started),
+                None => {
+                    return Err(ToolError::invalid_input(format!(
+                        "rex_terminals_restart: pass `command` or `script`: Rex doesn't keep the \
+                         command a pane was started with, and {old} wasn't started by this \
+                         server"
+                    )));
+                }
+            },
+            (Some(_), Some(_)) => {
                 return Err(ToolError::invalid_input(
-                    "rex_terminals_restart: pass exactly one of `command` and `script`: Rex \
-                     doesn't keep the command a pane was started with",
+                    "rex_terminals_restart: pass one of `command` and `script`, not both",
                 ));
             }
         }
-        let session_id = args.session_id.to_string();
-        let old = args.block_id.to_string();
         let listed = client
             .call(
                 "session.list_blocks",
@@ -1545,6 +1566,7 @@ impl RexDispatcher {
                 )
             })?
             .to_owned();
+        self.launched.record(grant, host, &new, &terminal);
 
         // From here both panes exist: an error names them, so the caller can finish the job
         // rather than start another program.
@@ -1566,6 +1588,7 @@ impl RexDispatcher {
             )
             .await
             .map_err(|e| both("the new pane started, but the old one didn't close", e))?;
+        self.launched.forget(grant, host, &old);
         let label = args
             .label
             .or_else(|| block["label"].as_str().map(str::to_owned));
@@ -1585,6 +1608,7 @@ impl RexDispatcher {
         }
         Ok(t::RestartResult {
             block_id: new,
+            command: terminal.command.unwrap_or_default(),
             previous_block_id: old,
             label,
             previous_exit_code,
@@ -1708,6 +1732,7 @@ impl RexDispatcher {
     /// report, or for its screen to settle without one.
     async fn start_agent(
         &self,
+        host: &str,
         client: &rex_client::RexHostClient,
         args: t::AgentsStartArgs,
         timeout: Option<Duration>,
@@ -1757,6 +1782,8 @@ impl RexDispatcher {
                 )
             })?
             .to_owned();
+        self.launched
+            .record(&self.principal.id, host, &block_id, &args.terminal);
         let window_id = created["window_id"].as_str().map(str::to_owned);
         // From here the program is running: an error names its pane.
         let in_pane = |e: ToolError| {
@@ -2229,6 +2256,7 @@ impl RexDispatcher {
             t::BlocksSplitBeside::NAME => {
                 let args = parse_input::<t::BlocksSplitBeside>(obj)?;
                 let (direction, side) = args.placement.unwrap_or(t::Placement::Right).split();
+                let explicit = args.layout.is_some();
                 let layout = match args.layout {
                     Some(explicit) => Value::Object(explicit),
                     None => args.terminal.layout(args.label.as_deref()),
@@ -2254,6 +2282,13 @@ impl RexDispatcher {
                 let res = client
                     .call("session.new_split", Some(payload), timeout)
                     .await?;
+                if let (false, Some([block])) =
+                    (explicit, res["block_ids"].as_array().map(Vec::as_slice))
+                    && let Some(block) = block.as_str()
+                {
+                    self.launched
+                        .record(&self.principal.id, host, block, &args.terminal);
+                }
                 emit::<t::BlocksSplitBeside>(RexResponse(res))
             }
             t::WindowsCreate::NAME => {
@@ -2377,7 +2412,9 @@ impl RexDispatcher {
             }
             t::AgentsStart::NAME => {
                 let args = parse_input::<t::AgentsStart>(obj)?;
-                emit::<t::AgentsStart>(Box::pin(self.start_agent(client, args, timeout)).await?)
+                emit::<t::AgentsStart>(
+                    Box::pin(self.start_agent(host, client, args, timeout)).await?,
+                )
             }
             t::AgentsWaitFor::NAME => {
                 let args = parse_input::<t::AgentsWaitFor>(obj)?;

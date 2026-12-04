@@ -51,6 +51,7 @@ pub struct RexMcpHandler {
     webhooks: WebhookBroker,
     files: crate::files::FileTransfers,
     forwards: crate::tunnels::Forwards,
+    launched: crate::launched::Launched,
     approvals: Option<rex_auth::AuthStore>,
 }
 
@@ -73,6 +74,7 @@ impl RexMcpHandler {
             webhooks: WebhookBroker::default(),
             files: crate::files::FileTransfers::default(),
             forwards: crate::tunnels::Forwards::default(),
+            launched: crate::launched::Launched::default(),
             approvals: None,
         }
     }
@@ -111,6 +113,7 @@ impl RexMcpHandler {
             self.files.clone(),
         )
         .with_forwards(self.forwards.clone())
+        .with_launched(self.launched.clone())
         .with_approvals(self.approvals.clone())
     }
 
