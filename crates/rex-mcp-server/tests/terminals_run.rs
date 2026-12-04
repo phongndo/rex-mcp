@@ -19,6 +19,8 @@ use tokio_tungstenite::tungstenite::{Message, handshake::server::Response};
 const SESSION: &str = "session:test";
 /// A session with no window, which Rex refuses to split.
 const EMPTY_SESSION: &str = "session:empty";
+/// The session that `target.resolve` places every block in.
+const BLOCKS_SESSION: &str = "session:of-block";
 const NEW_BLOCK: &str = "block:new";
 const HERE_BLOCK: &str = "block:here";
 
@@ -77,6 +79,10 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
             "session.attach" | "block.close" | "hosts.put" | "hosts.remove" | "block.event" => {
                 json!({})
             }
+            "target.resolve" => json!({ "results": [{
+                "status": "resolved",
+                "target": { "session_id": BLOCKS_SESSION, "block_id": req["payload"]["queries"][0] },
+            }] }),
             "session.new_split" => json!({
                 "anchor_id": req["payload"]["anchor_id"], "block_ids": [NEW_BLOCK],
                 "split_ids": ["split:new"], "revision": 1,
@@ -529,5 +535,112 @@ async fn new_sessions_have_a_terminal_and_a_windowless_one_still_runs() {
     assert_eq!(
         requests(&log, "session.new_window")[0]["session_id"],
         EMPTY_SESSION
+    );
+}
+
+/// Found in real use: calls without `sessionId` failed even when it was plain which session
+/// they meant.
+#[tokio::test]
+async fn a_left_out_session_is_the_named_blocks_or_your_own() {
+    let (config, log) = fake_rex(Some(0)).await;
+    // No block named: the caller's own session, beside the caller's pane.
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_terminals_run",
+        json!({ "script": "true", "timeoutMs": 5000 }),
+    )
+    .await);
+    let split = &requests(&log, "session.new_split")[0];
+    assert_eq!(
+        (&split["session_id"], &split["anchor_id"]),
+        (&json!(SESSION), &json!(HERE_BLOCK))
+    );
+    // A block named by full ID: that block's session.
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_terminals_readTail",
+        json!({ "blockId": "block:elsewhere" }),
+    )
+    .await);
+    let read = requests(&log, "block.method")
+        .into_iter()
+        .find(|p| p["block_id"] == "block:elsewhere")
+        .unwrap();
+    assert_eq!(read["session_id"], BLOCKS_SESSION);
+    // The schema says so, and destroying a session always names it.
+    let catalog = rex_mcp_server::build_catalog();
+    let op = |name: &str| catalog.iter().find(|op| op.name == name).unwrap();
+    assert!(!op("terminals_readTail").requires("sessionId"));
+    assert!(
+        op("terminals_readTail").input_schema["properties"]["sessionId"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("defaults to")
+    );
+    assert!(op("sessions_destroy").requires("sessionId"));
+    let destroy = call(config, Preset::Full, "rex_sessions_destroy", json!({})).await;
+    assert_eq!(error_code(&destroy), "RexInvalidInput");
+    assert!(requests(&log, "session.destroy").is_empty());
+}
+
+/// Found in review: a malformed `sessionId` was replaced by the caller's own session, so a
+/// mutation meant for one session could land in another.
+#[tokio::test]
+async fn a_malformed_session_is_refused_not_replaced() {
+    let (config, log) = fake_rex(Some(0)).await;
+    for bad in [json!(""), json!("  "), json!(123), json!({ "id": SESSION })] {
+        let result = call(
+            config.clone(),
+            Preset::Full,
+            "rex_terminals_readTail",
+            json!({ "sessionId": bad, "blockId": "block:elsewhere" }),
+        )
+        .await;
+        assert_eq!(error_code(&result), "RexInvalidInput", "{bad}");
+    }
+    assert!(requests(&log, "block.method").is_empty());
+    // A null is left out, so it takes the default.
+    ok(&call(
+        config,
+        Preset::Full,
+        "rex_terminals_readTail",
+        json!({ "sessionId": null, "blockId": "block:elsewhere" }),
+    )
+    .await);
+    assert_eq!(
+        requests(&log, "block.method")[0]["session_id"],
+        BLOCKS_SESSION
+    );
+}
+
+/// Without a session to default to, the error says why and what to pass.
+#[tokio::test]
+async fn a_missing_session_says_where_to_find_one() {
+    let (config, _log) = fake_rex(Some(0)).await;
+    let dispatcher = rex_mcp_server::RexDispatcher::new(
+        Arc::new(RexRuntimePool::new(config)),
+        Arc::new(rex_mcp_server::build_catalog()),
+        PolicyEngine::new(OwnershipRegistry::new(), AuditLogger::noop()),
+        Principal::local_stdio(Preset::Full),
+        AmbientContext::default(),
+        rex_mcp_server::WebhookBroker::default(),
+    );
+    let run = json!({ "script": "true", "timeoutMs": 5000 });
+    let outside = dispatcher
+        .dispatch("terminals_run", run.clone())
+        .await
+        .unwrap_err();
+    assert!(outside.message.contains("no current session"), "{outside}");
+    let mut remote = run;
+    remote["host"] = json!("y");
+    let remote = dispatcher
+        .dispatch("terminals_run", remote)
+        .await
+        .unwrap_err();
+    assert!(
+        remote.message.contains("on host `y`") && remote.message.contains("rex_sessions_list"),
+        "{remote}"
     );
 }

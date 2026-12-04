@@ -247,10 +247,37 @@ impl RexDispatcher {
             .get("requestTimeoutMs")
             .and_then(|ms| serde_json::from_value::<crate::schema::Millis>(ms.clone()).ok())
             .map(crate::schema::Millis::duration);
-        if let Err(error) = self
-            .resolve_targets(op, host, &mut obj, resolve_timeout)
-            .await
-        {
+        // Only a session left out takes the default. One given but malformed fails, rather
+        // than turning into the caller's own session.
+        let session_given = match obj.get("sessionId") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) if !s.trim().is_empty() => true,
+            Some(_) if op.session_default => {
+                return Err(ToolError::invalid_input(format!(
+                    "{raw_name}: sessionId must be a session ID, label or the end of an ID; \
+                     leave it out to use the default"
+                )));
+            }
+            Some(_) => true,
+        };
+        let defaulted = if op.session_default && !session_given {
+            self.default_session(host, &obj, resolve_timeout).await
+        } else {
+            Ok(None)
+        };
+        // The filled-in session goes through every check below, like a named one, and a
+        // failure to find it is recorded like any other refused target.
+        let resolved = match defaulted {
+            Ok(session) => {
+                if let Some(session) = session {
+                    obj.insert("sessionId".to_owned(), Value::String(session));
+                }
+                self.resolve_targets(op, host, &mut obj, resolve_timeout)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = resolved {
             // Record it like any other refused call, with the targets as the caller named them.
             let action = ActionRequest {
                 operation: op.name,
@@ -337,6 +364,55 @@ impl RexDispatcher {
         }
         self.policy.audit().record(audit);
         result
+    }
+
+    /// The session a call that leaves out `sessionId` acts on: the session of the block it
+    /// names by full ID, or else, on the local host, the caller's own.
+    async fn default_session(
+        &self,
+        host: &str,
+        obj: &Map<String, Value>,
+        timeout: Option<Duration>,
+    ) -> Result<Option<String>, ToolError> {
+        let named_block = BLOCK_ID_KEYS
+            .iter()
+            .filter_map(|key| obj.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|id| id.starts_with("block:"));
+        // Looking a block up reads Rex, so only for a grant that could read any session on the
+        // host: a lookup must not reveal where a block lives to a session-limited grant.
+        if let Some(block) = named_block
+            && self.principal.policy.sessions == SessionRule::All
+            && self.principal.policy.hosts.allows(host)
+            && self.principal.policy.has_scope(rex_policy::Scope::RexRead)
+        {
+            if let Some(grant) = &self.credential
+                && !grant.is_active().await
+            {
+                return Err(ToolError::denied(INACTIVE_CREDENTIAL));
+            }
+            let client = self.pool.client_for(Some(host)).await?;
+            let res = client
+                .call(
+                    "target.resolve",
+                    Some(json!({ "kinds": ["block"], "queries": [block] })),
+                    timeout,
+                )
+                .await?;
+            if let Some(session) = res
+                .pointer("/results/0/target/session_id")
+                .or_else(|| res.pointer("/results/0/match/session_id"))
+                .and_then(Value::as_str)
+            {
+                return Ok(Some(session.to_owned()));
+            }
+        }
+        if host != "local" {
+            return Ok(None);
+        }
+        Ok(self.resolve_here().await["sessionId"]
+            .as_str()
+            .map(str::to_owned))
     }
 
     fn can_escalate(&self, op: &OperationSpec) -> bool {
@@ -577,7 +653,7 @@ impl RexDispatcher {
                 "listing global client attachments requires unrestricted reads",
             ));
         }
-        let requires_session = op.requires("sessionId");
+        let requires_session = op.requires("sessionId") || op.session_default;
         if action.session_id.is_none_or(str::is_empty) {
             if confined_read && op.name == "events_waitFor" && !self.waived(op.name) {
                 return Err(ToolError::denied(
@@ -585,9 +661,7 @@ impl RexDispatcher {
                 ));
             }
             if requires_session {
-                return Err(ToolError::invalid_input(
-                    "sessionId is required for this operation",
-                ));
+                return Err(ToolError::invalid_input(missing_session(op, host)));
             }
         }
         if matches!(op.name, "sessions_create" | "sessions_setLabel")
@@ -2221,6 +2295,37 @@ impl ToolDispatcher for RexDispatcher {
 
     fn describe(&self, name: &str) -> Value {
         self.run_describe(name)
+    }
+}
+
+/// Arguments that name a block, whose session a call without `sessionId` acts on.
+const BLOCK_ID_KEYS: &[&str] = &[
+    "blockId",
+    "anchorId",
+    "anchorBlockId",
+    "otherBlockId",
+    "beforeBlockId",
+    "afterBlockId",
+];
+
+/// Why a call without `sessionId` has no session to act on.
+fn missing_session(op: &OperationSpec, host: &str) -> String {
+    if !op.session_default {
+        format!(
+            "sessionId is required: name the session for rex_{}",
+            op.name
+        )
+    } else if host != "local" {
+        format!(
+            "sessionId is required on host `{host}`: `here` is the caller's pane on the local \
+             host only. Pass a session from rex_sessions_list({{ host: \"{host}\" }}), or one \
+             you created there"
+        )
+    } else {
+        "sessionId is required: there is no current session (`here`) to default to, because \
+         rex-mcp isn't running in a Rex pane or the grant can't see it. Pass a session from \
+         rex_sessions_list, or create one"
+            .to_owned()
     }
 }
 

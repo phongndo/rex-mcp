@@ -16,7 +16,7 @@ pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces)
 Workflow:
 1. Call rex_search({}) first to get `here` ({ sessionId, blockId }) and available namespaces/tools allowed by your grant.
 2. In Code Mode, rex_execute runs an async script where each tool is a function on `tools`, `here` is your location and `sleep(ms)` pauses, for example: `const r = await tools.rex_terminals_run({ script: "cargo test", timeoutMs: 600000 }); return { exitCode: r.exitCode, tail: r.output.slice(-2000) };`. Combine search, split, writeLine, waitForOutput, and readTail in one script, returning only the summary you need.
-3. sessionId, blockId, anchorId and windowId take a full ID, a label, or the end of an ID (a window also takes its position, such as 2); blocks and windows are looked up in the call's session.
+3. sessionId, blockId, anchorId and windowId take a full ID, a label, or the end of an ID (a window also takes its position, such as 2); blocks and windows are looked up in the call's session. Leave out sessionId to act on the session of the block you name, or on your own (`here`) on the local host; on another host, pass it.
 4. Pass `host` (e.g. "z" or a server URL) on any operation to target another Rex host when your grant allows it; omit `host` for the local Rex server.
 5. To run a command and get its exit code and output, call rex_terminals_run: one call opens a pane, waits for the exit, reads the output and closes the pane. To press keys such as ctrl+c, up or enter, call rex_terminals_sendKeys. For an interactive program or a terminal that's already open: rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
 6. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
@@ -59,8 +59,17 @@ pub struct OperationSpec {
     /// Results are small objects that always travel as `structuredContent`, so `tools/list`
     /// can advertise `output_schema`.
     pub structured: bool,
+    /// Takes a session that the call may leave out: the session of the block the call names,
+    /// or the caller's own (`here`) on the local host.
+    pub session_default: bool,
     validate: fn(&Map<String, Value>) -> Result<(), ToolError>,
 }
+
+/// What a `sessionId` the call may leave out defaults to.
+pub const SESSION_DEFAULT_NOTE: &str = "Optional: defaults to the session of the block this call names, or else to your own session (`here`) on the local host.";
+
+/// Operations whose session must always be named, because it is the thing they act on.
+const SESSION_NAMED: &[&str] = &["sessions_destroy"];
 
 impl OperationSpec {
     pub(crate) fn of<T: RexTool>() -> Self {
@@ -84,6 +93,8 @@ impl OperationSpec {
         if T::STRUCTURED && output_schema.get("type").is_none() {
             output_schema["type"] = json!("object");
         }
+        let mut input_schema = schema::input_schema::<T::Input>();
+        let session_default = relax_session(T::NAME, &mut input_schema);
         OperationSpec {
             name: T::NAME,
             namespace: T::NAME.split('_').next().unwrap_or(T::NAME),
@@ -92,12 +103,13 @@ impl OperationSpec {
             is_mutation: T::MUTATION,
             destructive: T::DESTRUCTIVE,
             kind: T::KIND,
-            input_schema: schema::input_schema::<T::Input>(),
+            input_schema,
             output_schema,
             errors,
             specific_errors: T::ERRORS.to_vec(),
             rex_api: T::REX_API,
             structured: T::STRUCTURED,
+            session_default,
             validate: |args| crate::tools::parse_input::<T>(args).map(drop),
         }
     }
@@ -215,6 +227,33 @@ static REX_OUTPUT_SCHEMAS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../schemas/rex-output-schemas.json"))
         .expect("the Rex output schema snapshot is valid JSON")
 });
+
+/// Makes a required `sessionId` optional where the dispatcher can find it, and says how.
+/// Returns whether it did.
+fn relax_session(name: &str, schema: &mut Value) -> bool {
+    if SESSION_NAMED.contains(&name) {
+        return false;
+    }
+    let Some(required) = schema["required"].as_array_mut() else {
+        return false;
+    };
+    let before = required.len();
+    required.retain(|key| key != "sessionId");
+    if required.len() == before {
+        return false;
+    }
+    if required.is_empty() {
+        schema.as_object_mut().map(|o| o.remove("required"));
+    }
+    let property = &mut schema["properties"]["sessionId"];
+    let described = property["description"].as_str().unwrap_or_default();
+    property["description"] = json!(
+        format!("{described} {SESSION_DEFAULT_NOTE}")
+            .trim()
+            .to_owned()
+    );
+    true
+}
 
 /// Rex's output schema for `method`, opened up for fields newer Rex versions add.
 fn rex_output_schema(method: &str) -> Option<Value> {

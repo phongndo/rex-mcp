@@ -54,6 +54,8 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 
 `sessionId`, `blockId`, `anchorId` and `windowId` take a full ID (`session:…`, `block:…`, `window:…`), a label, the end of an ID (4 to 32 hex digits), or, for a window, its position such as `2`. Blocks and windows are looked up in the call's session.
 
+`sessionId` may be left out of most operations. It then defaults to the session of the block the call names by full ID, or else, on the local host, to the caller's own session (`here`). On another host, or outside Rex, pass it. `rex_sessions_destroy` always needs it.
+
 - **Before any check:** rex-mcp resolves the name to a full ID before it checks permissions, so the audit log and any approval request record the ID.
 - **No match:** fails with `RexSessionNotFound` for a session, or `RexNotFound` for a block or window.
 - **Several matches:** fails with `RexInvalidInput`, and the message lists the candidates' IDs.
