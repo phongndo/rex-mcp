@@ -233,7 +233,7 @@ impl RexDispatcher {
             .iter()
             .find(|o| o.name == bare)
             .ok_or_else(|| {
-                let near = crate::suggest::similar(
+                let near = crate::suggest::similar_tool(
                     bare,
                     self.catalog
                         .iter()

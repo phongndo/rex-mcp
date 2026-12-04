@@ -532,10 +532,11 @@ Use the rex MCP server for Rex work. Start with `rex_search({})`: it lists the t
 
 The tools use Rex's words, as `rex_<namespace>_<operation>`, where the namespace is what the tool acts on:
 
-- A **session** is a workspace, a **window** is a tab, a **block** is a pane, a **terminal** is a block that runs a shell or a program, and a **layer** is a floating pane.
+- A **session** is a workspace, a **window** is a tab, a **block** is a pane, a **terminal** is a block that runs a shell or a program, and a **layer** is a floating pane. The name any of them shows is its **label**, so renaming is `setLabel`.
 - Arrange panes with `rex_blocks_*`: `splitBeside`, `close`, `move`, `zoom`, `setLabel`.
+- Open, close, focus and rename tabs with `rex_windows_*`: `create`, `close`, `focus`, `setLabel`.
 - Work in a terminal with `rex_terminals_*`: `run`, `writeLine`, `readTail`, `sendKeys`, and `readFile` and `listDir` for the files on its machine.
-- See what a session holds with `rex_sessions_*`: `view`, and `listBlocks` for its panes.
+- See what a session holds with `rex_sessions_*`: `view` for its tabs and their panes, `listBlocks` for its panes.
 - Operations are camelCase, such as `rex_terminals_waitForOutput`. Don't guess a name: `rex_search` lists them.
 
 - Act on the session and pane the user names, and otherwise on `here`. Leave out `sessionId` to act on the session of the pane you name, or on your own. Outside Rex there is no `here`: create a named session with `rex_sessions_create` (it opens with one terminal) and tell the user the session's name.

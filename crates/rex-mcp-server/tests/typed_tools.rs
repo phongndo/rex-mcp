@@ -297,7 +297,7 @@ async fn guessed_names_work_in_both_modes() {
     let unknown = call(
         &client,
         "rex_describe",
-        json!({ "names": ["rex_terminals_split", "rex_terminals_explode"] }),
+        json!({ "names": ["rex_blocks_readTail", "rex_terminals_explode"] }),
     )
     .await;
     let text = &unknown.content[0].as_text().unwrap().text;
@@ -310,6 +310,12 @@ async fn guessed_names_work_in_both_modes() {
         );
         assert!(!error.contains("?.") && !error.contains(".."), "{error}");
     }
+    // An operation is found in its own namespace, whichever one it was guessed in.
+    let error = unknown["tools"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("did you mean `rex_terminals_readTail`?"),
+        "{error}"
+    );
     let described = call(
         &client,
         "rex_describe",

@@ -56,11 +56,12 @@ Tools use Rex's words, as `rex_<namespace>_<operation>`, where the namespace is 
 
 | Rex says | You might say | Tools |
 |---|---|---|
-| session | workspace | `rex_sessions_*`: `view`, `list`, `create`, and `listBlocks` for its panes |
-| window | tab | `rex_windows_*` |
+| session | workspace | `rex_sessions_*`: `view` for its tabs and their panes, `listBlocks` for its panes, `list`, `create` |
+| window | tab | `rex_windows_*`: `create`, `close`, `focus`, `setLabel` |
 | block | pane | `rex_blocks_*`: `splitBeside`, `close`, `move`, `zoom`, `setLabel` |
 | terminal | a pane running a shell or program | `rex_terminals_*`: `run`, `writeLine`, `readTail`, `sendKeys`, and `readFile` and `listDir` for the files on its machine |
 | layer | floating pane | `rex_layers_*` |
+| label | name, title | `setLabel` renames a session, tab or pane |
 
 The server's instructions, the skill and the SessionStart hook explain these names to agents, and so does the error for a tool name that doesn't exist.
 
@@ -72,7 +73,7 @@ The server's instructions, the skill and the SessionStart hook explain these nam
 
 `terminals_readFile` and `terminals_listDir` may leave out `blockId` too: on the local host, in your own session, they read through your own pane.
 
-Operations also answer to the names agents tend to guess: `panes_*` and `tabs_*` for `blocks_*` and `windows_*`, `blocks_list` for `sessions_listBlocks`, `files_readFile` and `files_listDir` for the terminal file tools, and a few more such as `sessions_new` and `terminals_exec`. An alias is checked, logged and approved as the operation it names. Tool lists and `rex_search` show only the operations' own names.
+Operations also answer to the names agents tend to guess: `panes_*` and `tabs_*` for `blocks_*` and `windows_*`, `blocks_list` for `sessions_listBlocks`, `files_readFile` and `files_listDir` for the terminal file tools, `terminals_split` and `terminals_close` for `blocks_splitBeside` and `blocks_close`, and a few more such as `sessions_new` and `terminals_exec`. A name that is neither gets a "did you mean" that matches its operation in any namespace, so `terminals_splitPane` suggests `blocks_splitBeside`. An alias is checked, logged and approved as the operation it names. Tool lists and `rex_search` show only the operations' own names.
 
 - **Before any check:** rex-mcp resolves the name to a full ID before it checks permissions, so the audit log and any approval request record the ID.
 - **No match:** fails with `RexSessionNotFound` for a session, or `RexNotFound` for a block or window.

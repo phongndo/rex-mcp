@@ -13,7 +13,7 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 
 pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces), windows (tabs), blocks (panes/terminals), layers (floating panes), clients, and events across local and remote Rex hosts. Use these tools for Rex work rather than the `rex` command-line tool, which is a fallback for what they don't cover.
 
-Names: tools use Rex's words, as rex_<namespace>_<operation>, where the namespace is what the tool acts on. A session is a workspace, a window is a tab, a block is a pane, a terminal is a block that runs a shell or a program, and a layer is a floating pane. So panes are arranged with rex_blocks_* (splitBeside, close, move, zoom, setLabel); what runs in a terminal goes through rex_terminals_* (run, writeLine, readTail, sendKeys), and so do the files on its machine (readFile, listDir); what a session holds comes from rex_sessions_* (view, listBlocks). Operations are camelCase. Don't guess a name: rex_search lists the tools you may use.
+Names: tools use Rex's words, as rex_<namespace>_<operation>, where the namespace is what the tool acts on. A session is a workspace, a window is a tab, a block is a pane, a terminal is a block that runs a shell or a program, a layer is a floating pane, and the name any of them shows is its label. So panes are arranged with rex_blocks_* (splitBeside, close, move, zoom, setLabel) and tabs with rex_windows_* (create, close, focus, setLabel); what runs in a terminal goes through rex_terminals_* (run, writeLine, readTail, sendKeys), and so do the files on its machine (readFile, listDir); what a session holds comes from rex_sessions_*: view lists its tabs and their panes, listBlocks its panes. Operations are camelCase. Don't guess a name: rex_search lists the tools you may use.
 
 Workflow:
 1. Call rex_search({}) first to get `here` ({ sessionId, blockId }) and available namespaces/tools allowed by your grant.
@@ -30,8 +30,9 @@ Workflow:
 /// What an unknown tool name is told: the short form of the instructions' "Names".
 pub(crate) const NAMING_HINT: &str = "Tools use Rex's words: a pane is a block (rex_blocks_*), a \
     tab is a window (rex_windows_*), and a terminal is a block that runs a program \
-    (rex_terminals_*, which also reads the files on its machine); a session's panes are listed \
-    by rex_sessions_listBlocks. rex_search({}) lists the tools you may use.";
+    (rex_terminals_*, which also reads the files on its machine); renaming any of them is \
+    setLabel, and rex_sessions_view lists a session's tabs and their panes. rex_search({}) \
+    lists the tools you may use.";
 
 /// The error for a tool name that isn't one: `unknown tool `x`; did you mean `y`?`, then what
 /// Rex calls things.
@@ -510,7 +511,7 @@ pub fn describe_operation(
     let aliased = crate::aliases::resolve(bare, |n| ops.iter().any(|o| o.name == n));
     let bare = aliased.as_deref().unwrap_or(bare);
     let Some(op) = ops.iter().find(|o| o.name == bare) else {
-        let near = crate::suggest::similar(
+        let near = crate::suggest::similar_tool(
             bare,
             ops.iter()
                 .filter(|o| principal.policy.has_scope(o.scope))

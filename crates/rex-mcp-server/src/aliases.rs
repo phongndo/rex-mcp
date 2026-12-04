@@ -26,6 +26,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("files_list", "terminals_listDir"),
     ("files_listDir", "terminals_listDir"),
     ("files_upload", "terminals_pasteFiles"),
+    ("terminals_split", "blocks_splitBeside"),
+    ("terminals_close", "blocks_close"),
     ("terminals_exec", "terminals_run"),
     ("terminals_tail", "terminals_readTail"),
     ("agents_run", "agents_start"),

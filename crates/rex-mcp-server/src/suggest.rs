@@ -87,6 +87,55 @@ pub(crate) fn similar<'a>(
         .collect()
 }
 
+/// Up to three tool names, each `namespace_operation`, that look like `name`. A typo or two is
+/// the answer on its own; otherwise the names whose operation shares a word with `name`'s come
+/// first, whatever their namespace, so `terminals_split` finds `blocks_splitBeside` rather than
+/// `terminals_ports`.
+pub(crate) fn similar_tool<'a>(
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    if name.len() > MAX_NAME {
+        return Vec::new();
+    }
+    let candidates: Vec<&str> = candidates.into_iter().filter(|c| *c != name).collect();
+    if let Some(typo) = candidates
+        .iter()
+        .map(|c| (edit_distance(name, c), *c))
+        .filter(|(distance, _)| *distance <= 2)
+        .min()
+    {
+        return vec![typo.1];
+    }
+    let operation = |n: &str| words(n.split_once('_').map_or(n, |(_, op)| op));
+    let mine_op: BTreeSet<String> = operation(name).into_iter().collect();
+    let mine: BTreeSet<String> = words(name).into_iter().collect();
+    let mut scored: Vec<(usize, usize, usize, &str)> = candidates
+        .iter()
+        .filter_map(|c| {
+            let op_shared = operation(c).iter().filter(|w| mine_op.contains(*w)).count();
+            let shared = words(c).iter().filter(|w| mine.contains(*w)).count();
+            (op_shared > 0).then(|| (op_shared, shared, edit_distance(name, c), *c))
+        })
+        .collect();
+    if scored.is_empty() {
+        return similar(name, candidates);
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(b.3))
+    });
+    let best = scored[0].0;
+    scored
+        .into_iter()
+        .filter(|s| s.0 == best)
+        .take(3)
+        .map(|s| s.3)
+        .collect()
+}
+
 /// `; did you mean `a` or `b`?`, or nothing.
 pub(crate) fn did_you_mean(options: &[&str]) -> String {
     match options {
@@ -146,6 +195,29 @@ mod tests {
         let args = ["quietForMs", "timeoutMs", "sessionId", "blockId"];
         assert_eq!(similar("quietMs", args)[0], "quietForMs");
         assert_eq!(did_you_mean(&["a", "b"]), "; did you mean `a` or `b`?");
+    }
+
+    #[test]
+    fn a_tool_is_found_by_its_operation_in_another_namespace() {
+        let ops = [
+            "blocks_splitBeside",
+            "blocks_close",
+            "terminals_ports",
+            "terminals_pwd",
+            "terminals_reset",
+            "terminals_readFile",
+            "terminals_listDir",
+            "sessions_list",
+            "windows_close",
+        ];
+        assert_eq!(similar_tool("terminals_split", ops), ["blocks_splitBeside"]);
+        assert_eq!(
+            similar_tool("terminals_listFiles", ops),
+            ["terminals_listDir", "terminals_readFile", "sessions_list"]
+        );
+        assert_eq!(similar_tool("terminals_pdw", ops), ["terminals_pwd"]);
+        assert_eq!(similar_tool("blocks_destroy", ops)[0], "blocks_close");
+        assert!(similar_tool("zzz", ops).is_empty());
         assert_eq!(did_you_mean(&[]), "");
     }
 }
