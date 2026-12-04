@@ -2113,7 +2113,7 @@ impl RexDispatcher {
                     .wait_for_output(
                         &b.session_id,
                         &b.block_id,
-                        &args.pattern,
+                        &args.pattern.0,
                         args.since.as_deref(),
                         args.lines,
                         args.timeout_ms.duration(),

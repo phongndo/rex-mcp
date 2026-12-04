@@ -139,7 +139,7 @@ pub fn lines_since_mark<'a>(
 }
 
 /// What a terminal line must contain.
-#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputPattern {
     /// The line contains `value` verbatim.

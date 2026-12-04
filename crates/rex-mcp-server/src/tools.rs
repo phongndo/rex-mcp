@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use rex_client::{OutputMatch, OutputPattern, RexEventMessage, RexFileInfo, RexFollowResult};
+use rex_client::{OutputMatch, RexEventMessage, RexFileInfo, RexFollowResult};
 use rex_policy::Scope;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::catalog::OperationKind;
 use crate::error::{ErrorCode, ToolError};
-use crate::schema::{Bool, Id, Millis, Null, RexResponse};
+use crate::schema::{Bool, Id, LinePattern, Millis, Null, RexResponse};
 use crate::webhooks::{SubscribeRequest, SubscribeResponse, WebhookSummary};
 
 /// One Rex tool: everything rex-mcp needs to describe, authorize and run it.
@@ -388,9 +388,10 @@ impl Exited {
 pub struct WaitForOutputArgs {
     #[serde(flatten)]
     pub target: BlockTarget,
-    /// The pattern a line must match.
-    #[serde(rename = "match")]
-    pub pattern: OutputPattern,
+    /// The pattern a line must match: a string the line contains, such as "Listening on", or
+    /// `{ type: "regex", value }`. Also read as `pattern`.
+    #[serde(rename = "match", alias = "pattern")]
+    pub pattern: LinePattern,
     /// markId from rex_terminals_writeLine or rex_terminals_mark.
     pub since: Option<String>,
     /// Only search this many trailing lines.
@@ -2366,6 +2367,25 @@ mod tests {
         assert_eq!(parsed.target.block_id.as_str(), "B");
         assert_eq!(parsed.timeout_ms, Millis(5));
         assert_eq!(snake_to_camel("request_timeout_ms"), "requestTimeoutMs");
+    }
+
+    #[test]
+    fn wait_for_output_takes_a_plain_string_under_match_or_pattern() {
+        let substring = |s: &str| rex_client::OutputPattern::Substring {
+            value: s.to_owned(),
+        };
+        for key in ["match", "pattern"] {
+            let args = json!({ "sessionId": "s", "blockId": "b", key: "ready", "timeoutMs": 1 });
+            let parsed = parse_input::<TerminalsWaitForOutput>(args.as_object().unwrap()).unwrap();
+            assert_eq!(parsed.pattern.0, substring("ready"), "{key}");
+        }
+        let both = json!({ "sessionId": "s", "blockId": "b", "match": "a", "pattern": "b", "timeoutMs": 1 });
+        let err = parse_input::<TerminalsWaitForOutput>(both.as_object().unwrap()).unwrap_err();
+        assert!(
+            err.message.contains("duplicate field `match`"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

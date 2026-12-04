@@ -10,7 +10,7 @@ use schemars::generate::{Contract, SchemaSettings};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// Longest wait or deadline any tool accepts; larger values are clamped.
 pub const MAX_WAIT_MS: u64 = 600_000;
@@ -276,6 +276,66 @@ impl JsonSchema for RexResponse {
     }
 }
 
+/// What a terminal line must match. A plain string is text the line contains, the usual case;
+/// the tagged objects choose between that and a regular expression, and `{ regex }` or
+/// `{ substring }` are read as the tagged forms they name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinePattern(pub rex_client::OutputPattern);
+
+impl<'de> Deserialize<'de> for LinePattern {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use rex_client::OutputPattern;
+        let shapes = "pass a string, which the line must contain, or { type: \"substring\" or \"regex\", value }";
+        let pattern = match Value::deserialize(d)? {
+            Value::String(value) => OutputPattern::Substring { value },
+            Value::Object(mut fields) if !fields.contains_key("type") => {
+                let flags = match fields.remove("flags") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(flags)) => Some(flags),
+                    Some(_) => {
+                        return Err(de::Error::custom("`flags` must be a string, such as \"i\""));
+                    }
+                };
+                match (fields.remove("regex"), fields.remove("substring")) {
+                    (Some(Value::String(value)), None) => OutputPattern::Regex { value, flags },
+                    (None, Some(Value::String(value))) if flags.is_none() => {
+                        OutputPattern::Substring { value }
+                    }
+                    _ => return Err(de::Error::custom(shapes)),
+                }
+            }
+            value @ Value::Object(_) => OutputPattern::deserialize(value)
+                .map_err(|e| de::Error::custom(format!("{e}; {shapes}")))?,
+            _ => return Err(de::Error::custom(shapes)),
+        };
+        Ok(LinePattern(pattern))
+    }
+}
+
+impl JsonSchema for LinePattern {
+    fn schema_name() -> Cow<'static, str> {
+        "LinePattern".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let text = json!({ "type": "string", "description": "Text the line contains, verbatim." });
+        let tagged = generator
+            .subschema_for::<rex_client::OutputPattern>()
+            .to_value();
+        let mut shapes = vec![text];
+        match tagged.get("oneOf").and_then(Value::as_array) {
+            Some(variants) => shapes.extend(variants.iter().cloned()),
+            None => shapes.push(tagged),
+        }
+        json_schema!({
+            "description": "The pattern a line must match: a string it contains, or a tagged substring or regex.",
+            "oneOf": shapes,
+        })
+    }
+}
+
 /// Extra fields forwarded to Rex as-is (camelCase keys are converted to snake_case).
 pub type Passthrough = Map<String, Value>;
 
@@ -309,6 +369,50 @@ mod tests {
             out["properties"]["value"],
             json!({ "description": "The script's return value." })
         );
+    }
+
+    #[test]
+    fn a_line_pattern_takes_a_string_or_a_tagged_object() {
+        use rex_client::OutputPattern::{Regex, Substring};
+        let read = |v: Value| serde_json::from_value::<LinePattern>(v).map(|p| p.0);
+        let substring = |s: &str| Substring {
+            value: s.to_owned(),
+        };
+        assert_eq!(read(json!("ready")).unwrap(), substring("ready"));
+        assert_eq!(
+            read(json!({ "type": "substring", "value": "ready" })).unwrap(),
+            substring("ready")
+        );
+        assert_eq!(
+            read(json!({ "substring": "ready" })).unwrap(),
+            substring("ready")
+        );
+        let regex = Regex {
+            value: "^ok".into(),
+            flags: Some("i".into()),
+        };
+        assert_eq!(
+            read(json!({ "type": "regex", "value": "^ok", "flags": "i" })).unwrap(),
+            regex
+        );
+        assert_eq!(
+            read(json!({ "regex": "^ok", "flags": "i" })).unwrap(),
+            regex
+        );
+        for bad in [
+            json!(3),
+            json!({ "regex": 3 }),
+            json!({ "regex": "a", "substring": "b" }),
+            json!({ "substring": "a", "flags": "i" }),
+            json!({ "type": "glob", "value": "*" }),
+        ] {
+            let err = read(bad.clone()).expect_err(&bad.to_string()).to_string();
+            assert!(err.contains("pass a string"), "{bad}: {err}");
+        }
+        let schema = input_schema::<LinePattern>();
+        let shapes = schema["oneOf"].as_array().unwrap();
+        assert_eq!(shapes[0]["type"], "string");
+        assert_eq!(shapes.len(), 3, "{schema}");
     }
 
     #[test]
