@@ -214,6 +214,38 @@ async fn run_returns_the_exit_code_and_output_then_closes_the_pane() {
         requests(&log, "block.close"),
         vec![json!({ "session_id": SESSION, "block_id": NEW_BLOCK })]
     );
+    assert_eq!(
+        options["env"]["GIT_PAGER"], "cat",
+        "a pager would wait for keys"
+    );
+    assert_eq!(options["env"]["PAGER"], "cat");
+    assert_eq!(
+        options["size"],
+        json!({ "columns": 200, "rows": 50 }),
+        "wide enough that programs don't cut their lines"
+    );
+}
+
+#[tokio::test]
+async fn run_lets_the_callers_environment_and_size_win() {
+    let (config, log) = fake_rex(Some(0)).await;
+    ok(&call(
+        config,
+        Preset::Full,
+        "rex_terminals_run",
+        json!({
+            "sessionId": SESSION, "script": "git log", "timeoutMs": 5000,
+            "env": { "PAGER": null, "GIT_PAGER": "less", "TOKEN": "x" },
+            "size": { "columns": 90, "rows": 30 },
+        }),
+    )
+    .await);
+    let options = &requests(&log, "session.new_split")[0]["layout"]["block"]["options"];
+    assert_eq!(options["env"]["PAGER"], Value::Null, "null removes it");
+    assert_eq!(options["env"]["GIT_PAGER"], "less");
+    assert_eq!(options["env"]["TOKEN"], "x");
+    assert_eq!(options["env"]["MANPAGER"], "cat", "the other defaults stay");
+    assert_eq!(options["size"], json!({ "columns": 90, "rows": 30 }));
 }
 
 #[tokio::test]
@@ -291,6 +323,7 @@ async fn pane_tools_pass_terminal_options_through() {
             "sessionId": SESSION, "placement": "right", "command": ["opencode"],
             "interactive": true, "shell": "/bin/zsh", "keepOpen": true,
             "pathPrepend": ["/opt/bin"], "size": { "columns": 120, "rows": 40 },
+            "env": { "RUST_LOG": "debug", "TMUX": null },
         }),
     )
     .await);
@@ -300,7 +333,9 @@ async fn pane_tools_pass_terminal_options_through() {
             "command": ["opencode"], "interactive": true, "shell": "/bin/zsh",
             "exit": { "on_completion": false }, "path_prepend": ["/opt/bin"],
             "size": { "columns": 120, "rows": 40 },
-        })
+            "env": { "RUST_LOG": "debug", "TMUX": null },
+        }),
+        "only terminals_run adds defaults"
     );
 
     // A window gets a terminal without a layout, and its label is the window's label.

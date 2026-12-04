@@ -104,6 +104,9 @@ It returns `{ timedOut, exitCode, output, truncated, blockId, closed }`. Pass `c
 - **Closing:** the pane is closed once its output is read, unless you pass `keepOpen`.
 - **Timeout:** a program still running at `timeoutMs` keeps running. `blockId` names its pane, for `terminals_waitForExit` or `terminals_follow`.
 - **Exit codes:** a non-zero code is a result, not an error. A program ended by a signal reports `-1`.
+- **Pagers and width:** the output is read back from the screen, so the program gets `PAGER`, `GIT_PAGER`, `MANPAGER`, `SYSTEMD_PAGER`, `GH_PAGER` and `BAT_PAGER` set to `cat`, and a 200-column terminal, unless `env` or `size` says otherwise. A login profile that sets `PAGER` still wins over that one. Rex before 1.0.1 ignores `env`.
+
+Every tool that opens a terminal takes `env`: a string sets a variable for the program and `null` removes it.
 
 `terminals_run`, `blocks_splitBeside`, `windows_create` and `sessions_create` take the same options for the terminal they start:
 

@@ -16,6 +16,24 @@ use crate::schema::{Bool, RexResponse};
 use crate::tools::{self as t, Wait, emit, parse_input};
 use crate::webhooks::WebhookBroker;
 
+/// Environment `terminals_run` gives its program unless the caller sets these: every pager
+/// prints straight through. Profiles often set `PAGER` itself, so the specific ones matter more.
+const RUN_ENV: [(&str, &str); 6] = [
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("MANPAGER", "cat"),
+    ("SYSTEMD_PAGER", "cat"),
+    ("GH_PAGER", "cat"),
+    ("BAT_PAGER", "cat"),
+];
+
+/// The terminal size `terminals_run` asks for unless the caller gives one: wide enough that
+/// programs which fit their output to the terminal don't cut it short.
+const RUN_SIZE: t::TerminalSize = t::TerminalSize {
+    columns: 200,
+    rows: 50,
+};
+
 const INACTIVE_CREDENTIAL: &str = "credential is no longer active";
 
 /// Policy-enforced Rex dispatcher shared by `--mode=tools` and `rex-codemode` (`djs-embed`).
@@ -1222,6 +1240,14 @@ impl RexDispatcher {
                 ));
             }
         }
+        // The output is read back from the screen: a pager would wait for keys that never
+        // come, and a narrow pane would cut lines that programs fit to the terminal's width.
+        let env = terminal.env.get_or_insert_with(Default::default);
+        for (name, value) in RUN_ENV {
+            env.entry(name.to_owned())
+                .or_insert(crate::schema::EnvValue(Some(value.to_owned())));
+        }
+        terminal.size.get_or_insert(RUN_SIZE);
         let keep_open = terminal.keep_open.unwrap_or(false);
         // Rex would close the pane when the program exits, taking its output with it.
         terminal.keep_open = Some(true);

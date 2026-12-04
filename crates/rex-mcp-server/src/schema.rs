@@ -276,6 +276,23 @@ impl JsonSchema for RexResponse {
     }
 }
 
+/// An environment variable's value for a new terminal: a string sets it and `null` removes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EnvValue(pub Option<String>);
+
+impl JsonSchema for EnvValue {
+    fn schema_name() -> Cow<'static, str> {
+        "EnvValue".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": ["string", "null"], "x-nullable": true })
+    }
+}
+
 /// What a terminal line must match. A plain string is text the line contains, the usual case;
 /// the tagged objects choose between that and a regular expression, and `{ regex }` or
 /// `{ substring }` are read as the tagged forms they name.

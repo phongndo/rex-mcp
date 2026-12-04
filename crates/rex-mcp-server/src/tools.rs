@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::catalog::OperationKind;
 use crate::error::{ErrorCode, ToolError};
-use crate::schema::{Bool, Id, LinePattern, Millis, Null, RexResponse};
+use crate::schema::{Bool, EnvValue, Id, LinePattern, Millis, Null, RexResponse};
 use crate::webhooks::{SubscribeRequest, SubscribeResponse, WebhookSummary};
 
 /// One Rex tool: everything rex-mcp needs to describe, authorize and run it.
@@ -235,6 +235,9 @@ pub struct TerminalOptions {
     pub path_prepend: Option<Vec<String>>,
     /// The terminal's starting size.
     pub size: Option<TerminalSize>,
+    /// Environment variables for the program: a string sets one and `null` removes it. A login
+    /// shell's startup files can still change them. Rex before 1.0.1 ignores this.
+    pub env: Option<BTreeMap<String, EnvValue>>,
 }
 
 /// A terminal size in character cells.
@@ -284,6 +287,9 @@ impl TerminalOptions {
         }
         if let Some(size) = self.size {
             put("size", serde_json::json!(size));
+        }
+        if let Some(env) = &self.env {
+            put("env", serde_json::json!(env));
         }
         opts
     }
@@ -1723,7 +1729,7 @@ tools! {
         rex_api: true, structured: true,
     }
     TerminalsRun = "terminals_run" {
-        "Run a command in a new pane, wait for it to exit, and return its exit code and the end of its output: one call instead of split, writeLine, waitForExit and readTail. Pass `command` (argv) or `script` (a shell line). The pane opens beside your own without taking focus and is closed afterwards unless `keepOpen`; on timeout the program keeps running and `blockId` names its pane.",
+        "Run a command in a new pane, wait for it to exit, and return its exit code and the end of its output: one call instead of split, writeLine, waitForExit and readTail. Pass `command` (argv) or `script` (a shell line). The pane opens beside your own without taking focus and is closed afterwards unless `keepOpen`; on timeout the program keeps running and `blockId` names its pane. Pagers print straight through (PAGER, GIT_PAGER and the like are `cat`) and the terminal is 200 columns wide, unless `env` or `size` says otherwise.",
         scope: RexWrite, mutation: true, destructive: true,
         kind: Composed,
         input: RunArgs, output: RunResult,
@@ -2367,6 +2373,13 @@ mod tests {
         assert_eq!(parsed.target.block_id.as_str(), "B");
         assert_eq!(parsed.timeout_ms, Millis(5));
         assert_eq!(snake_to_camel("request_timeout_ms"), "requestTimeoutMs");
+    }
+
+    #[test]
+    fn a_terminals_env_says_null_removes_a_variable() {
+        let schema = crate::schema::input_schema::<RunArgs>();
+        let value = &schema["properties"]["env"]["additionalProperties"];
+        assert_eq!(value["type"], json!(["string", "null"]), "{value}");
     }
 
     #[test]
