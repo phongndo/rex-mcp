@@ -13,6 +13,8 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 
 pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces), windows (tabs), blocks (panes/terminals), layers (floating panes), clients, and events across local and remote Rex hosts. Use these tools for Rex work rather than the `rex` command-line tool, which is a fallback for what they don't cover.
 
+Names: tools use Rex's words, as rex_<namespace>_<operation>, where the namespace is what the tool acts on. A session is a workspace, a window is a tab, a block is a pane, a terminal is a block that runs a shell or a program, and a layer is a floating pane. So panes are arranged with rex_blocks_* (splitBeside, close, move, zoom, setLabel); what runs in a terminal goes through rex_terminals_* (run, writeLine, readTail, sendKeys), and so do the files on its machine (readFile, listDir); what a session holds comes from rex_sessions_* (view, listBlocks). Operations are camelCase. Don't guess a name: rex_search lists the tools you may use.
+
 Workflow:
 1. Call rex_search({}) first to get `here` ({ sessionId, blockId }) and available namespaces/tools allowed by your grant.
 2. In Code Mode, rex_execute runs an async script where each tool is a function on `tools`, `here` is your location and `sleep(ms)` pauses, for example: `const r = await tools.rex_terminals_run({ script: "cargo test", timeoutMs: 600000 }); return { exitCode: r.exitCode, tail: r.output.slice(-2000) };`. Combine search, split, writeLine, waitForOutput, and readTail in one script, returning only the summary you need.
@@ -24,6 +26,20 @@ Workflow:
 8. ApprovalRequired: {approvalId, ...} means your grant may ask the user. Tell the user the approvalId, then call rex_approvals_wait({ approvalId, timeoutMs }); it runs the original call once if approved. Never retry the original call.
 9. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal.
 10. Agents such as Claude Code report their status to Rex (working, blocked, done, idle). To run and steer them, use the agents tools rather than reading the screen: rex_agents_start opens one; rex_agents_act sends a prompt (paste) or a named action (approve, deny, interrupt, trust) and confirms the status changed, and with `finish` waits for the turn to end; rex_agents_waitFor returns the first agents to reach states such as blocked or done, with a cursor to pass back as `after`; read its reply with rex_terminals_readTail and `trim: true`."#;
+
+/// What an unknown tool name is told: the short form of the instructions' "Names".
+pub(crate) const NAMING_HINT: &str = "Tools use Rex's words: a pane is a block (rex_blocks_*), a \
+    tab is a window (rex_windows_*), and a terminal is a block that runs a program \
+    (rex_terminals_*, which also reads the files on its machine); a session's panes are listed \
+    by rex_sessions_listBlocks. rex_search({}) lists the tools you may use.";
+
+/// The error for a tool name that isn't one: `unknown tool `x`; did you mean `y`?`, then what
+/// Rex calls things.
+pub(crate) fn unknown_name(what: &str, name: &str, near: &[&str]) -> String {
+    let suggestion = crate::suggest::did_you_mean(near);
+    let end = if suggestion.is_empty() { "." } else { "" };
+    format!("unknown {what} `{name}`{suggestion}{end} {NAMING_HINT}")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {
@@ -503,7 +519,7 @@ pub fn describe_operation(
         let near: Vec<String> = near.iter().map(|n| format!("rex_{n}")).collect();
         let near: Vec<&str> = near.iter().map(String::as_str).collect();
         return json!({
-            "error": format!("unknown tool `{name}`{}", crate::suggest::did_you_mean(&near))
+            "error": unknown_name("tool", name, &near)
         });
     };
     if !principal.policy.has_scope(op.scope) {

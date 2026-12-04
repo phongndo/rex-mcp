@@ -528,7 +528,15 @@ metadata:
 ---
 <!-- Installed by "rex-mcp setup --prefer-mcp". Remove it with "rex-mcp setup --prefer-mcp=false". -->
 
-Use the rex MCP server for Rex work. Start with `rex_search({})`: it lists the tools your grant allows and `here`, the session and pane you're in. `rex_describe` gives a tool's schema. Call the tools directly when they're exposed, or through `rex_execute` in Code Mode. A tab is a window and a pane is a block.
+Use the rex MCP server for Rex work. Start with `rex_search({})`: it lists the tools your grant allows and `here`, the session and pane you're in. `rex_describe` gives a tool's schema. Call the tools directly when they're exposed, or through `rex_execute` in Code Mode.
+
+The tools use Rex's words, as `rex_<namespace>_<operation>`, where the namespace is what the tool acts on:
+
+- A **session** is a workspace, a **window** is a tab, a **block** is a pane, a **terminal** is a block that runs a shell or a program, and a **layer** is a floating pane.
+- Arrange panes with `rex_blocks_*`: `splitBeside`, `close`, `move`, `zoom`, `setLabel`.
+- Work in a terminal with `rex_terminals_*`: `run`, `writeLine`, `readTail`, `sendKeys`, and `readFile` and `listDir` for the files on its machine.
+- See what a session holds with `rex_sessions_*`: `view`, and `listBlocks` for its panes.
+- Operations are camelCase, such as `rex_terminals_waitForOutput`. Don't guess a name: `rex_search` lists them.
 
 - Act on the session and pane the user names, and otherwise on `here`. Leave out `sessionId` to act on the session of the pane you name, or on your own. Outside Rex there is no `here`: create a named session with `rex_sessions_create` (it opens with one terminal) and tell the user the session's name.
 - To run a command and get its exit code and output, use `rex_terminals_run`. If it returns `timedOut: true`, the program is still running in the returned `blockId`: wait with `rex_terminals_waitForExit` or tail it with `rex_terminals_follow`.
@@ -943,7 +951,8 @@ pub fn session_start_context(
     if ambient.block_id.is_none() && ambient.session_id.is_none() {
         out.push_str(
             "You're not in a Rex terminal. For Rex work, use the rex MCP server and start with \
-             rex_search({}). There is no current pane: for new work, create a named session \
+             rex_search({}). Its tools use Rex's words: a tab is a window and a pane is a block. \
+             There is no current pane: for new work, create a named session \
              with rex_sessions_create and tell the user its name. Use the `rex` CLI only for \
              what the MCP server can't do.\n",
         );
@@ -952,8 +961,9 @@ pub fn session_start_context(
     }
     out.push_str(
         "You're in a Rex terminal. Use the rex MCP server for Rex work: sessions, tabs, panes, \
-         running commands, reading output, other Rex hosts and other agents. Use the `rex` CLI \
-         only for what the MCP server can't do.\n\n",
+         running commands, reading output, other Rex hosts and other agents. Its tools use Rex's \
+         words: a tab is a window and a pane is a block. Use the `rex` CLI only for what the \
+         MCP server can't do.\n\n",
     );
     if let Some(session) = &ambient.session_id {
         out.push_str(&format!("REX_SESSION={session}\n"));

@@ -50,6 +50,20 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 | `RexTerminalExited` | The program exited before `waitForOutput` matched. Details carry `exitCode`. |
 | `RexBlockClosed` | The pane closed. |
 
+## Rex's names
+
+Tools use Rex's words, as `rex_<namespace>_<operation>`, where the namespace is what the tool acts on. Operations are camelCase, such as `rex_terminals_waitForOutput`.
+
+| Rex says | You might say | Tools |
+|---|---|---|
+| session | workspace | `rex_sessions_*`: `view`, `list`, `create`, and `listBlocks` for its panes |
+| window | tab | `rex_windows_*` |
+| block | pane | `rex_blocks_*`: `splitBeside`, `close`, `move`, `zoom`, `setLabel` |
+| terminal | a pane running a shell or program | `rex_terminals_*`: `run`, `writeLine`, `readTail`, `sendKeys`, and `readFile` and `listDir` for the files on its machine |
+| layer | floating pane | `rex_layers_*` |
+
+The server's instructions, the skill and the SessionStart hook explain these names to agents, and so does the error for a tool name that doesn't exist.
+
 ## Naming targets
 
 `sessionId`, `blockId`, `anchorId` and `windowId` take a full ID (`session:…`, `block:…`, `window:…`), a label, the end of an ID (4 to 32 hex digits), or, for a window, its position such as `2`. Blocks and windows are looked up in the call's session.

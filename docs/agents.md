@@ -66,7 +66,7 @@ rex-mcp setup --session-naming      # also have agents name their Rex session af
 ```
 
 - **The hook** tells the agent which Rex pane it's in and to use the MCP server, with the `rex` CLI as a fallback. Like Rex's, it never fails. It keeps Rex's choice about naming sessions unless you pass `--session-naming` or `--session-naming=false`.
-- **The skill** maps the `rex` commands agents know, such as `rex capture` and `rex split`, to the tools that do the same. It's marked as rex-mcp's, so `rex skill setup` leaves it in place.
+- **The skill** explains Rex's names (a tab is a window, a pane is a block, files are read through a terminal) and maps the `rex` commands agents know, such as `rex capture` and `rex split`, to the tools that do the same. It's marked as rex-mcp's, so `rex skill setup` leaves it in place.
 - **Rex's other copies,** such as an old skill in `~/.codex/skills/rex`, go too. Setup asks Rex's own uninstaller what it would remove, with `rex skill remove --dry-run`, and lists that with its other changes. It asks again just before removing; if Rex then finds more, setup removes nothing and prints the command to run.
 - **Left alone:** a `rex` skill that neither Rex nor rex-mcp installed, and any other hook that mentions Rex, including one that runs Rex's hook command among other things. Setup prints a note for each. An agent whose MCP server entry setup can't write gets no hook or skill either.
 - **Opting out:** `--prefer-mcp=false` sets up everything else without them. Setup records the choice in `~/.config/rex-mcp/setup.json`, so later runs, including the install script's, leave them out. The choice covers every agent, since Codex, OpenCode and Pi share one skill file.

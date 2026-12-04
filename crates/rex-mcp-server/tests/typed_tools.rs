@@ -288,6 +288,28 @@ async fn guessed_names_work_in_both_modes() {
         result.structured_content.unwrap()["value"],
         json!({ "blocks": [] })
     );
+    // A name that is no tool explains Rex's words.
+    let code = "return await tools.rex_panes_explode({});";
+    let missing = call(&client, "rex_execute", json!({ "code": code })).await;
+    let text = &missing.content[0].as_text().unwrap().text;
+    assert!(text.contains("a pane is a block (rex_blocks_*)"), "{text}");
+    // So does one rex_describe doesn't know, after its suggestions.
+    let unknown = call(
+        &client,
+        "rex_describe",
+        json!({ "names": ["rex_terminals_split", "rex_terminals_explode"] }),
+    )
+    .await;
+    let text = &unknown.content[0].as_text().unwrap().text;
+    let unknown: Value = serde_json::from_str(text).unwrap();
+    for tool in unknown["tools"].as_array().unwrap() {
+        let error = tool["error"].as_str().unwrap();
+        assert!(
+            error.contains("a pane is a block (rex_blocks_*)"),
+            "{error}"
+        );
+        assert!(!error.contains("?.") && !error.contains(".."), "{error}");
+    }
     let described = call(
         &client,
         "rex_describe",

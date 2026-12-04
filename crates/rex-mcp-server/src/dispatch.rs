@@ -242,10 +242,7 @@ impl RexDispatcher {
                 );
                 let near: Vec<String> = near.iter().map(|n| format!("rex_{n}")).collect();
                 let near: Vec<&str> = near.iter().map(String::as_str).collect();
-                ToolError::invalid_input(format!(
-                    "unknown operation `{raw_name}`{}",
-                    crate::suggest::did_you_mean(&near)
-                ))
+                ToolError::invalid_input(crate::catalog::unknown_name("operation", raw_name, &near))
             })?;
         // One canonical camelCase map feeds the permission checks, the approval record and the
         // handler, so no alias can name a different target than the one that was authorized.
