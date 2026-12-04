@@ -62,6 +62,8 @@ pub struct OperationSpec {
     /// Takes a session that the call may leave out: the session of the block the call names,
     /// or the caller's own (`here`) on the local host.
     pub session_default: bool,
+    /// Returns Rex's response, with camelCase copies of its ID fields.
+    pub passthrough: bool,
     validate: fn(&Map<String, Value>) -> Result<(), ToolError>,
 }
 
@@ -82,12 +84,20 @@ impl OperationSpec {
             }
         }
         let mut output_schema = schema::output_schema::<T::Output>();
-        // A tool that returns Rex's response unchanged advertises Rex's own schema for it.
-        if std::any::TypeId::of::<T::Output>() == std::any::TypeId::of::<schema::RexResponse>()
+        let passthrough = std::any::TypeId::of::<T::Output>()
+            == std::any::TypeId::of::<schema::RexResponse>()
+            // The escape hatch returns exactly what Rex sent.
+            && T::NAME != "api_call";
+        // A tool that returns Rex's response advertises Rex's own schema for it.
+        if passthrough
             && let Some(method) = result_method(T::NAME, T::KIND)
             && let Some(rex_schema) = rex_output_schema(&method)
         {
             output_schema = rex_schema;
+        }
+        if T::NAME == "api_call" {
+            output_schema["description"] =
+                json!("Rex's response, unchanged, with snake_case fields such as `block_ids`.");
         }
         // MCP requires an object root; unions of objects are objects too.
         if T::STRUCTURED && output_schema.get("type").is_none() {
@@ -110,6 +120,7 @@ impl OperationSpec {
             rex_api: T::REX_API,
             structured: T::STRUCTURED,
             session_default,
+            passthrough,
             validate: |args| crate::tools::parse_input::<T>(args).map(drop),
         }
     }
@@ -271,7 +282,7 @@ fn rex_output_schema(method: &str) -> Option<Value> {
     inline_refs(&mut schema, &defs, &mut Vec::new());
     let version = snapshot["rex_version"].as_str().unwrap_or("unknown");
     schema["description"] = json!(format!(
-        "Rex's `{method}` response, unchanged, with snake_case fields (as of Rex {version}; newer versions may add fields)."
+        "Rex's `{method}` response with snake_case fields, plus a camelCase copy of each ID field (`sessionId` for `session_id`, `blockIds` for `block_ids`) at the top level and in the objects of top-level lists (as of Rex {version}; newer versions may add fields)."
     ));
     Some(schema)
 }

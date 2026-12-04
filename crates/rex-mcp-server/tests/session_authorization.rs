@@ -133,7 +133,8 @@ async fn ordinary_tool_uses_the_current_session_label_and_enforces_ownership() {
     let listed = disp.dispatch("sessions_list", json!({})).await.unwrap();
     assert_eq!(
         listed["sessions"],
-        json!([{"session_id":"session:mine","label":"work-build"}])
+        // Each ID also has a camelCase copy, for the next call to take as is.
+        json!([{"session_id":"session:mine","sessionId":"session:mine","label":"work-build"}])
     );
     let resolved = disp
         .dispatch(

@@ -363,6 +363,12 @@ impl RexDispatcher {
             audit.reason = Some(error.to_string());
         }
         self.policy.audit().record(audit);
+        let mut result = result;
+        if op.passthrough
+            && let Ok(value) = &mut result
+        {
+            alias_ids(value);
+        }
         result
     }
 
@@ -2327,6 +2333,46 @@ fn missing_session(op: &OperationSpec, host: &str) -> String {
          rex_sessions_list, or create one"
             .to_owned()
     }
+}
+
+/// Adds a camelCase copy of each snake_case ID field (`session_id` → `sessionId`) at the top
+/// level and in the objects of top-level lists, so a result's IDs feed the next call as is.
+fn alias_ids(value: &mut Value) {
+    fn alias_object(object: &mut Map<String, Value>) {
+        let ids: Vec<(String, Value)> = object
+            .iter()
+            .filter(|(key, _)| key.contains('_') && (key.ends_with("_id") || key.ends_with("_ids")))
+            .map(|(key, value)| (camel_case(key), value.clone()))
+            .collect();
+        for (key, value) in ids {
+            object.entry(key).or_insert(value);
+        }
+    }
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for list in object.values_mut().filter_map(Value::as_array_mut) {
+        for item in list.iter_mut().filter_map(Value::as_object_mut) {
+            alias_object(item);
+        }
+    }
+    alias_object(object);
+}
+
+fn camel_case(snake: &str) -> String {
+    let mut out = String::with_capacity(snake.len());
+    let mut upper = false;
+    for c in snake.chars() {
+        if c == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn req_str<'a>(

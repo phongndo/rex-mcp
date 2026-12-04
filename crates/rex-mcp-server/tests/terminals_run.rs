@@ -615,6 +615,39 @@ async fn a_malformed_session_is_refused_not_replaced() {
     );
 }
 
+/// Found in real use: scripts read `sessionId` from a create result that only had `session_id`.
+#[tokio::test]
+async fn rex_results_carry_camel_case_ids() {
+    let (config, _log) = fake_rex(Some(0)).await;
+    let window = ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_windows_create",
+        json!({ "sessionId": SESSION }),
+    )
+    .await);
+    assert_eq!(
+        (
+            &window["windowId"],
+            &window["blockIds"],
+            &window["window_id"]
+        ),
+        (
+            &json!("window:new"),
+            &json!([NEW_BLOCK]),
+            &json!("window:new")
+        )
+    );
+    let session = ok(&call(
+        config,
+        Preset::Full,
+        "rex_sessions_create",
+        json!({ "label": "work" }),
+    )
+    .await);
+    assert_eq!(session["sessionId"], "session:created");
+}
+
 /// Without a session to default to, the error says why and what to pass.
 #[tokio::test]
 async fn a_missing_session_says_where_to_find_one() {
@@ -643,4 +676,36 @@ async fn a_missing_session_says_where_to_find_one() {
         remote.message.contains("on host `y`") && remote.message.contains("rex_sessions_list"),
         "{remote}"
     );
+}
+
+/// `rex_api_call` returns Rex's reply untouched, and a grant limited to some sessions never
+/// asks Rex where a block it names lives.
+#[tokio::test]
+async fn raw_calls_stay_raw_and_confined_grants_do_not_look_blocks_up() {
+    let (config, log) = fake_rex(Some(0)).await;
+    let raw = ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_api_call",
+        json!({ "method": "session.new_window", "payload": { "session_id": SESSION } }),
+    )
+    .await);
+    assert_eq!(raw["window_id"], "window:new");
+    assert!(raw.get("windowId").is_none(), "{raw}");
+
+    let confined = call(
+        config,
+        Preset::Sandboxed,
+        "rex_terminals_readTail",
+        json!({ "blockId": "block:elsewhere" }),
+    )
+    .await;
+    ok(&confined);
+    assert!(requests(&log, "target.resolve").is_empty());
+    // It uses the caller's own session instead.
+    let read = requests(&log, "block.method")
+        .into_iter()
+        .find(|p| p["block_id"] == "block:elsewhere")
+        .unwrap();
+    assert_eq!(read["session_id"], SESSION);
 }

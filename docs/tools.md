@@ -73,7 +73,7 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 
 ```ts
 const { sessionId } = here;
-const { block_ids: [blockId] } = await tools.rex_blocks_splitBeside({
+const { blockIds: [blockId] } = await tools.rex_blocks_splitBeside({
   sessionId, anchorId: here.blockId, placement: "right",
 });
 const { markId } = await tools.rex_terminals_writeLine({ sessionId, blockId, text: "cargo test" });
@@ -84,7 +84,7 @@ const result = await tools.rex_terminals_waitForOutput({
 return { result, tail: await tools.rex_terminals_readTail({ sessionId, blockId }) };
 ```
 
-Operations that wrap a Rex API call return Rex's response as is, with snake_case fields such as `block_ids`.
+Operations that wrap a Rex API call return Rex's response with its snake_case fields, such as `block_ids`, and a camelCase copy of each ID field, such as `blockIds`, at the top level and in the objects of top-level lists. `rex_api_call` returns Rex's response unchanged.
 
 Scripts run in an embedded engine with a 64 MiB memory limit, an instruction budget, and a deadline. The deadline defaults to 2 minutes and `timeoutMs` can raise it to 10. Scripts can't reach the network or the file system except through Rex operations, and every operation is checked against the caller's permissions.
 

@@ -271,7 +271,7 @@ impl JsonSchema for RexResponse {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Rex's response, unchanged, with snake_case fields such as `block_ids`. `rex_server_help` lists each Rex method's output schema."
+            "description": "Rex's response with snake_case fields such as `block_ids`, plus a camelCase copy of each ID field (`blockIds`) at the top level and in the objects of top-level lists. `rex_server_help` lists each Rex method's output schema."
         })
     }
 }
