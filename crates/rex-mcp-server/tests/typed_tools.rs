@@ -74,6 +74,7 @@ async fn serve_connection(socket: tokio::net::TcpStream, script: Script) {
         let method = req["method"].as_str().unwrap();
         let payload = match method {
             "session.attach" => json!({}),
+            "session.list_blocks" => json!({ "blocks": [] }),
             "block.method" => {
                 assert_eq!(req["payload"]["method"], "process");
                 json!({ "foreground": "sleep" })
@@ -253,6 +254,53 @@ async fn wait_for_exit_fails_with_connection_lost_when_rex_drops() {
             .unwrap()
             .starts_with("RexConnectionLost: ")
     );
+}
+
+/// Agents guess `rex_panes_list` or `rex.panes.list` first, in scripts as well as in tools
+/// mode; an alias is checked as the operation it names.
+#[tokio::test]
+async fn guessed_names_work_in_both_modes() {
+    let listed = both(
+        Script::KeepsRunning,
+        Preset::ReadOnly,
+        "rex_panes_list",
+        json!({ "sessionId": SESSION }),
+    )
+    .await;
+    assert_eq!(listed, Outcome::Ok(json!({ "blocks": [] })));
+    let Outcome::Err(error) = both(
+        Script::KeepsRunning,
+        Preset::ReadOnly,
+        "rex_panes_close",
+        json!({ "sessionId": SESSION, "blockId": BLOCK }),
+    )
+    .await
+    else {
+        panic!("a read-only grant must not close a pane");
+    };
+    assert_eq!(error["code"], "PolicyDenied");
+
+    let config = fake_rex(Script::KeepsRunning).await;
+    let client = connect(ExposureMode::CodeMode, config, Preset::ReadOnly).await;
+    let code = format!("return await rex.panes.list({{ sessionId: '{SESSION}' }});");
+    let result = call(&client, "rex_execute", json!({ "code": code })).await;
+    assert_eq!(
+        result.structured_content.unwrap()["value"],
+        json!({ "blocks": [] })
+    );
+    let described = call(
+        &client,
+        "rex_describe",
+        json!({ "name": "rex_blocks_list" }),
+    )
+    .await;
+    let text = &described.content[0].as_text().unwrap().text;
+    let described: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        described["tools"][0]["name"], "rex_sessions_listBlocks",
+        "{described}"
+    );
+    client.cancel().await.unwrap();
 }
 
 #[tokio::test]

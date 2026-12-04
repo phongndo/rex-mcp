@@ -91,12 +91,16 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
                 json!({ "window_id": "window:new", "block_ids": [NEW_BLOCK], "revision": 1 })
             }
             "session.create" => json!({ "session_id": "session:created", "revision": 1 }),
+            "session.list_blocks" => json!({ "blocks": [
+                { "block_id": HERE_BLOCK, "label": "shell", "window_id": "window:1" },
+            ] }),
             "block.method" => match req["payload"]["method"].as_str().unwrap() {
                 "process" => match exit_code {
                     Some(code) => json!({ "last_exit": { "exit_code": code } }),
                     None => json!({ "foreground": "sleep" }),
                 },
                 "format" => json!({ "content": "compiling\ntest result: ok\n\n\n", "total": 28 }),
+                "list_dir" => json!({ "path": "/tmp", "entries": [] }),
                 other => panic!("unexpected block method {other}"),
             },
             other => panic!("unexpected Rex method {other}"),
@@ -618,6 +622,63 @@ async fn a_left_out_session_is_the_named_blocks_or_your_own() {
     let destroy = call(config, Preset::Full, "rex_sessions_destroy", json!({})).await;
     assert_eq!(error_code(&destroy), "RexInvalidInput");
     assert!(requests(&log, "session.destroy").is_empty());
+}
+
+/// The names agents guess first reach the operations they mean, and a file tool reads through
+/// the caller's own pane when it names none.
+#[tokio::test]
+async fn guessed_names_and_a_left_out_pane_still_work() {
+    let (config, log) = fake_rex(Some(0)).await;
+    let listed = ok(&call(config.clone(), Preset::Full, "rex_panes_list", json!({})).await);
+    assert_eq!(listed["blocks"][0]["blockId"], HERE_BLOCK);
+    assert_eq!(
+        requests(&log, "session.list_blocks")[0]["session_id"],
+        SESSION
+    );
+
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_files_listDir",
+        json!({ "path": "/tmp" }),
+    )
+    .await);
+    let listed = requests(&log, "block.method")
+        .into_iter()
+        .find(|p| p["method"] == "list_dir")
+        .unwrap();
+    assert_eq!(
+        (&listed["session_id"], &listed["block_id"]),
+        (&json!(SESSION), &json!(HERE_BLOCK))
+    );
+
+    // Another session's pane is never assumed.
+    let other = call(
+        config.clone(),
+        Preset::Full,
+        "rex_terminals_listDir",
+        json!({ "sessionId": "session:other", "path": "/tmp" }),
+    )
+    .await;
+    assert_eq!(error_code(&other), "RexInvalidInput");
+
+    // An alias is checked as the operation it names: a read-only grant can't close a pane.
+    let closed = call(
+        config,
+        Preset::ReadOnly,
+        "rex_panes_close",
+        json!({ "blockId": HERE_BLOCK }),
+    )
+    .await;
+    assert_eq!(error_code(&closed), "PolicyDenied");
+    assert!(requests(&log, "block.close").is_empty());
+
+    let catalog = rex_mcp_server::build_catalog();
+    let op = catalog
+        .iter()
+        .find(|op| op.name == "terminals_readFile")
+        .unwrap();
+    assert!(!op.requires("blockId") && op.block_default);
 }
 
 /// Found in review: a malformed `sessionId` was replaced by the caller's own session, so a

@@ -56,6 +56,10 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 
 `sessionId` may be left out of most operations. It then defaults to the session of the block the call names by full ID, or else, on the local host, to the caller's own session (`here`). On another host, or outside Rex, pass it. `rex_sessions_destroy` always needs it.
 
+`terminals_readFile` and `terminals_listDir` may leave out `blockId` too: on the local host, in your own session, they read through your own pane.
+
+Operations also answer to the names agents tend to guess: `panes_*` and `tabs_*` for `blocks_*` and `windows_*`, `blocks_list` for `sessions_listBlocks`, `files_readFile` and `files_listDir` for the terminal file tools, and a few more such as `sessions_new` and `terminals_exec`. An alias is checked, logged and approved as the operation it names. Tool lists and `rex_search` show only the operations' own names.
+
 - **Before any check:** rex-mcp resolves the name to a full ID before it checks permissions, so the audit log and any approval request record the ID.
 - **No match:** fails with `RexSessionNotFound` for a session, or `RexNotFound` for a block or window.
 - **Several matches:** fails with `RexInvalidInput`, and the message lists the candidates' IDs.

@@ -62,6 +62,9 @@ pub struct OperationSpec {
     /// Takes a session that the call may leave out: the session of the block the call names,
     /// or the caller's own (`here`) on the local host.
     pub session_default: bool,
+    /// Takes a pane that the call may leave out: the caller's own (`here`), when the call is
+    /// on its session on the local host. A file tool only reads through the pane.
+    pub block_default: bool,
     /// Returns Rex's response, with camelCase copies of its ID fields.
     pub passthrough: bool,
     validate: fn(&Map<String, Value>) -> Result<(), ToolError>,
@@ -72,6 +75,33 @@ pub const SESSION_DEFAULT_NOTE: &str = "Optional: defaults to the session of the
 
 /// Operations whose session must always be named, because it is the thing they act on.
 const SESSION_NAMED: &[&str] = &["sessions_destroy"];
+
+/// The operations whose pane only says which machine and directory a path is on.
+const BLOCK_DEFAULTS: &[&str] = &["terminals_readFile", "terminals_listDir"];
+
+const BLOCK_DEFAULT_NOTE: &str =
+    "Leave it out to use your own pane (`here.blockId`) when you're in this session.";
+
+/// Makes `blockId` optional for the operations in [`BLOCK_DEFAULTS`].
+fn relax_block(name: &str, schema: &mut Value) -> bool {
+    if !BLOCK_DEFAULTS.contains(&name) {
+        return false;
+    }
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.retain(|key| key != "blockId");
+        if required.is_empty() {
+            schema.as_object_mut().map(|o| o.remove("required"));
+        }
+    }
+    let property = &mut schema["properties"]["blockId"];
+    let described = property["description"].as_str().unwrap_or_default();
+    property["description"] = json!(
+        format!("{described} {BLOCK_DEFAULT_NOTE}")
+            .trim()
+            .to_owned()
+    );
+    true
+}
 
 impl OperationSpec {
     pub(crate) fn of<T: RexTool>() -> Self {
@@ -105,6 +135,7 @@ impl OperationSpec {
         }
         let mut input_schema = schema::input_schema::<T::Input>();
         let session_default = relax_session(T::NAME, &mut input_schema);
+        let block_default = relax_block(T::NAME, &mut input_schema);
         OperationSpec {
             name: T::NAME,
             namespace: T::NAME.split('_').next().unwrap_or(T::NAME),
@@ -120,6 +151,7 @@ impl OperationSpec {
             rex_api: T::REX_API,
             structured: T::STRUCTURED,
             session_default,
+            block_default,
             passthrough,
             validate: |args| crate::tools::parse_input::<T>(args).map(drop),
         }
@@ -371,7 +403,10 @@ pub fn search_operations(
         .collect();
 
     let query_words = query.map(split_words).unwrap_or_default();
-    let ns = namespace.map(str::trim).filter(|s| !s.is_empty());
+    let ns = namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::aliases::namespace);
 
     if query_words.is_empty() && ns.is_none() {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -455,6 +490,8 @@ pub fn describe_operation(
     compact: bool,
 ) -> Value {
     let bare = name.strip_prefix("rex_").unwrap_or(name);
+    let aliased = crate::aliases::resolve(bare, |n| ops.iter().any(|o| o.name == n));
+    let bare = aliased.as_deref().unwrap_or(bare);
     let Some(op) = ops.iter().find(|o| o.name == bare) else {
         let near = crate::suggest::similar(
             bare,

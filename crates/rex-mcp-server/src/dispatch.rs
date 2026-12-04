@@ -226,6 +226,8 @@ impl RexDispatcher {
     /// Authorizes and executes a single Rex operation by name (`rex_<op>` or `<op>`).
     pub async fn dispatch(&self, raw_name: &str, args: Value) -> Result<Value, ToolError> {
         let bare = raw_name.strip_prefix("rex_").unwrap_or(raw_name);
+        let aliased = crate::aliases::resolve(bare, |n| self.catalog.iter().any(|o| o.name == n));
+        let bare = aliased.as_deref().unwrap_or(bare);
         let op = self
             .catalog
             .iter()
@@ -289,6 +291,17 @@ impl RexDispatcher {
             Ok(session) => {
                 if let Some(session) = session {
                     obj.insert("sessionId".to_owned(), Value::String(session));
+                }
+                if op.block_default
+                    && host == "local"
+                    && obj.get("blockId").is_none_or(Value::is_null)
+                {
+                    let here = self.resolve_here().await;
+                    if here["sessionId"].is_string()
+                        && obj.get("sessionId") == Some(&here["sessionId"])
+                    {
+                        obj.insert("blockId".to_owned(), here["blockId"].clone());
+                    }
                 }
                 self.resolve_targets(op, host, &mut obj, resolve_timeout)
                     .await
