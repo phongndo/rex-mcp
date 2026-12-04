@@ -138,12 +138,35 @@ pub fn default_socket_path() -> Result<PathBuf, RexError> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| RexError::Configuration("HOME is not set".to_owned()))?;
+    let runtime = env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty());
+    // Agents such as Codex start MCP servers without XDG_RUNTIME_DIR, though Rex, started
+    // with it, listens there. On Linux it is systemd-logind's /run/user/<uid>.
+    if env::consts::OS == "linux"
+        && runtime.is_none()
+        && let Some(socket) = login_socket_path().filter(|socket| socket.exists())
+    {
+        return Ok(socket);
+    }
     Ok(default_socket_path_for(
         env::consts::OS,
         home,
-        env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        runtime.map(PathBuf::from),
         env::var_os("XDG_STATE_HOME").map(PathBuf::from),
     ))
+}
+
+/// Rex's socket in systemd-logind's runtime directory for this user, `/run/user/<uid>`.
+#[cfg(target_os = "linux")]
+fn login_socket_path() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // /proc/self belongs to the user the process runs as.
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    Some(PathBuf::from(format!("/run/user/{uid}/rex/server.sock")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn login_socket_path() -> Option<PathBuf> {
+    None
 }
 
 pub fn default_socket_path_for(
@@ -247,6 +270,22 @@ fn percent_decode(input: &str) -> Result<String, RexError> {
 #[cfg(test)]
 mod tests {
     use super::ambient_value;
+
+    /// When an agent drops XDG_RUNTIME_DIR, Rex's socket is looked for in the runtime
+    /// directory systemd-logind gives the user running rex-mcp.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_login_socket_is_in_this_users_run_directory() {
+        use std::os::unix::fs::MetadataExt;
+        // This test binary was built, and runs, as the current user.
+        let uid = std::fs::metadata(std::env::current_exe().unwrap())
+            .unwrap()
+            .uid();
+        assert_eq!(
+            super::login_socket_path().unwrap(),
+            std::path::PathBuf::from(format!("/run/user/{uid}/rex/server.sock"))
+        );
+    }
 
     #[test]
     fn unexpanded_placeholders_count_as_unset() {

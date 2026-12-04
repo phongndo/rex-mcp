@@ -49,6 +49,7 @@ Rex sets `REX_SESSION`, `REX_BLOCK` and `REX_SERVER` in each terminal. With them
 
 - **Claude Code, Gemini CLI, Pi, Antigravity and Zed** pass their environment to MCP servers, so nothing extra is needed.
 - **Codex, Copilot, fx and Muse** clear it. Cursor and Amp don't document whether they do. For all six, setup passes the three variables through by name, such as `env_vars` for Codex and `${REX_BLOCK:-}` for Copilot, so they always come from the agent's own pane, never the one you ran setup in.
+- **On Linux,** Rex's socket is in `XDG_RUNTIME_DIR`, which these agents drop too. Setup passes it to Codex by name, and otherwise rex-mcp looks in `/run/user/<uid>`.
 - **Apps opened from the Dock** (Claude Desktop, the Cursor and Zed editors, the Codex app) don't run in a Rex pane. rex-mcp still reaches your local Rex server, but it has no current pane.
 
 If an agent passes a placeholder through unexpanded, rex-mcp treats it as unset.
@@ -56,6 +57,7 @@ If an agent passes a placeholder through unexpanded, rex-mcp treats it as unset.
 ## Agent notes
 
 - **OpenCode** runs MCP servers from a shared background service, so rex-mcp sees the pane that started the service, not yours. Run `opencode --standalone` inside Rex panes.
+- **Codex** runs a thread's MCP servers and shell in a background service. A thread resumed in another pane with `codex resume` can still point rex-mcp and `$REX_BLOCK` at the pane it started in. Start a new session there instead, or run `codex --no-daemon`.
 - **Gemini CLI** turns off all MCP servers in folders you haven't trusted. Trust the folder when Gemini asks.
 - **fx** expands `${REX_*}` everywhere except in ACP sessions. There, rex-mcp runs without a current pane.
 - **Antigravity** loads MCP tools on demand through its tool search.

@@ -101,6 +101,9 @@ pub enum InstallMode {
     Tools,
 }
 
+/// The variables Codex passes through to rex-mcp, which it otherwise starts without them.
+const CODEX_ENV_VARS: [&str; 4] = ["REX_BLOCK", "REX_SESSION", "REX_SERVER", "XDG_RUNTIME_DIR"];
+
 /// Where each agent keeps its configuration, resolved from the environment once.
 #[derive(Clone, Debug)]
 pub struct InstallEnv {
@@ -1065,11 +1068,13 @@ fn plan_codex_toml(
     }
     rex["args"] = toml_edit::value(args_arr);
 
-    // Codex strips ambient stdio environment variables down to a small allowlist unless listed here.
+    // Codex strips ambient stdio environment variables down to a small allowlist unless listed
+    // here. Rex's pane variables say where the agent is; on Linux, XDG_RUNTIME_DIR says where
+    // Rex's socket is.
     let mut env_vars = toml_edit::Array::new();
-    env_vars.push("REX_BLOCK");
-    env_vars.push("REX_SESSION");
-    env_vars.push("REX_SERVER");
+    for name in CODEX_ENV_VARS {
+        env_vars.push(name);
+    }
     rex["env_vars"] = toml_edit::value(env_vars);
     rex["tool_timeout_sec"] = toml_edit::value(600_i64);
 
@@ -1092,7 +1097,7 @@ fn plan_codex_toml(
                 let vars = item
                     .as_array_mut()
                     .context("[mcp_servers.rex].env_vars must be an array")?;
-                for name in ["REX_BLOCK", "REX_SESSION", "REX_SERVER"] {
+                for name in CODEX_ENV_VARS {
                     if !vars.iter().any(|value| value.as_str() == Some(name)) {
                         vars.push(name);
                     }
@@ -1290,6 +1295,7 @@ mod tests {
         assert!(rendered.contains("REX_BLOCK"));
         assert!(rendered.contains("REX_SESSION"));
         assert!(rendered.contains("REX_SERVER"));
+        assert!(rendered.contains("XDG_RUNTIME_DIR"));
         assert!(rendered.contains("tool_timeout_sec = 600"));
         assert!(rendered.contains("args = [\"stdio\"]"));
     }
@@ -1417,7 +1423,23 @@ tool_timeout_sec = 17
         let rex = &result["mcp_servers"]["rex"];
         assert_eq!(rex["enabled"].as_bool(), Some(false));
         assert_eq!(rex["disabled_tools"].as_array().unwrap().len(), 1);
-        assert_eq!(rex["env_vars"].as_array().unwrap().len(), 4);
+        // The user's extra name stays, and each one Codex must pass is added once.
+        let vars: Vec<_> = rex["env_vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            vars,
+            [
+                "EXTRA",
+                "REX_BLOCK",
+                "REX_SESSION",
+                "REX_SERVER",
+                "XDG_RUNTIME_DIR"
+            ]
+        );
         assert_eq!(rex["tool_timeout_sec"].as_integer(), Some(17));
     }
 
