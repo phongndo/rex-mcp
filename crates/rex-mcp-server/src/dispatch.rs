@@ -2279,9 +2279,13 @@ impl RexDispatcher {
                 if let Some(focus) = args.focus {
                     payload["focus"] = json!(focus);
                 }
-                let res = client
+                let mut res = client
                     .call("session.new_split", Some(payload), timeout)
                     .await?;
+                // One new pane is `blockId`, as other tools that open one return it.
+                if let Some([block]) = res["block_ids"].as_array().map(Vec::as_slice) {
+                    res["block_id"] = block.clone();
+                }
                 if let (false, Some([block])) =
                     (explicit, res["block_ids"].as_array().map(Vec::as_slice))
                     && let Some(block) = block.as_str()

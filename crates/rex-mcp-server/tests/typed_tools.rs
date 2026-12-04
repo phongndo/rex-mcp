@@ -336,6 +336,29 @@ async fn guessed_names_work_in_both_modes() {
             .any(|t| t["name"] == "rex_terminals_readTail" && t.get("inputSchema").is_some()),
         "{searched}"
     );
+    // Dotted names are how scripts write tools.
+    let dotted = call(
+        &client,
+        "rex_describe",
+        json!({ "paths": ["sessions.view", "rex.terminals.readTail"] }),
+    )
+    .await;
+    let dotted: Value = serde_json::from_str(&dotted.content[0].as_text().unwrap().text).unwrap();
+    let names: Vec<&str> = dotted["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap_or("?"))
+        .collect();
+    assert_eq!(
+        names,
+        ["rex_sessions_view", "rex_terminals_readTail"],
+        "{dotted}"
+    );
+    // `script` is read as rex_execute's `code`.
+    let ran = call(&client, "rex_execute", json!({ "script": "return 6 * 7" })).await;
+    let ran: Value = serde_json::from_str(&ran.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(ran["value"], 42, "{ran}");
     let script = call(&client, "rex_describe", json!({ "code": "return 1" })).await;
     assert_eq!(script.is_error, Some(true));
     let text = &script.content[0].as_text().unwrap().text;
@@ -504,17 +527,29 @@ async fn an_uncaught_tool_failure_fails_the_script_with_its_code_in_the_text() {
 }
 
 /// Found in real use: `rex_describe({ paths })` came back empty instead of failing, so the
-/// agent read it as "no such tools".
+/// agent read it as "no such tools". `paths` is read as `names` now; an argument neither takes
+/// still fails.
 #[tokio::test]
 async fn search_and_describe_reject_arguments_they_do_not_take() {
     let config = fake_rex(Script::KeepsRunning).await;
     let client = connect(ExposureMode::CodeMode, config, Preset::Full).await;
     let text = |result: &CallToolResult| result.content[0].as_text().unwrap().text.clone();
+    let by_path = call(
+        &client,
+        "rex_describe",
+        json!({ "paths": ["rex_terminals_run"] }),
+    )
+    .await;
+    assert!(
+        text(&by_path).contains("\"name\":\"rex_terminals_run\""),
+        "{}",
+        text(&by_path)
+    );
     for (tool, args, want) in [
         (
             "rex_describe",
-            json!({ "paths": ["rex_terminals_run"] }),
-            "unknown field `paths`",
+            json!({ "files": ["rex_terminals_run"] }),
+            "unknown field `files`",
         ),
         ("rex_describe", json!({}), "pass `name` or `names`"),
         (

@@ -483,8 +483,24 @@ async fn a_split_goes_right_unless_told_otherwise() {
     for args in [json!({}), json!({ "placement": "below" })] {
         let mut args = args;
         args["sessionId"] = json!(SESSION);
-        ok(&call(config.clone(), Preset::Full, "rex_blocks_splitBeside", args).await);
+        let split = ok(&call(config.clone(), Preset::Full, "rex_blocks_splitBeside", args).await);
+        // One new pane is also `blockId`.
+        assert_eq!(split["blockId"], NEW_BLOCK, "{split}");
+        assert_eq!(split["blockIds"], json!([NEW_BLOCK]), "{split}");
     }
+    // A missing pane is the problem, not `pattern`, which waitForOutput reads as `match`.
+    let waited = call(
+        config.clone(),
+        Preset::Full,
+        "rex_terminals_waitForOutput",
+        json!({ "sessionId": SESSION, "pattern": "Serving", "timeoutMs": 100 }),
+    )
+    .await;
+    let text = format!("{waited:?}");
+    assert!(
+        text.contains("blockId") && !text.contains("doesn't take `pattern`"),
+        "{text}"
+    );
     let splits = requests(&log, "session.new_split");
     let sides: Vec<_> = splits
         .iter()

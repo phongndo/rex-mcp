@@ -507,7 +507,13 @@ pub fn describe_operation(
     name: &str,
     compact: bool,
 ) -> Value {
-    let bare = name.strip_prefix("rex_").unwrap_or(name);
+    // `rex.blocks.close` and `blocks.close` are how a script writes `rex_blocks_close`.
+    let dotted = name
+        .strip_prefix("tools.")
+        .or_else(|| name.strip_prefix("rex."))
+        .unwrap_or(name)
+        .replace('.', "_");
+    let bare = dotted.strip_prefix("rex_").unwrap_or(&dotted);
     let aliased = crate::aliases::resolve(bare, |n| ops.iter().any(|o| o.name == n));
     let bare = aliased.as_deref().unwrap_or(bare);
     let Some(op) = ops.iter().find(|o| o.name == bare) else {

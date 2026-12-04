@@ -60,10 +60,20 @@ pub fn parse_input<T: RexTool>(args: &Map<String, Value>) -> Result<T::Input, To
     })
 }
 
+/// Argument names an operation's input also reads (`#[serde(alias)]`), by operation.
+const ARGUMENT_ALIASES: &[(&str, &str)] = &[("terminals_waitForOutput", "pattern")];
+
 /// For a call that failed to parse: the keys it passed that the tool doesn't take, which are
 /// usually a guessed name for a missing one (`pattern` for `match`).
 fn unknown_keys_hint<T: RexTool>(args: &Map<String, Value>) -> String {
-    let known = crate::suggest::schema_keys(&crate::schema::input_schema::<T::Input>());
+    let mut known = crate::suggest::schema_keys(&crate::schema::input_schema::<T::Input>());
+    // Other names the input reads, which its schema doesn't list.
+    known.extend(
+        ARGUMENT_ALIASES
+            .iter()
+            .filter(|(tool, _)| *tool == T::NAME)
+            .map(|(_, key)| (*key).to_owned()),
+    );
     if known.is_empty() {
         return String::new();
     }
@@ -1783,7 +1793,7 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     BlocksSplitBeside = "blocks_splitBeside" {
-        "Open a new terminal or block beside an anchor block: on its right, or at `placement` left, above or below. Returns new blockIds.",
+        "Open a new terminal or block beside an anchor block: on its right, or at `placement` left, above or below. Returns the new blockIds, and blockId when it made one pane.",
         scope: RexLayout, mutation: true, destructive: true,
         kind: Composed,
         input: SplitBesideArgs, output: RexResponse,
@@ -2403,7 +2413,12 @@ pub struct SearchArgs {
 #[serde(deny_unknown_fields)]
 pub struct DescribeArgs {
     /// Tool names, with or without the `rex_` prefix.
-    #[serde(default, alias = "tools", deserialize_with = "crate::schema::names")]
+    #[serde(
+        default,
+        alias = "tools",
+        alias = "paths",
+        deserialize_with = "crate::schema::names"
+    )]
     pub names: Option<Vec<String>>,
     /// One tool name.
     pub name: Option<String>,
@@ -2423,6 +2438,7 @@ pub struct DescribeArgs {
 #[serde(rename_all = "camelCase")]
 pub struct ExecuteArgs {
     /// Async JS/TS function body; use top-level await and return.
+    #[serde(alias = "script")]
     pub code: String,
     /// Wall-clock deadline in ms (default 120000).
     #[schemars(range(min = 100, max = 600000))]
