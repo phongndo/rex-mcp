@@ -532,6 +532,7 @@ Use the rex MCP server for Rex work. Start with `rex_search({})`: it lists the t
 
 - Act on the session and pane the user names, and otherwise on `here`. Leave out `sessionId` to act on the session of the pane you name, or on your own. Outside Rex there is no `here`: create a named session with `rex_sessions_create` (it opens with one terminal) and tell the user the session's name.
 - To run a command and get its exit code and output, use `rex_terminals_run`. If it returns `timedOut: true`, the program is still running in the returned `blockId`: wait with `rex_terminals_waitForExit` or tail it with `rex_terminals_follow`.
+- Before you type into a pane you didn't open, check what it runs: `rex_sessions_listBlocks({ details: true })` gives each terminal's `cwd`, `program` and whether it `exited`.
 - To type into a pane that's already open, use `rex_terminals_writeLine` and pass its `markId` as `since` to `rex_terminals_waitForOutput`, so earlier output can't match.
 - To work on another machine, pass `host` on every operation against it, including waits and cleanup. There is no `here` on another host, so pass `sessionId` too.
 - To run or steer another agent, use the agents tools (`rex_agents_start`, `rex_agents_act`, `rex_agents_waitFor`) rather than reading its screen.

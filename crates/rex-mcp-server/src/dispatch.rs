@@ -820,6 +820,18 @@ impl RexDispatcher {
                     .await?;
                 return emit::<t::TunnelsForward>(forward);
             }
+            t::SessionsListBlocks::NAME => {
+                let args = parse_input::<t::SessionsListBlocks>(&obj)?;
+                let session_id = args.session_id.to_string();
+                let payload = json!({ "session_id": session_id });
+                let mut listed = client
+                    .call("session.list_blocks", Some(payload), timeout)
+                    .await?;
+                if args.details == Some(true) {
+                    add_block_details(&client, &session_id, &mut listed, timeout).await;
+                }
+                return Ok(listed);
+            }
             t::TerminalsFollow::NAME => {
                 let args = parse_input::<t::TerminalsFollow>(&obj)?;
                 let followed = client
@@ -2666,6 +2678,70 @@ impl Acted {
             finished,
             cursor: watch.cursor(),
             agent: watch.into_agent(block_id).view(),
+        }
+    }
+}
+
+/// Adds what is in each terminal of a `session.list_blocks` response: its working directory,
+/// the program in its foreground, and whether its program exited, which tell one pane from
+/// another better than a label. A terminal whose details couldn't be read says why instead.
+async fn add_block_details(
+    client: &rex_client::RexHostClient,
+    session_id: &str,
+    listed: &mut Value,
+    timeout: Option<Duration>,
+) {
+    let Some(blocks) = listed.get_mut("blocks").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let terminals: Vec<Option<String>> = blocks
+        .iter()
+        .map(|block| {
+            let terminal = block["creator_name"] == "com.superlogical.terminal"
+                || block["flavor"] == t::TERMINAL_FLAVOR;
+            terminal
+                .then(|| block["block_id"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    let reads = terminals.iter().map(|block| async move {
+        match block {
+            Some(block) => Some(
+                client
+                    .call_block_method(session_id, block, "process", None, timeout)
+                    .await,
+            ),
+            None => None,
+        }
+    });
+    let processes = futures_util::future::join_all(reads).await;
+    for (block, process) in blocks.iter_mut().zip(processes) {
+        let (Some(block), Some(process)) = (block.as_object_mut(), process) else {
+            continue;
+        };
+        let process = match process {
+            Ok(process) => process,
+            Err(error) => {
+                let code = Value::String(ToolError::from(error).code.as_str().to_owned());
+                block.insert("details_error".to_owned(), code);
+                continue;
+            }
+        };
+        let present = |key: &str| process.get(key).filter(|p| p.is_object());
+        let running = present("foreground").or_else(|| present("child"));
+        let field = |name: &str| {
+            running
+                .and_then(|p| p.get(name))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        block.insert("cwd".to_owned(), field("cwd"));
+        block.insert("program".to_owned(), field("name"));
+        let exit = process.pointer("/last_exit/exit_code").cloned();
+        let exited = running.is_none() && exit.is_some();
+        block.insert("exited".to_owned(), Value::Bool(exited));
+        if exited {
+            block.insert("exit_code".to_owned(), exit.unwrap_or(Value::Null));
         }
     }
 }

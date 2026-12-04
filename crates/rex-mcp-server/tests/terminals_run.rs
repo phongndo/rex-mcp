@@ -92,7 +92,10 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
             }
             "session.create" => json!({ "session_id": "session:created", "revision": 1 }),
             "session.list_blocks" => json!({ "blocks": [
-                { "block_id": HERE_BLOCK, "label": "shell", "window_id": "window:1" },
+                { "block_id": HERE_BLOCK, "label": "shell", "window_id": "window:1",
+                  "flavor": "com.superlogical.terminal.shell" },
+                { "block_id": "block:web", "label": "docs", "window_id": "window:1",
+                  "flavor": "com.superlogical.browser" },
             ] }),
             "block.method" => match req["payload"]["method"].as_str().unwrap() {
                 "process" => match exit_code {
@@ -679,6 +682,50 @@ async fn guessed_names_and_a_left_out_pane_still_work() {
         .find(|op| op.name == "terminals_readFile")
         .unwrap();
     assert!(!op.requires("blockId") && op.block_default);
+}
+
+/// `details` says what is in each terminal, so an agent can tell its panes apart before
+/// reusing one, and costs nothing unless asked for.
+#[tokio::test]
+async fn listing_blocks_with_details_says_what_each_terminal_runs() {
+    let (config, log) = fake_rex(Some(3)).await;
+    let plain = ok(&call(
+        config.clone(),
+        Preset::ReadOnly,
+        "rex_sessions_listBlocks",
+        json!({}),
+    )
+    .await);
+    assert!(plain["blocks"][0].get("exited").is_none(), "{plain}");
+    assert!(requests(&log, "block.method").is_empty());
+
+    let detailed = ok(&call(
+        config,
+        Preset::ReadOnly,
+        "rex_sessions_listBlocks",
+        json!({ "details": true }),
+    )
+    .await);
+    let blocks = detailed["blocks"].as_array().unwrap();
+    assert_eq!(
+        (&blocks[0]["exited"], &blocks[0]["exit_code"]),
+        (&json!(true), &json!(3)),
+        "{detailed}"
+    );
+    assert!(blocks[0].get("cwd").is_some() && blocks[0].get("program").is_some());
+    assert_eq!(
+        blocks[0]["blockId"], HERE_BLOCK,
+        "IDs still get their camelCase copies"
+    );
+    assert!(
+        blocks[1].get("exited").is_none(),
+        "not a terminal: {detailed}"
+    );
+    let asked: Vec<_> = requests(&log, "block.method")
+        .into_iter()
+        .map(|p| p["block_id"].clone())
+        .collect();
+    assert_eq!(asked, [json!(HERE_BLOCK)]);
 }
 
 /// Found in review: a malformed `sessionId` was replaced by the caller's own session, so a

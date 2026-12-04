@@ -176,6 +176,8 @@ rex-mcp keeps the last 4096 events for each Rex host once a wait has started.
 - **Layout:** characters are read with a US keyboard layout. To type text exactly, use `terminals_write`.
 - **Validation:** every key is checked before any is sent, so a typo sends nothing.
 
+`sessions_listBlocks` lists a session's panes. With `details: true`, each terminal also says what it runs: its working directory (`cwd`), its foreground `program`, and `exited` with `exit_code` once its program has exited. A terminal whose details couldn't be read has `details_error` instead. Each terminal costs a call to Rex, so the details are only read when asked for. Check them before reusing a pane you didn't open, since a label says nothing about what is running there now.
+
 | Operation | Does |
 |---|---|
 | `layers_create` | Opens a floating pane over a window. `bounds` is `[x, y, w, h]` as fractions of the window. |

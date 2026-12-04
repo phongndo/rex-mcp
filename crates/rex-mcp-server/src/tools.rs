@@ -191,6 +191,19 @@ pub struct SessionArgs {
     pub options: CallOptions,
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListBlocksArgs {
+    /// Rex session: its ID (session:<uuid>), its label, or the end of its ID.
+    pub session_id: Id,
+    /// Also say what is in each terminal: its working directory (`cwd`), the program in its
+    /// foreground (`program`), and whether its program has exited (`exited`, `exit_code`).
+    /// Check them before reusing a pane. Each terminal costs a call to Rex.
+    pub details: Option<bool>,
+    #[serde(flatten)]
+    pub options: CallOptions,
+}
+
 /// A terminal or other block inside a session.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1802,10 +1815,10 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     SessionsListBlocks = "sessions_listBlocks" {
-        "List every block in a session, including detached blocks.",
+        "List every block (pane) in a session, including detached blocks, which have no `window_id`. With `details`, each terminal also says its working directory, its foreground program and whether that has exited: check them before reusing a pane.",
         scope: RexRead, mutation: false, destructive: false,
         kind: ControlMethod("session.list_blocks"),
-        input: SessionArgs, output: RexResponse,
+        input: ListBlocksArgs, output: RexResponse,
         errors: [], rex_api: true, structured: false,
     }
     // --- Floating layers ---
