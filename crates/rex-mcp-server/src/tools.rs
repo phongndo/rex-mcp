@@ -666,7 +666,8 @@ pub struct CreateSessionArgs {
     /// How the first terminal starts, unless `initialWindows` is given.
     #[serde(flatten)]
     pub terminal: TerminalOptions,
-    /// Rex wire windows to create, each with a layout.
+    /// Rex wire windows to create, each with a layout. Defaults to one terminal window; pass
+    /// `[]` for a session with no windows.
     pub initial_windows: Option<Vec<Value>>,
     #[serde(flatten)]
     pub options: CallOptions,
@@ -1771,7 +1772,7 @@ tools! {
         errors: [], rex_api: true, structured: false,
     }
     SessionsCreate = "sessions_create" {
-        "Create a new Rex session (workspace), optionally with initial windows and layouts.",
+        "Create a new Rex session (workspace) with one terminal window, or with the windows `initialWindows` lists (`[]` for none).",
         scope: RexSessionAdmin, mutation: true, destructive: true,
         kind: Composed,
         input: CreateSessionArgs, output: RexResponse,

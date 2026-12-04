@@ -17,6 +17,8 @@ use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::{Message, handshake::server::Response};
 
 const SESSION: &str = "session:test";
+/// A session with no window, which Rex refuses to split.
+const EMPTY_SESSION: &str = "session:empty";
 const NEW_BLOCK: &str = "block:new";
 const HERE_BLOCK: &str = "block:here";
 
@@ -61,6 +63,16 @@ async fn serve(socket: tokio::net::TcpStream, exit_code: Option<i64>, log: Log) 
         let req: Value = serde_json::from_str(&text).unwrap();
         log.lock().unwrap().push(req.clone());
         let method = req["method"].as_str().unwrap();
+        if method == "session.new_split" && req["payload"]["session_id"] == EMPTY_SESSION {
+            let error =
+                json!({ "code": "conflict", "status": 409, "message": "session has no windows" });
+            ws.send(Message::text(
+                json!({"type":"response","id":req["id"],"error":error}).to_string(),
+            ))
+            .await
+            .unwrap();
+            continue;
+        }
         let payload = match method {
             "session.attach" | "block.close" | "hosts.put" | "hosts.remove" | "block.event" => {
                 json!({})
@@ -469,4 +481,53 @@ async fn a_confined_grant_cannot_change_the_host_list() {
         assert_eq!(error_code(&result), "PolicyDenied", "{tool}");
     }
     assert!(requests(&log, "hosts.put").is_empty() && requests(&log, "hosts.remove").is_empty());
+}
+
+/// Found in real use: a session made with only a label had no window, so `terminals_run` in it
+/// failed. New sessions now start with a terminal, and a run in a windowless one opens a window.
+#[tokio::test]
+async fn new_sessions_have_a_terminal_and_a_windowless_one_still_runs() {
+    let (config, log) = fake_rex(Some(0)).await;
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_sessions_create",
+        json!({ "label": "work" }),
+    )
+    .await);
+    ok(&call(
+        config.clone(),
+        Preset::Full,
+        "rex_sessions_create",
+        json!({ "label": "bare", "initialWindows": [] }),
+    )
+    .await);
+    let created = requests(&log, "session.create");
+    assert_eq!(
+        created[0]["initial_windows"],
+        json!([{ "layout": { "block": { "flavor": "com.superlogical.terminal.shell" } } }])
+    );
+    assert_eq!(
+        created[1]["initial_windows"],
+        json!([]),
+        "`[]` still means none"
+    );
+
+    let run = ok(&call(
+        config,
+        Preset::Full,
+        "rex_terminals_run",
+        json!({ "sessionId": EMPTY_SESSION, "script": "true", "timeoutMs": 5000 }),
+    )
+    .await);
+    assert_eq!(run["exitCode"], 0);
+    assert_eq!(
+        requests(&log, "session.new_split").len(),
+        1,
+        "tried a split first"
+    );
+    assert_eq!(
+        requests(&log, "session.new_window")[0]["session_id"],
+        EMPTY_SESSION
+    );
 }

@@ -1180,9 +1180,20 @@ impl RexDispatcher {
             if let Some(ratio) = args.ratio {
                 payload["ratio"] = json!(if side == "after" { 1.0 - ratio } else { ratio });
             }
-            client
+            match client
                 .call("session.new_split", Some(payload), timeout)
-                .await?
+                .await
+            {
+                // A session with no window has nothing to split: the pane opens a window.
+                Err(rex_client::RexError::Conflict(message)) if message.contains("no windows") => {
+                    let payload =
+                        json!({ "session_id": session_id, "layout": layout, "focus": focus });
+                    client
+                        .call("session.new_window", Some(payload), timeout)
+                        .await?
+                }
+                created => created?,
+            }
         };
         let block_id = created["block_ids"][0]
             .as_str()
@@ -1826,7 +1837,9 @@ impl RexDispatcher {
                 let mut skip = vec!["host", "requestTimeoutMs"];
                 skip.extend(TERMINAL_OPTION_KEYS);
                 let mut payload = to_snake_payload(obj, &skip);
-                if !args.terminal.is_empty() && !payload.contains_key("initial_windows") {
+                // Like `rex new`, a session starts with one terminal unless `initialWindows`
+                // says otherwise (`[]` for none), so panes can be opened in it straight away.
+                if !payload.contains_key("initial_windows") {
                     payload.insert(
                         "initial_windows".to_owned(),
                         json!([{ "layout": args.terminal.layout(None) }]),
