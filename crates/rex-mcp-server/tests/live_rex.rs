@@ -21,6 +21,27 @@ struct Live {
     /// A sandboxed grant that may ask for approval, backed by `store`.
     asking: RexDispatcher,
     store: rex_auth::AuthStore,
+    pool: Arc<RexRuntimePool>,
+    catalog: Arc<Vec<rex_mcp_server::OperationSpec>>,
+    policy: PolicyEngine,
+}
+
+impl Live {
+    /// A full grant whose own pane (`here`) is `block` in `session`.
+    fn at(&self, session: &str, block: &str) -> RexDispatcher {
+        RexDispatcher::new(
+            self.pool.clone(),
+            self.catalog.clone(),
+            self.policy.clone(),
+            Principal::local_stdio(Preset::Full),
+            AmbientContext {
+                session_id: Some(session.to_owned()),
+                block_id: Some(block.to_owned()),
+                ..AmbientContext::default()
+            },
+            WebhookBroker::default(),
+        )
+    }
 }
 
 fn live() -> Option<Live> {
@@ -54,6 +75,9 @@ fn live() -> Option<Live> {
         sandboxed: make(sandboxed),
         asking: make(asking).with_approvals(Some(store.clone())),
         store,
+        pool,
+        catalog,
+        policy,
     })
 }
 
@@ -1066,6 +1090,128 @@ async fn a_plain_terminal_exiting_is_not_an_agent_exiting() {
         assert_eq!(ran.expect("run")["exitCode"], 0);
         let waited = waited.expect("wait");
         assert_eq!(waited["timedOut"], true, "{waited}");
+    })
+    .await;
+}
+
+/// Each fix from the 12-03 usage report, against a real Rex. The scratch session's terminal is
+/// the caller's own pane (`here`).
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn fixes_from_real_use_hold_against_rex() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, block| async move {
+        let me = live.at(&session, &block);
+
+        // A session made with a label alone has a terminal, IDs come back in camelCase too,
+        // and a run in a windowless session opens a window for itself.
+        let label = format!("rex-mcp-live-{}", uuid::Uuid::new_v4().simple());
+        let plain = me
+            .dispatch("sessions_create", json!({ "label": label }))
+            .await
+            .unwrap();
+        let bare = me
+            .dispatch(
+                "sessions_create",
+                json!({ "label": format!("{label}-bare"), "initialWindows": [] }),
+            )
+            .await
+            .unwrap();
+        // Clean up by Rex's own field, so a missing copy fails the test without leaking.
+        let scratch = [plain["session_id"].clone(), bare["session_id"].clone()];
+        let checks = async {
+            assert_eq!(plain["sessionId"], plain["session_id"], "{plain}");
+            assert!(
+                plain.pointer("/initial_windows/0/blockIds/0").is_some(),
+                "{plain}"
+            );
+            let run = me
+                .dispatch(
+                    "terminals_run",
+                    json!({ "sessionId": bare["session_id"], "script": "echo ran-alone", "timeoutMs": 20000 }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run["exitCode"], 0, "{run}");
+            assert!(run["output"].as_str().unwrap().contains("ran-alone"), "{run}");
+        };
+        let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(checks)).await;
+        for id in scratch.iter().filter(|id| id.is_string()) {
+            let _ = live
+                .full
+                .dispatch("sessions_destroy", json!({ "sessionId": id }))
+                .await;
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+
+        // Leaving out sessionId acts on your own session, or on the named block's.
+        let run = me
+            .dispatch("terminals_run", json!({ "script": "echo from-here", "timeoutMs": 20000 }))
+            .await
+            .unwrap();
+        assert!(run["output"].as_str().unwrap().contains("from-here"), "{run}");
+        live.full
+            .dispatch("terminals_readTail", json!({ "blockId": block }))
+            .await
+            .expect("a full block ID names its session");
+        let destroy = me.dispatch("sessions_destroy", json!({})).await.unwrap_err();
+        assert!(destroy.is(rex_mcp_server::ErrorCode::RexInvalidInput), "{destroy}");
+
+        // Several file reads at once all finish.
+        let reads = futures_util::future::join_all((0..4).map(|_| {
+            me.dispatch(
+                "terminals_readFile",
+                json!({ "blockId": block, "path": "hello.txt" }),
+            )
+        }))
+        .await;
+        for read in reads {
+            assert_eq!(read.unwrap()["content"], "hello from rex-mcp\n");
+        }
+
+        // Data operations on one pane at once share its data connection (fixed in 0.2.1).
+        let mark = me
+            .dispatch("terminals_writeLine", json!({ "blockId": block, "text": "echo concurrent-ok" }))
+            .await
+            .unwrap();
+        let (matched, followed, tail) = tokio::join!(
+            me.dispatch(
+                "terminals_waitForOutput",
+                json!({ "blockId": block, "since": mark["markId"],
+                        "match": { "type": "substring", "value": "concurrent-ok" }, "timeoutMs": 10000 }),
+            ),
+            me.dispatch("terminals_follow", json!({ "blockId": block, "timeoutMs": 2000 })),
+            me.dispatch("terminals_readTail", json!({ "blockId": block })),
+        );
+        assert_eq!(matched.unwrap()["timedOut"], false);
+        followed.unwrap();
+        tail.unwrap();
+
+        // Labels, resizing and closing take the documented arguments (fixed in 0.2.1).
+        let split = me
+            .dispatch("blocks_splitBeside", json!({ "anchorId": block, "placement": "right" }))
+            .await
+            .unwrap();
+        let pane = split["blockIds"][0].as_str().unwrap().to_owned();
+        let view = me.dispatch("sessions_view", json!({})).await.unwrap();
+        let window = view["windows"][0]["windowId"].clone();
+        me.dispatch("windows_setLabel", json!({ "windowId": window, "label": "live-window" }))
+            .await
+            .unwrap();
+        me.dispatch("blocks_setLabel", json!({ "blockId": pane, "label": "live-pane" }))
+            .await
+            .unwrap();
+        me.dispatch(
+            "blocks_resize",
+            json!({ "direction": "horizontal", "beforeBlockId": block, "afterBlockId": pane, "ratio": 0.6 }),
+        )
+        .await
+        .unwrap();
+        me.dispatch("blocks_close", json!({ "blockId": "live-pane" }))
+            .await
+            .unwrap();
     })
     .await;
 }
