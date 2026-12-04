@@ -2298,6 +2298,7 @@ tools! {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchArgs {
     /// Keywords matching tool names or descriptions.
     pub query: Option<String>,
@@ -2309,6 +2310,7 @@ pub struct SearchArgs {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DescribeArgs {
     /// Tool names, with or without the `rex_` prefix.
     pub names: Option<Vec<String>>,

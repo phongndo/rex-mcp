@@ -396,3 +396,42 @@ async fn an_uncaught_tool_failure_fails_the_script_with_its_code_in_the_text() {
     assert_eq!(error["causeCode"], "PolicyDenied");
     client.cancel().await.unwrap();
 }
+
+/// Found in real use: `rex_describe({ paths })` came back empty instead of failing, so the
+/// agent read it as "no such tools".
+#[tokio::test]
+async fn search_and_describe_reject_arguments_they_do_not_take() {
+    let config = fake_rex(Script::KeepsRunning).await;
+    let client = connect(ExposureMode::CodeMode, config, Preset::Full).await;
+    let text = |result: &CallToolResult| result.content[0].as_text().unwrap().text.clone();
+    for (tool, args, want) in [
+        (
+            "rex_describe",
+            json!({ "paths": ["rex_terminals_run"] }),
+            "unknown field `paths`",
+        ),
+        ("rex_describe", json!({}), "pass `name` or `names`"),
+        (
+            "rex_search",
+            json!({ "q": "terminals" }),
+            "unknown field `q`",
+        ),
+    ] {
+        let result = call(&client, tool, args).await;
+        assert_eq!(result.is_error, Some(true), "{tool}: {}", text(&result));
+        assert!(text(&result).contains(want), "{tool}: {}", text(&result));
+    }
+    let found = call(&client, "rex_search", json!({})).await;
+    assert!(
+        text(&found).contains(env!("CARGO_PKG_VERSION")),
+        "{}",
+        text(&found)
+    );
+    let described = call(
+        &client,
+        "rex_describe",
+        json!({ "name": "rex_terminals_run" }),
+    )
+    .await;
+    assert_ne!(described.is_error, Some(true), "{}", text(&described));
+}

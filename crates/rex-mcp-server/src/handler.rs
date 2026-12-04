@@ -217,6 +217,11 @@ impl RexMcpHandler {
                     .names
                     .or(args.name.map(|n| vec![n]))
                     .unwrap_or_default();
+                if names.is_empty() {
+                    return Err(ToolError::invalid_input(
+                        "rex_describe: pass `name` or `names`, such as { names: [\"rex_terminals_run\"] }; rex_search lists the tools",
+                    ));
+                }
                 let descriptions: Vec<Value> = names
                     .iter()
                     .map(|n| dispatcher.run_describe_compact(n))

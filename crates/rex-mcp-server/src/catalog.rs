@@ -384,6 +384,7 @@ pub fn search_operations(
             .collect();
         return json!({
             "instructions": REX_INSTRUCTIONS,
+            "server": { "name": "rex-mcp", "version": env!("CARGO_PKG_VERSION") },
             "here": here,
             "grant": {
                 "principal": principal.label,
