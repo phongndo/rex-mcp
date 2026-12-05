@@ -1897,10 +1897,28 @@ impl RexDispatcher {
         args: t::AgentsWaitForArgs,
         timeout: Option<Duration>,
     ) -> Result<t::AgentWait, ToolError> {
-        if args.session_id.is_none() && args.block_ids.is_some() {
-            return Err(ToolError::invalid_input(
-                "rex_agents_waitFor: `blockIds` needs `sessionId`",
-            ));
+        let mut args = args;
+        // Blocks without a session: the session of the first one named by full ID, as other
+        // tools take it, or the caller's own on the local host.
+        if args.session_id.is_none()
+            && let Some(ids) = &args.block_ids
+        {
+            let first = ids
+                .iter()
+                .map(|id| id.trim())
+                .find(|id| id.starts_with("block:"))
+                .or_else(|| ids.first().map(|id| id.trim()))
+                .unwrap_or_default();
+            let named = Map::from_iter([("blockId".to_owned(), Value::from(first))]);
+            match self.default_session(host, &named, timeout).await? {
+                Some(session) => args.session_id = Some(session),
+                None => {
+                    return Err(ToolError::invalid_input(
+                        "rex_agents_waitFor: pass `sessionId` with `blockIds` on another host, \
+                         where there is no `here` to take it from",
+                    ));
+                }
+            }
         }
         let listed = match &args.session_id {
             Some(session) => vec![session.clone()],

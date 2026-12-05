@@ -127,10 +127,20 @@ async fn fake_rex() -> (RexConfig, Fake) {
                             { "session_id": S1, "label": "one" }, { "session_id": S2, "label": "two" } ] }),
                         "target.resolve" => {
                             let q = p["queries"][0].as_str().unwrap().to_owned();
-                            let hit = q.strip_prefix("worker-").map(|x| format!("block:{x}"));
+                            let hit = q
+                                .strip_prefix("worker-")
+                                .map(|x| format!("block:{x}"))
+                                .or_else(|| {
+                                    ["block:a", "block:b", "block:c", "block:d"]
+                                        .contains(&q.as_str())
+                                        .then(|| q.clone())
+                                });
                             match hit {
-                                Some(id) => json!({ "results": [{ "query": q, "status": "resolved",
-                                    "target": { "kind": "block", "block_id": id } }] }),
+                                Some(id) => {
+                                    let session = if matches!(id.as_str(), "block:c" | "block:d") { S2 } else { S1 };
+                                    json!({ "results": [{ "query": q, "status": "resolved",
+                                        "target": { "kind": "block", "block_id": id, "session_id": session } }] })
+                                }
                                 None => json!({ "results": [{ "query": q, "status": "not_found" }] }),
                             }
                         }
@@ -272,6 +282,21 @@ async fn a_closed_pane_is_exited() {
     .await;
     assert_eq!(ids(&got), ["block:a"], "{got}");
     assert_eq!(got["agents"][0]["state"], "exited");
+}
+
+#[tokio::test]
+async fn blocks_named_without_a_session_are_watched_in_their_own() {
+    let (config, fake) = fake_rex().await;
+    fake.set("block:c", rec("done"));
+    let disp = dispatcher(config);
+    let got = disp
+        .dispatch(
+            "agents_waitFor",
+            json!({ "blockIds": ["block:c"], "states": ["done"], "timeoutMs": 1000 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["block:c"], "{got}");
 }
 
 #[tokio::test]
