@@ -423,6 +423,25 @@ def print_summary(summary, results):
         for task, t in s["tasks"].items():
             print(("  " + task).ljust(22) + "".join(str(t[c]).rjust(10) for c in cols))
         print(f"  codes: {s['codes']}  undeclared: {s['undeclared']}  rex CLI runs: {s['rex_cli_runs']}")
+    arms = list(summary)
+    if len(arms) >= 2:
+        # Runs of the same task and index are paired: the difference cancels the task mix.
+        by_key = {}
+        for r in results:
+            by_key.setdefault((r["task"], r["index"]), {})[r["arm"]] = r
+        base = arms[0]
+        for arm in arms[1:]:
+            pairs = [v for v in by_key.values() if base in v and arm in v]
+            if len(pairs) < 2:
+                continue
+            print(f"\n{arm} vs {base}, {len(pairs)} paired runs:")
+            for key, label in (("input_tokens", "input tokens"), ("peak_context", "peak context"),
+                               ("requests", "requests"), ("failures", "failed calls"), ("calls", "calls")):
+                diffs = [p[arm].get(key, 0) - p[base].get(key, 0) for p in pairs]
+                mean_base = statistics.mean(p[base].get(key, 0) for p in pairs) or 1
+                se = statistics.stdev(diffs) / len(diffs) ** 0.5
+                print(f"  {label:13} {statistics.mean(diffs):+10.1f} ± {se:8.1f} (SE)"
+                      f"  {100 * statistics.mean(diffs) / mean_base:+6.1f}%")
     groups = collections.Counter()
     for r in results:
         for f in r.get("failed", []):
