@@ -235,7 +235,8 @@ impl RexDispatcher {
         if let Some([block]) = res["block_ids"].as_array().map(Vec::as_slice)
             && let Some(block) = block.as_str()
         {
-            self.launched.record(&self.principal.id, host, block, terminal);
+            self.launched
+                .record(&self.principal.id, host, block, terminal);
         }
     }
 
@@ -878,7 +879,9 @@ impl RexDispatcher {
                 if args.details == Some(true) {
                     add_block_details(&client, &session_id, &mut listed, timeout).await;
                     for block in listed["blocks"].as_array().into_iter().flatten() {
-                        if let (Some(id), Some(cwd)) = (block["block_id"].as_str(), block["cwd"].as_str()) {
+                        if let (Some(id), Some(cwd)) =
+                            (block["block_id"].as_str(), block["cwd"].as_str())
+                        {
                             self.launched.saw_cwd(&self.principal.id, host, id, cwd);
                         }
                     }

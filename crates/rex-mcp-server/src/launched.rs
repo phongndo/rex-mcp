@@ -115,11 +115,20 @@ mod tests {
         };
         assert_eq!(launched.cwd("me", "local", "block:1"), None);
         launched.record("me", "local", "block:1", &server);
-        assert_eq!(launched.cwd("me", "local", "block:1").as_deref(), Some("/srv"));
+        assert_eq!(
+            launched.cwd("me", "local", "block:1").as_deref(),
+            Some("/srv")
+        );
         launched.saw_cwd("me", "local", "block:1", "/srv/app");
-        assert_eq!(launched.cwd("me", "local", "block:1").as_deref(), Some("/srv/app"));
+        assert_eq!(
+            launched.cwd("me", "local", "block:1").as_deref(),
+            Some("/srv/app")
+        );
         launched.saw_cwd("me", "local", "block:2", "/home");
-        assert_eq!(launched.cwd("me", "local", "block:2").as_deref(), Some("/home"));
+        assert_eq!(
+            launched.cwd("me", "local", "block:2").as_deref(),
+            Some("/home")
+        );
         assert_eq!(launched.cwd("you", "local", "block:2"), None);
         launched.forget("me", "local", "block:2");
         assert_eq!(launched.cwd("me", "local", "block:2"), None);

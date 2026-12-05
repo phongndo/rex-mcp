@@ -75,11 +75,13 @@ impl Span {
             }
             Err(error) => {
                 self.fields.insert("ok".into(), json!(false));
-                self.fields.insert("code".into(), json!(error.code.as_str()));
+                self.fields
+                    .insert("code".into(), json!(error.code.as_str()));
                 let message = error.to_string();
                 let message: String = message.chars().take(400).collect();
                 self.fields.insert("message".into(), json!(message));
-                self.fields.insert("resultBytes".into(), json!(error.to_string().len()));
+                self.fields
+                    .insert("resultBytes".into(), json!(error.to_string().len()));
             }
         }
         if let Some(file) = sink()

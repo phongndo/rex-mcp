@@ -539,7 +539,10 @@ mod tests {
         .into();
         assert_eq!(err.code, ErrorCode::RexProgramNotFound);
         assert_eq!(err.details["program"], "/usr/bin/python3");
-        assert!(err.to_string().starts_with("RexProgramNotFound: `/usr/bin/python3` does not exist"));
+        assert!(
+            err.to_string()
+                .starts_with("RexProgramNotFound: `/usr/bin/python3` does not exist")
+        );
         let bare: ToolError = RexError::BadRequest(
             "creating \"com.superlogical.terminal.shell\": executable \"nope\" not found in PATH \
              \"/usr/bin:/bin\""

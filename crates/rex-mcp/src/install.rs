@@ -291,8 +291,9 @@ impl InstallEnv {
             .and_then(|m| m.as_array())
             .cloned()
             .unwrap_or_default();
-        let code_mode_only =
-            |m: &serde_json::Value| m.get("tool_mode").and_then(|t| t.as_str()) == Some("code_mode_only");
+        let code_mode_only = |m: &serde_json::Value| {
+            m.get("tool_mode").and_then(|t| t.as_str()) == Some("code_mode_only")
+        };
         let configured = config
             .as_ref()
             .and_then(|doc| doc.get("model"))
