@@ -11,21 +11,41 @@ use crate::tools::RexTool;
 
 pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 
-pub const REX_INSTRUCTIONS: &str = r#"Rex MCP controls Rex sessions (workspaces), windows (tabs), blocks (panes/terminals), layers (floating panes), clients, and events across local and remote Rex hosts. Use these tools for Rex work rather than the `rex` command-line tool, which is a fallback for what they don't cover.
+/// What every agent is told, in both modes.
+macro_rules! common_instructions {
+    () => {
+        r#"Rex MCP drives Rex, a terminal multiplexer, on this machine and on other Rex hosts. Use it rather than the `rex` CLI.
 
-Names: tools use Rex's words, as rex_<namespace>_<operation>, where the namespace is what the tool acts on. A session is a workspace, a window is a tab, a block is a pane, a terminal is a block that runs a shell or a program, a layer is a floating pane, and the name any of them shows is its label. So panes are arranged with rex_blocks_* (splitBeside, close, move, zoom, setLabel) and tabs with rex_windows_* (create, close, focus, setLabel); what runs in a terminal goes through rex_terminals_* (run, writeLine, readTail, sendKeys), and so do the files on its machine (readFile, listDir); what a session holds comes from rex_sessions_*: view lists its tabs and their panes, listBlocks its panes. Operations are camelCase. Don't guess a name: rex_search lists the tools you may use.
+Rex's words: a session is a workspace, a window is a tab, a block is a pane, a terminal is a block that runs a shell or a program, a layer is a floating pane, and a label is the name any of them shows (renaming is setLabel). Tools are rex_<namespace>_<operation>: panes are rex_blocks_* (splitBeside, close, zoom, move, setLabel), tabs rex_windows_* (create, close, setLabel), what runs in a pane and the files on its machine rex_terminals_* (run, writeLine, sendKeys, readTail, waitForOutput, readFile, listDir), and what a session holds rex_sessions_view (tabs and panes) and rex_sessions_listBlocks (with details: true, what each pane runs). rex_search lists the tools you may use.
 
-Workflow:
-1. Call rex_search({}) first to get `here` ({ sessionId, blockId }) and available namespaces/tools allowed by your grant.
-2. In Code Mode, rex_execute runs an async script where each tool is a function on `tools`, `here` is your location and `sleep(ms)` pauses, for example: `const r = await tools.rex_terminals_run({ script: "cargo test", timeoutMs: 600000 }); return { exitCode: r.exitCode, tail: r.output.slice(-2000) };`. Combine search, split, writeLine, waitForOutput, and readTail in one script, returning only the summary you need.
-3. sessionId, blockId, anchorId and windowId take a full ID, a label, or the end of an ID (a window also takes its position, such as 2); blocks and windows are looked up in the call's session. rex_sessions_listBlocks with details: true says what each terminal runs (cwd, program, exited): check it before reusing a pane you didn't open. Leave out sessionId to act on the session of the block you name, or on your own (`here`) on the local host; on another host, pass it.
-4. Pass `host` (e.g. "z" or a server URL) on any operation to target another Rex host when your grant allows it; omit `host` for the local Rex server.
-5. To run a command and get its exit code and output, call rex_terminals_run: one call opens a pane, waits for the exit, reads the output and closes the pane. To press keys such as ctrl+c, up or enter, call rex_terminals_sendKeys. For an interactive program or a terminal that's already open: rex_terminals_writeLine records a mark before typing and returns { markId }; pass { since: markId } to rex_terminals_waitForOutput so old scrollback and the typed command never false-match.
-6. Waits (waitForOutput, waitForQuiet, waitForExit, events_waitFor) require timeoutMs and resolve to { timedOut: true } or { timedOut: false, match | quiet | exit | event }.
-7. Failures carry a stable error code. In Code Mode they throw a RexToolError: switch on `e.code` (also `e._tag`), e.g. RexSessionNotFound, RexTerminalExited, RexConnectionLost, PolicyDenied; `e.message` starts with "<code>: ". In tools mode the error text starts with the same prefix. rex_describe lists each tool's outputSchema and error codes.
-8. ApprovalRequired: {approvalId, ...} means your grant may ask the user. Tell the user the approvalId, then call rex_approvals_wait({ approvalId, timeoutMs }); it runs the original call once if approved. Never retry the original call.
-9. rex_terminals_follow tails output incrementally (pass back its cursor); rex_tunnels_fetch sends HTTP to a port on the Rex machine, e.g. a dev server started in a terminal.
-10. Agents such as Claude Code report their status to Rex (working, blocked, done, idle). To run and steer them, use the agents tools rather than reading the screen: rex_agents_start opens one; rex_agents_act sends a prompt (paste) or a named action (approve, deny, interrupt, trust) and confirms the status changed, and with `finish` waits for the turn to end; rex_agents_waitFor returns the first agents to reach states such as blocked or done, with a cursor to pass back as `after`; read its reply with rex_terminals_readTail and `trim: true`."#;
+- rex_search({}) returns `here`, your own session and pane. Leave out sessionId to act in your own session. IDs also take a label or the end of an ID.
+- rex_terminals_run runs a command in a new pane, waits for it to exit and returns its exit code and output.
+- For a program that keeps running or asks for input, rex_terminals_writeLine returns a markId: pass it as `since` to rex_terminals_waitForOutput so only new output matches. Waits take timeoutMs and return { timedOut: true } rather than failing.
+- rex_terminals_sendKeys presses keys such as ctrl+c. rex_tunnels_fetch sends HTTP to a port on the Rex machine.
+- Errors start with a stable code, such as RexSessionNotFound. ApprovalRequired: give the user its approvalId and call rex_approvals_wait; never retry the call.
+- Pass `host` to work on another Rex host. To run another agent, such as Claude Code or Codex, use rex_agents_start, rex_agents_act and rex_agents_waitFor rather than reading its screen."#
+    };
+}
+
+/// The instructions in Code Mode, where the operations are functions inside `rex_execute`.
+pub const REX_INSTRUCTIONS: &str = concat!(
+    common_instructions!(),
+    r#"
+
+Code Mode: rex_search, rex_describe and rex_execute are the only tools. Call every other operation inside a rex_execute script, as `await tools.rex_terminals_run({ script: "cargo test", timeoutMs: 600000 })`; one script can make several calls and return just what you need. `here` is your location and `sleep(ms)` pauses. A failed call throws a RexToolError with `e.code`. rex_describe gives a tool's schema."#
+);
+
+/// The instructions in tools mode, where every operation is its own tool.
+pub const TOOLS_INSTRUCTIONS: &str = common_instructions!();
+
+/// The instructions for a server in Code Mode or in tools mode.
+pub fn instructions(code_mode: bool) -> &'static str {
+    if code_mode {
+        REX_INSTRUCTIONS
+    } else {
+        TOOLS_INSTRUCTIONS
+    }
+}
 
 /// What an unknown tool name is told: the short form of the instructions' "Names".
 pub(crate) const NAMING_HINT: &str = "Tools use Rex's words: a pane is a block (rex_blocks_*), a \

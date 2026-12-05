@@ -15,7 +15,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
-use crate::catalog::{OperationSpec, REX_INSTRUCTIONS, build_catalog};
+use crate::catalog::{OperationSpec, build_catalog};
 use crate::dispatch::RexDispatcher;
 use crate::error::{ErrorCode, ToolError, error_schema};
 use crate::schema;
@@ -159,7 +159,9 @@ impl RexMcpHandler {
 impl ServerHandler for RexMcpHandler {
     fn get_info(&self) -> ServerConfig {
         let mut cfg = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(REX_INSTRUCTIONS);
+            .with_instructions(crate::catalog::instructions(
+                self.mode == ExposureMode::CodeMode,
+            ));
         cfg.server_info = Implementation::new("rex-mcp", env!("CARGO_PKG_VERSION"));
         cfg
     }
@@ -237,7 +239,15 @@ impl RexMcpHandler {
     ) -> Result<Value, ToolError> {
         let invalid = |e: serde_json::Error| ToolError::invalid_input(format!("{name}: {e}"));
         match name {
-            "rex_search" => dispatcher.run_search(args).await,
+            "rex_search" => {
+                let mut found = dispatcher.run_search(args).await?;
+                if let Some(text) = found.get_mut("instructions") {
+                    *text = json!(crate::catalog::instructions(
+                        self.mode == ExposureMode::CodeMode
+                    ));
+                }
+                Ok(found)
+            }
             "rex_describe" if self.mode == ExposureMode::CodeMode => {
                 let args: DescribeArgs = serde_json::from_value(args).map_err(invalid)?;
                 let mut names = args
