@@ -263,22 +263,47 @@ impl InstallEnv {
         })
     }
 
-    /// Whether Codex has its experimental Code Mode turned on.
+    /// Whether Codex runs MCP tools from its own Code Mode: its `code_mode` feature is on, or
+    /// its models run in Code Mode only (`tool_mode` in Codex's model list), as every model
+    /// Codex lists does today. Before Codex has fetched that list, today's models are assumed.
     fn codex_code_mode(&self) -> bool {
-        let Ok(text) = fs::read_to_string(self.codex_dir.join("config.toml")) else {
-            return false;
+        let config = fs::read_to_string(self.codex_dir.join("config.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
+        let feature = config
+            .as_ref()
+            .and_then(|doc| doc.get("features"))
+            .and_then(|f| f.get("code_mode"));
+        if let Some(feature) = feature
+            && (feature.as_bool() == Some(true)
+                || feature.get("enabled").and_then(|e| e.as_bool()) == Some(true))
+        {
+            return true;
+        }
+        let Ok(text) = fs::read_to_string(self.codex_dir.join("models_cache.json")) else {
+            return true;
         };
-        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-            return false;
+        let Ok(cache) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return true;
         };
-        let Some(feature) = doc.get("features").and_then(|f| f.get("code_mode")) else {
-            return false;
-        };
-        feature.as_bool().unwrap_or(false)
-            || feature
-                .get("enabled")
-                .and_then(|e| e.as_bool())
-                .unwrap_or(false)
+        let models = cache
+            .get("models")
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let code_mode_only =
+            |m: &serde_json::Value| m.get("tool_mode").and_then(|t| t.as_str()) == Some("code_mode_only");
+        let configured = config
+            .as_ref()
+            .and_then(|doc| doc.get("model"))
+            .and_then(|m| m.as_str());
+        match configured.and_then(|slug| models.iter().find(|m| m["slug"] == slug)) {
+            Some(model) => code_mode_only(model),
+            None => models
+                .iter()
+                .filter(|m| m["visibility"] == "list")
+                .any(code_mode_only),
+        }
     }
 }
 
@@ -1243,12 +1268,21 @@ mod tests {
         assert_eq!(mode(InstallTarget::Claude), "codemode");
         assert_eq!(mode(InstallTarget::Agy), "codemode");
         assert_eq!(mode(InstallTarget::Fx), "codemode");
-        // Codex's Code Mode is off unless the config turns it on.
-        assert_eq!(mode(InstallTarget::Codex), "codemode");
+        // Codex's models run in Code Mode only, unless its model list says otherwise.
+        assert_eq!(mode(InstallTarget::Codex), "tools");
         fs::create_dir_all(&env.codex_dir).unwrap();
         fs::write(
+            env.codex_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"old","visibility":"list","tool_mode":"direct"},
+                          {"slug":"new","visibility":"list","tool_mode":"code_mode_only"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "tools");
+        fs::write(env.codex_dir.join("config.toml"), "model = \"old\"\n").unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "codemode");
+        fs::write(
             env.codex_dir.join("config.toml"),
-            "[features.code_mode]\nenabled = true\n",
+            "model = \"old\"\n[features.code_mode]\nenabled = true\n",
         )
         .unwrap();
         assert_eq!(mode(InstallTarget::Codex), "tools");
@@ -1348,7 +1382,8 @@ mod tests {
         assert!(rendered.contains("REX_SERVER"));
         assert!(rendered.contains("XDG_RUNTIME_DIR"));
         assert!(rendered.contains("tool_timeout_sec = 600"));
-        assert!(rendered.contains("args = [\"stdio\"]"));
+        // Codex runs MCP tools from its own Code Mode, so rex-mcp's isn't nested inside it.
+        assert!(rendered.contains("args = [\"stdio\", \"--mode\", \"tools\"]"));
     }
 
     #[test]
