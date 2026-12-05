@@ -27,6 +27,11 @@ const RUN_ENV: [(&str, &str); 6] = [
     ("BAT_PAGER", "cat"),
 ];
 
+/// How long `terminals_run` waits for its program unless told: well inside a Code Mode script's
+/// default deadline of two minutes, so a long command returns `timedOut` and its pane rather than
+/// ending the script.
+const RUN_WAIT: Duration = Duration::from_secs(60);
+
 /// The terminal size `terminals_run` asks for unless the caller gives one: wide enough that
 /// programs which fit their output to the terminal don't cut it short.
 const RUN_SIZE: t::TerminalSize = t::TerminalSize {
@@ -1399,7 +1404,9 @@ impl RexDispatcher {
             let message = format!("{} (the command's pane is {block_id})", e.message);
             ToolError::new(e.code, message).with("blockId", block_id.clone())
         };
-        let wait = args.timeout_ms.duration();
+        let wait = args
+            .timeout_ms
+            .map_or(RUN_WAIT, crate::schema::Millis::duration);
         // If this call is dropped before it finishes (a cancelled request, or a sibling call
         // that failed in a script), the pane would stay open: finish the job in the background.
         let mut tidy = RunPaneGuard {

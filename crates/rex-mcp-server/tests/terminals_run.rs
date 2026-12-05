@@ -198,6 +198,25 @@ fn requests(log: &Log, method: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Agents leave the timeout out often enough that the run takes a default rather than failing.
+#[tokio::test]
+async fn run_without_a_timeout_waits_the_default() {
+    let (config, _log) = fake_rex(Some(0)).await;
+    let result = call(
+        config,
+        Preset::Full,
+        "rex_terminals_run",
+        json!({ "sessionId": SESSION, "command": ["true"] }),
+    )
+    .await;
+    let result = ok(&result);
+    assert_eq!(
+        (&result["timedOut"], &result["exitCode"]),
+        (&json!(false), &json!(0)),
+        "{result}"
+    );
+}
+
 #[tokio::test]
 async fn run_returns_the_exit_code_and_output_then_closes_the_pane() {
     let (config, log) = fake_rex(Some(3)).await;

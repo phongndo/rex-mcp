@@ -959,9 +959,10 @@ pub struct RunArgs {
     pub focus: Option<bool>,
     /// The pane's label.
     pub label: Option<String>,
-    /// How long to wait for the program to exit, in milliseconds (at most 600000). A program
-    /// still running then keeps running in its pane.
-    pub timeout_ms: Millis,
+    /// How long to wait for the program to exit, in milliseconds (default 60000, at most
+    /// 600000). A program still running then keeps running in its pane: pass more for a build
+    /// or a test run.
+    pub timeout_ms: Option<Millis>,
     /// Most bytes of trailing output to return (default 16384).
     #[schemars(range(min = 1))]
     pub max_bytes: Option<usize>,

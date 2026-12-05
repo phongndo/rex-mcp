@@ -123,7 +123,7 @@ It returns `{ timedOut, exitCode, output, truncated, blockId, closed }`. Pass `c
 
 - **Placement:** the pane opens below your own pane without taking focus. Change that with `anchorId`, `placement`, `newWindow` or `focus`.
 - **Closing:** the pane is closed once its output is read, unless you pass `keepOpen`.
-- **Timeout:** a program still running at `timeoutMs` keeps running. `blockId` names its pane, for `terminals_waitForExit` or `terminals_follow`.
+- **Timeout:** a program still running at `timeoutMs` (default 60000, at most 600000) keeps running, and the result says `timedOut: true`. Pass more for builds and test runs. `blockId` names its pane, for `terminals_waitForExit` or `terminals_follow`.
 - **Exit codes:** a non-zero code is a result, not an error. A program ended by a signal reports `-1`.
 - **Pagers and width:** the output is read back from the screen, so the program gets `PAGER`, `GIT_PAGER`, `MANPAGER`, `SYSTEMD_PAGER`, `GH_PAGER` and `BAT_PAGER` set to `cat`, and a 200-column terminal, unless `env` or `size` says otherwise. A login profile that sets `PAGER` still wins over that one. Rex before 1.0.1 ignores `env`.
 
