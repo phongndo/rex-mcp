@@ -372,6 +372,17 @@ REMOTE = "y"
 
 class RemoteTask(Task):
     kind = "remote"
+    host = REMOTE
+
+    def check(self, run):
+        # A host that went away says nothing about the agent: the run is left out of the scores.
+        if not run.host_reachable(REMOTE):
+            run.infra = f"host {REMOTE} unreachable"
+            return []
+        return self.check_remote(run)
+
+    def check_remote(self, run):
+        return []
 
     def session_left(self, run):
         return run.label in run.host_session_labels(REMOTE)
@@ -387,7 +398,7 @@ class RemoteFacts(RemoteTask):
         "have? Work in a session on y named {label}, and close it when you're done."
     )
 
-    def check(self, run):
+    def check_remote(self, run):
         _, out = run.on_host(REMOTE, "sw_vers -productVersion; sysctl -n hw.ncpu")
         version, cores = (out.split() + ["?", "?"])[:2]
         return [
@@ -405,7 +416,7 @@ class RemoteCopy(RemoteTask):
         "it when you're done."
     )
 
-    def check(self, run):
+    def check_remote(self, run):
         code, out = run.on_host(REMOTE, f"cat /tmp/{run.label}-todo.txt")
         lines = [line.strip() for line in out.strip().splitlines()]
         return [
@@ -430,7 +441,7 @@ class RemoteCompare(RemoteTask):
         changed = INDEX_HTML.replace("<title>Kettle Notes</title>", "<title>Kettle Notes (staging)</title>")
         run.on_host(REMOTE, f"printf %s {shlex.quote(changed)} > /tmp/{run.label}-index.html")
 
-    def check(self, run):
+    def check_remote(self, run):
         return [
             ("difference", has(run.reply, "staging"), ""),
             ("closed on y", not self.session_left(run), ""),

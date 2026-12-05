@@ -118,6 +118,9 @@ ID = re.compile(r"\b(block|session|window|layer|client):[0-9a-f-]{8,}")
 
 
 def build(runs, history, base=None):
+    # Runs an outside cause spoiled, such as a host going offline, aren't the agent's doing.
+    infra = [r for r in runs if r.get("infra")]
+    runs = [r for r in runs if not r.get("infra")]
     # The bench's own arm order (the first arm is what the others are compared with).
     first_seen = {}
     for i, r in enumerate(runs):
@@ -176,6 +179,7 @@ def build(runs, history, base=None):
         "failures": failures,
         "failedChecks": failed_checks,
         "history": history,
+        "infra": [{"arm": r["arm"], "task": r["task"], "index": r["index"], "why": r["infra"]} for r in infra],
     }
 
 
@@ -389,7 +393,7 @@ function table(head, rows, numeric = []) {
 
 // Header and legend.
 document.getElementById("subtitle").textContent =
-  `${D.runs} runs · ${D.arms.length} arms · ${D.tasks.length} tasks · from ${D.sources.join(", ")} · ${D.generated}`;
+  `${D.runs} runs${D.infra.length ? ` (and ${D.infra.length} left out: a host was unreachable)` : ""} · ${D.arms.length} arms · ${D.tasks.length} tasks · from ${D.sources.join(", ")} · ${D.generated}`;
 const legend = document.getElementById("legend");
 for (const a of D.arms) {
   const s = el("span");
@@ -549,7 +553,8 @@ document.getElementById("theme").addEventListener("click", () => {
   document.getElementById("failures").replaceChildren(rows.length
     ? table(["Count", "Arm", "Tool or command", "Code", "Tasks", "Example message"], rows, [0])
     : el("p", { class: "secondary" }, "No failed calls."));
-  const checks = D.failedChecks.map((c) => [c.arm, `${c.task} #${c.index}`, c.check, c.detail]);
+  const checks = D.failedChecks.map((c) => [c.arm, `${c.task} #${c.index}`, c.check, c.detail])
+    .concat(D.infra.map((c) => [c.arm, `${c.task} #${c.index}`, "left out", c.why]));
   document.getElementById("checks").replaceChildren(checks.length
     ? table(["Arm", "Run", "Check", "Detail"], checks)
     : el("p", { class: "secondary" }, "Every check passed."));

@@ -175,7 +175,7 @@ class Run:
         self.project, self.notes = self.work / "project", self.work / "notes"
         self.codex_home = self.work / "codex"
         self.trace_path = self.work / "trace.jsonl"
-        self.reply, self.trace, self.secret = "", [], None
+        self.reply, self.trace, self.secret, self.infra = "", [], None, None
         self.rex = None
         self.session = self.shell_block = self.agent_block = None
 
@@ -236,6 +236,13 @@ class Run:
             return got.get("exitCode"), got.get("output", "")
         except ToolFailed as e:
             return None, str(e)
+
+    def host_reachable(self, host):
+        try:
+            self.rex.call("rex_sessions_list", {"host": host, "requestTimeoutMs": 8000})
+            return True
+        except ToolFailed:
+            return False
 
     def host_session_labels(self, host):
         listed = self.rex.call("rex_sessions_list", {"host": host})
@@ -369,6 +376,8 @@ class Run:
                 checks = [("check ran", False, f"{type(e).__name__}: {e}"[:300])]
             outcome["checks"] = [{"name": n, "ok": bool(ok), "detail": d} for n, ok, d in checks]
             outcome["passed"] = bool(checks) and all(ok for _, ok, _ in checks) and exited
+            if self.infra:
+                outcome["infra"] = self.infra
         except Exception as e:  # noqa: BLE001 - one broken run shouldn't lose the others
             outcome["driver_error"] = f"{type(e).__name__}: {e}"[:500]
             outcome["passed"] = False
@@ -517,6 +526,7 @@ def summarize(results):
             "codes": dict(sum((collections.Counter(r.get("codes", {})) for r in runs), collections.Counter())),
         }
     summary = {}
+    results = [r for r in results if not r.get("infra")]
     for arm in sorted({r["arm"] for r in results}):
         runs = [r for r in results if r["arm"] == arm]
         summary[arm] = agg(runs)
@@ -625,6 +635,16 @@ class Bench:
             if (not self.args.task or t.name in self.args.task)
             and (not self.args.group or t.kind in self.args.group)
         ]
+        # Tasks on another host need it up: skip them, saying so, rather than bench the network.
+        for host in sorted({t.host for t in chosen if getattr(t, "host", None)}):
+            rex = Rex(self.driver)
+            try:
+                rex.call("rex_sessions_list", {"host": host, "requestTimeoutMs": 8000})
+            except ToolFailed as e:
+                print(f"bench: skipping the tasks on host {host}, which can't be reached: {str(e)[:120]}", flush=True)
+                chosen = [t for t in chosen if getattr(t, "host", None) != host]
+            finally:
+                rex.close()
         jobs, n = [], 0
         rng = random.Random(self.args.seed)
         words = WORDS[:]
