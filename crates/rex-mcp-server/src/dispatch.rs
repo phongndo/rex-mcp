@@ -414,9 +414,9 @@ impl RexDispatcher {
         if management && requested_host.is_none() {
             audit.host = "*".into();
         }
-        let result = self
-            .dispatch_request(op, obj, &action, requested_host.as_deref(), timeout)
-            .await;
+        let result =
+            Box::pin(self.dispatch_request(op, obj, &action, requested_host.as_deref(), timeout))
+                .await;
         let result = match (result, original_args) {
             (Err(denial), Some(args))
                 if denial.is(ErrorCode::PolicyDenied) && denial.message != INACTIVE_CREDENTIAL =>
@@ -961,9 +961,10 @@ impl RexDispatcher {
                     .call_block_method(sid, bid, short_method, args_opt, timeout)
                     .await?
             }
+            // Boxed: its future is the largest, and kept inline it would be copied through
+            // every caller's stack frame.
             OperationKind::Composed => {
-                self.dispatch_composed(op.name, host, &client, &obj, timeout)
-                    .await?
+                Box::pin(self.dispatch_composed(op.name, host, &client, &obj, timeout)).await?
             }
         };
         if confined_read
@@ -2565,7 +2566,9 @@ impl RexDispatcher {
             }
             t::TerminalsRun::NAME => {
                 let args = parse_input::<t::TerminalsRun>(obj)?;
-                emit::<t::TerminalsRun>(self.run_command(host, client, args, timeout).await?)
+                emit::<t::TerminalsRun>(
+                    Box::pin(self.run_command(host, client, args, timeout)).await?,
+                )
             }
             t::TerminalsRestart::NAME => {
                 let args = parse_input::<t::TerminalsRestart>(obj)?;
