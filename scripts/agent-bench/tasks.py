@@ -370,6 +370,10 @@ class Files(Task):
 REMOTE = "y"
 
 
+class HostDown(Exception):
+    """Another Rex host failed the bench itself, as in a task's setup: the run is left out."""
+
+
 class RemoteTask(Task):
     kind = "remote"
     host = REMOTE
@@ -439,7 +443,10 @@ class RemoteCompare(RemoteTask):
 
     def setup(self, run):
         changed = INDEX_HTML.replace("<title>Kettle Notes</title>", "<title>Kettle Notes (staging)</title>")
-        run.on_host(REMOTE, f"printf %s {shlex.quote(changed)} > /tmp/{run.label}-index.html")
+        code, out = run.on_host(REMOTE, f"printf %s {shlex.quote(changed)} > /tmp/{run.label}-index.html")
+        if code != 0:
+            # Without the copy there's nothing to compare: the run says nothing about the agent.
+            raise HostDown(f"setup on host {REMOTE} failed: {out[:160]}")
 
     def check_remote(self, run):
         return [

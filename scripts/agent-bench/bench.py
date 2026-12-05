@@ -378,6 +378,10 @@ class Run:
             outcome["passed"] = bool(checks) and all(ok for _, ok, _ in checks) and exited
             if self.infra:
                 outcome["infra"] = self.infra
+        except T.HostDown as e:
+            outcome["infra"] = str(e)[:300]
+            outcome["passed"] = False
+            outcome.setdefault("seconds", 0)
         except Exception as e:  # noqa: BLE001 - one broken run shouldn't lose the others
             outcome["driver_error"] = f"{type(e).__name__}: {e}"[:500]
             outcome["passed"] = False
