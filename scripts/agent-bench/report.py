@@ -129,7 +129,16 @@ def build(runs, history, base=None):
     if base in arms:
         arms.remove(base)
         arms.insert(0, base)
-    kinds = {r["arm"]: r.get("arm_kind", "mcp") for r in runs}
+    kinds = {
+        r["arm"]: " ".join(filter(None, [r.get("harness"), r.get("arm_kind", "mcp"), r.get("mode")]))
+        for r in runs
+    }
+    # Each arm is compared with the first arm of its own agent: tokens, requests and calls
+    # count different things in Claude Code and in Codex.
+    harness = {r["arm"]: r.get("harness", "codex") for r in runs}
+    bases = {}
+    for arm in arms:
+        bases.setdefault(harness[arm], arm)
     order = {"local": 0, "remote": 1, "agents": 2}
     tasks = sorted(
         {(r["task"], r.get("kind", "local")) for r in runs},
@@ -144,8 +153,8 @@ def build(runs, history, base=None):
             task: {m[0]: stats([r for r in mine if r["task"] == task], m[0]) for m in metrics}
             for task, _ in tasks
         }
-        if arm != arms[0]:
-            deltas[arm] = {m[0]: paired(runs, arms[0], arm, m[0]) for m in metrics}
+        if arm != bases[harness[arm]]:
+            deltas[arm] = {m[0]: paired(runs, bases[harness[arm]], arm, m[0]) for m in metrics}
     failures = []
     for r in runs:
         for f in r.get("failed", []):
@@ -170,7 +179,10 @@ def build(runs, history, base=None):
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "sources": sorted({r["source"] for r in runs}),
         "runs": len(runs),
-        "arms": [{"name": a, "kind": kinds[a], "runs": sum(1 for r in runs if r["arm"] == a)} for a in arms],
+        "arms": [
+            {"name": a, "kind": kinds[a], "base": bases[harness[a]], "runs": sum(1 for r in runs if r["arm"] == a)}
+            for a in arms
+        ],
         "tasks": [{"name": t, "kind": k} for t, k in tasks],
         "metrics": [{"key": k, "label": l, "unit": u, "better": b} for k, l, u, b in metrics],
         "summary": summary,
@@ -406,10 +418,10 @@ document.getElementById("theme").addEventListener("click", () => {
   html.dataset.theme = dark ? "light" : "dark";
 });
 
-// The summary table, with each arm's paired difference from the first.
+// The summary table, with each arm's paired difference from the first arm of its agent.
 (function summaryTable() {
   const keys = D.metrics.map((m) => m.key);
-  const base = D.arms[0].name;
+  const baseOf = Object.fromEntries(D.arms.map((a) => [a.name, a.base || D.arms[0].name]));
   const head = ["Arm", "Kind", ...D.metrics.map((m) => m.label)];
   const rows = D.arms.map((a) => [a.name, a.kind, ...keys.map((k) => {
     const s = D.summary[a.name][k];
@@ -420,6 +432,7 @@ document.getElementById("theme").addEventListener("click", () => {
       const better = metric[k].better === "lower" ? d.diff < 0 : d.diff > 0;
       const clear = Math.abs(d.diff) > 2 * d.se;
       const cls = clear ? (better ? "good" : "bad") : "secondary";
+      const base = baseOf[a.name];
       wrap.append(el("div", { class: cls, title: `paired with ${base} over ${d.n} runs; ± is one standard error` },
         `${d.pct >= 0 ? "+" : ""}${d.pct.toFixed(1)}% vs ${base}${clear ? "" : " (noise)"}`));
     }

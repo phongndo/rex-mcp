@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Bench rex-mcp builds by how fresh Codex agents use them on everyday Rex tasks.
+"""Bench rex-mcp builds by how fresh Codex or Claude Code agents use them on everyday Rex tasks.
 
-Each build ("arm") gets a throwaway home set up by its own `rex-mcp setup --target codex`, so an
+Each build ("arm") gets a throwaway home set up by its own `rex-mcp setup` for its agent, so an
 agent knows only what the build teaches it. Every run starts a new Rex session with a shell
 pane and the agent's pane, sends one request in a user's words (tasks.py), waits for the agent
 to finish, checks the outcome, and measures the run from two sides:
 
 - rex-mcp's own call trace (`REX_MCP_TRACE`): every tool call and every Rex operation, whether it
   failed and with which code, and how many bytes it returned.
-- the agent's Codex rollout: tokens, model requests, and the scripts it ran.
+- the agent's own record: tokens, model requests, and the tool calls it made, from Codex's
+  rollout or Claude Code's stream-json events.
 
-    scripts/agent-bench/bench.py --arm a=target/release/rex-mcp --runs 4 --parallel 12
+    scripts/agent-bench/bench.py --arm a=target/release/rex-mcp --arm cc=claude:target/release/rex-mcp \
+        --runs 4 --parallel 12
+
+Tokens, requests and calls mean different things in the two agents: compare arms of one agent.
 
 The score, per arm: failed Rex calls per run (lower is better), then input tokens per run,
 guarded by the share of runs whose checks all pass. Results go to results.jsonl and
 summary.json in the work directory (`--out`), with the homes, traces and rollouts, until you
-delete it. Needs a running Rex server and a logged-in Codex; every run costs tokens.
+delete it. Needs a running Rex server and a logged-in Codex (the agent tasks' helper is Codex),
+and Claude Code logged in for its arms; every run costs tokens.
 """
 
 import argparse
@@ -105,37 +110,46 @@ class Rex:
         self.proc.terminate()
 
 
-def which_codex():
-    found = shutil.which("codex")
+def which_agent(name):
+    """The agent's own binary, resolved, so an update during the bench doesn't change it."""
+    found = shutil.which(name)
     if found and "/mise/shims/" in found and shutil.which("mise"):
-        found = subprocess.run(["mise", "which", "codex"], capture_output=True, text=True).stdout.strip()
+        found = subprocess.run(["mise", "which", name], capture_output=True, text=True).stdout.strip()
     if not found:
-        sys.exit("bench: no `codex` on PATH")
-    return found
+        sys.exit(f"bench: no `{name}` on PATH")
+    return str(Path(found).resolve())
 
 
 HERE = Path(__file__).resolve().parent
 
 
-def set_up_home(home, kind, binary, real_home):
-    """A home set up for one kind of arm:
+def set_up_home(home, harness, kind, mode, binary, real_home):
+    """A home set up for one kind of arm, for Codex or Claude Code:
 
-    mcp   what this build's `rex-mcp setup` installs: the MCP server, its skill and its hook.
+    mcp   what this build's `rex-mcp setup` installs: the MCP server, its skill and its hook,
+          in the exposure mode setup picks for the agent unless the arm names one.
     bare  the same MCP server with no guidance: no skill, no hook, no server instructions, and
-          no guide in rex_search({}) (bare_proxy.py takes them out).
+          no guide in rex_search({}) (bare_proxy.py takes them out). Codex only.
     cli   no MCP server: what `rex skill setup` installs, Rex's own CLI skill and hook, with a
           `rex` on PATH that logs each call (rex_wrapper.py).
+
+    A Claude Code home holds only what setup wrote (.claude.json, .claude/settings.json and
+    .claude/skills); the agent runs with your own Claude login and reads these by flag.
     """
     if home.resolve() == real_home.resolve():
         sys.exit("bench: refusing to set up an agent in your real home")
     (home / ".codex").mkdir(parents=True)
-    env = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "XDG_STATE_HOME")}
+    env = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR")}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
+    target = {"codex": "codex", "claude": "claude"}[harness]
     if kind == "mcp":
         subprocess.run(
-            [binary, "setup", "--yes", "--target", "codex", "--bin-path", binary, "--session-naming=false"],
+            [binary, "setup", "--yes", "--target", target, "--bin-path", binary, "--session-naming=false"]
+            + (["--mode", mode] if mode else []),
             env=env, check=True, capture_output=True,
         )
+        if harness == "claude" and "rex" not in json.loads((home / ".claude.json").read_text()).get("mcpServers", {}):
+            sys.exit(f"bench: rex-mcp setup wrote no rex server to {home / '.claude.json'}")
     elif kind == "bare":
         args = [str(HERE / "bare_proxy.py"), binary, "stdio", "--mode", "tools"]
         (home / ".codex" / "config.toml").write_text(
@@ -148,7 +162,7 @@ def set_up_home(home, kind, binary, real_home):
     elif kind == "cli":
         env["CODEX_HOME"] = str(home / ".codex")
         subprocess.run(
-            ["rex", "skill", "setup", "--agent", "codex", "--session-naming=false"],
+            ["rex", "skill", "setup", "--agent", target, "--session-naming=false"],
             env=env, check=True, capture_output=True,
         )
         bin_dir = home / "bin"
@@ -156,8 +170,8 @@ def set_up_home(home, kind, binary, real_home):
         wrapper = bin_dir / "rex"
         wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(HERE / 'rex_wrapper.py'))} \"$@\"\n")
         wrapper.chmod(0o755)
-        # Codex runs commands in a login shell, whose startup files may put another rex
-        # first: these put the logging one back in front.
+        # Codex and Claude Code run commands in a login shell, whose startup files may put
+        # another rex first: these put the logging one back in front.
         prepend = (
             f'case ":$PATH:" in *":{bin_dir}:"*) ;; *) PATH="{bin_dir}:$PATH" ;; esac\n'
             "export PATH\n"
@@ -175,6 +189,7 @@ class Run:
         self.work = bench.root / arm / label
         self.project, self.notes = self.work / "project", self.work / "notes"
         self.codex_home = self.work / "codex"
+        self.harness = bench.harness[arm]
         self.trace_path = self.work / "trace.jsonl"
         self.reply, self.trace, self.secret, self.infra = "", [], None, None
         self.rex = None
@@ -309,17 +324,48 @@ class Run:
         if auth.exists():
             (self.codex_home / "auth.json").symlink_to(auth)
 
+    def prepare_claude(self):
+        """The run's MCP config: the arm's rex server, tracing to this run, or none."""
+        home = self.bench.homes[self.arm]
+        servers = {}
+        if (home / ".claude.json").exists():
+            servers = json.loads((home / ".claude.json").read_text()).get("mcpServers", {})
+        if "rex" in servers:
+            rex = dict(servers["rex"])
+            rex["env"] = {**rex.get("env", {}), "REX_MCP_TRACE": str(self.trace_path)}
+            servers = {"rex": rex}
+        self.work.mkdir(parents=True, exist_ok=True)
+        (self.work / "mcp.json").write_text(json.dumps({"mcpServers": servers}, indent=2))
+
     def agent_command(self):
         b = self.bench
-        argv = [
-            "env", f"HOME={b.homes[self.arm]}", f"CODEX_HOME={self.codex_home}",
-            f"XDG_CONFIG_HOME={b.homes[self.arm] / '.config'}",
-            b.codex, "exec", "--json", "-o", str(self.work / "reply.txt"),
-            "-m", b.args.model, "-c", f'model_reasoning_effort="{b.args.effort}"',
-            "-c", f'service_tier="{b.args.tier}"',
-            "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
-            "--skip-git-repo-check", self.task.prompt.format(port=self.port, label=self.label),
-        ]
+        prompt = self.task.prompt.format(port=self.port, label=self.label)
+        home = b.homes[self.arm]
+        if self.harness == "claude":
+            # Your own Claude login and config directory, but none of your settings, hooks,
+            # skills, memory or MCP servers: only the arm's, by flag.
+            argv = [
+                "env", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "DISABLE_AUTOUPDATER=1",
+                b.claude, "-p", prompt, "--output-format", "stream-json", "--verbose",
+                "--setting-sources", "project", "--add-dir", str(home),
+                "--strict-mcp-config", "--mcp-config", str(self.work / "mcp.json"),
+                "--no-session-persistence", "--dangerously-skip-permissions",
+                "--effort", b.args.claude_effort,
+            ]
+            if (home / ".claude" / "settings.json").exists():
+                argv += ["--settings", str(home / ".claude" / "settings.json")]
+            if b.args.claude_model:
+                argv += ["--model", b.args.claude_model]
+        else:
+            argv = [
+                "env", f"HOME={home}", f"CODEX_HOME={self.codex_home}",
+                f"XDG_CONFIG_HOME={home / '.config'}",
+                b.codex, "exec", "--json", "-o", str(self.work / "reply.txt"),
+                "-m", b.args.model, "-c", f'model_reasoning_effort="{b.args.effort}"',
+                "-c", f'service_tier="{b.args.tier}"',
+                "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+                "--skip-git-repo-check", prompt,
+            ]
         line = " ".join(shlex.quote(a) for a in argv)
         if b.kinds[self.arm] == "cli":
             # The logging `rex` goes first on PATH; the pane's own PATH finds the real one.
@@ -331,14 +377,21 @@ class Run:
                 f"REX_BENCH_REAL_REX={shlex.quote(b.real_rex)}",
                 f"REX_BENCH_CLI_TRACE={shlex.quote(str(self.trace_path))}",
             ]) + " ", 1)
-        line += f" > {shlex.quote(str(self.work / 'events.jsonl'))} 2> {shlex.quote(str(self.work / 'stderr.txt'))}"
+        line += f" < /dev/null > {shlex.quote(str(self.work / 'events.jsonl'))} 2> {shlex.quote(str(self.work / 'stderr.txt'))}"
         return ["sh", "-c", line]
 
     def execute(self):
         outcome = {"arm": self.arm, "task": self.task.name, "kind": self.task.kind, "index": self.index, "label": self.label,
-                   "arm_kind": self.bench.kinds[self.arm], "arm_index": list(self.bench.kinds).index(self.arm)}
+                   "arm_kind": self.bench.kinds[self.arm], "arm_index": list(self.bench.kinds).index(self.arm),
+                   "harness": self.harness, "mode": self.bench.modes[self.arm]}
+        if self.bench.halted:
+            outcome.update(passed=False, infra=f"not run: {self.bench.halted}", seconds=0)
+            return outcome
         T.write_fixtures(self.project, self.notes)
-        self.prepare_codex_home()
+        if self.harness == "claude":
+            self.prepare_claude()
+        else:
+            self.prepare_codex_home()
         self.rex = Rex(self.bench.driver)
         began = time.time()
         try:
@@ -368,6 +421,8 @@ class Run:
                     outcome["exit_note"] = str(e)[:200]
             outcome["seconds"] = round(time.time() - began)
             outcome["timed_out"] = not exited
+            if self.harness == "claude":
+                write_claude_reply(self.work)
             reply = self.work / "reply.txt"
             self.reply = reply.read_text() if reply.exists() else ""
             self.trace = read_jsonl(self.trace_path)
@@ -400,7 +455,21 @@ class Run:
             self.rex.close()
             outcome["stray_processes"] = stop_processes_under(self.work)
         outcome.update(trace_metrics(read_jsonl(self.trace_path)))
-        outcome.update(rollout_metrics(self.codex_home))
+        if self.harness == "claude":
+            outcome.update(claude_metrics(self.work))
+            # Claude Code keeps a folder per working directory in your config directory.
+            slug = re.sub(r"[^A-Za-z0-9]", "-", str(self.project))
+            if str(self.bench.root) in str(self.project):
+                shutil.rmtree(self.bench.real_home / ".claude" / "projects" / slug, ignore_errors=True)
+        else:
+            outcome.update(rollout_metrics(self.codex_home))
+        # An agent out of quota or logged out spoils every run after it: say so and stop.
+        error = outcome.get("api_error") or ""
+        if AGENT_BLOCKED.search(error):
+            outcome["infra"] = f"{self.harness}: {error[:200]}"
+            self.bench.halted = outcome["infra"]
+        elif AGENT_FLAKY.search(error):
+            outcome["infra"] = f"{self.harness}: {error[:200]}"
         helper = self.work / "helper-codex"
         if helper.exists():
             outcome["helper_input_tokens"] = rollout_metrics(helper)["input_tokens"]
@@ -425,7 +494,8 @@ def read_jsonl(path):
     return rows
 
 
-META_TOOLS = ("rex_search", "rex_describe", "rex_execute")
+# rex-mcp's own tools in Code Mode, which run the operations rather than being one.
+META_TOOLS = ("rex_search", "rex_describe", "rex_call", "rex_execute")
 
 
 def trace_metrics(trace):
@@ -437,8 +507,10 @@ def trace_metrics(trace):
     mcp += cli
     failures = [e for e in ops + cli if not e.get("ok")]
     failures += [e for e in mcp if not e.get("ok") and e.get("name") in ("rex_search", "rex_describe")]
+    # A script or rex_call fails when an operation in it does: count the operation, once, and
+    # the tool only when nothing in it failed, as with a script error or bad arguments.
     for e in mcp:
-        if e.get("name") == "rex_execute" and not e.get("ok"):
+        if e.get("name") in ("rex_execute", "rex_call") and not e.get("ok"):
             end, start = e.get("ts", 0), e.get("ts", 0) - e.get("ms", 0)
             if not any(not o.get("ok") and start <= o.get("ts", 0) <= end for o in ops):
                 failures.append(e)
@@ -462,8 +534,16 @@ def trace_metrics(trace):
 REX_CLI = re.compile(r"""(^|[\s;&|("'`])rex\s+(?!-mcp)[a-z]""")
 CLIENT_ERROR = re.compile(
     r"(Script (failed|error)|TypeError|ReferenceError|is not a function|Unknown tool|unknown tool|"
-    r"tool .* not found|Uncaught)"
+    r"tool .* not found|Uncaught|InputValidationError|No such tool available)"
 )
+# An agent that can't go on: out of quota, rate limited or logged out.
+AGENT_BLOCKED = re.compile(
+    r"(usage limit|hit your limit|rate.?limit|quota|credit balance|authentication|unauthori[sz]ed|"
+    r"/login|oauth token|invalid api key|\b401\b|\b429\b)",
+    re.IGNORECASE,
+)
+# A model API failure that isn't the agent's doing, and may not happen again.
+AGENT_FLAKY = re.compile(r"(API Error|overloaded|internal server error|\b5\d\d\b)", re.IGNORECASE)
 
 
 def stop_processes_under(path):
@@ -543,6 +623,106 @@ def rollout_metrics(codex_home):
     }
 
 
+def claude_events(work):
+    return read_jsonl(work / "events.jsonl")
+
+
+def write_claude_reply(work):
+    """reply.txt, as Codex writes it: the agent's last message."""
+    for event in reversed(claude_events(work)):
+        if event.get("type") == "result":
+            (work / "reply.txt").write_text(event.get("result") or "")
+            return
+
+
+def claude_metrics(work):
+    """What Claude Code saw, from its stream-json events: tokens, requests, tool calls, errors.
+
+    Each request's input is its uncached, cache-written and cache-read tokens together, as
+    Codex's input_tokens counts cached ones. Subagents' requests count too.
+    """
+    usage, tool_inputs = {}, {}
+    calls, rex_calls, client_errors, cli = 0, 0, [], []
+    init, result, results, hooks = {}, {}, [], []
+    for event in claude_events(work):
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            init = event
+        elif kind == "system" and event.get("subtype") == "hook_response":
+            hooks.append((event.get("output") or "")[:160])
+        elif kind == "result":
+            # One per turn: a background command that finishes after the reply starts another.
+            result = event
+            results.append(event)
+        elif kind == "assistant":
+            message = event.get("message") or {}
+            got = message.get("usage") or {}
+            seen = usage.setdefault(message.get("id") or id(message), {})
+            for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"):
+                seen[key] = max(seen.get(key, 0), got.get(key) or 0)
+            for block in message.get("content") or []:
+                if block.get("type") != "tool_use":
+                    continue
+                calls += 1
+                name, given = block.get("name", ""), block.get("input") or {}
+                text = given.get("command") if name == "Bash" else json.dumps(given)
+                text = text or ""
+                tool_inputs[block.get("id")] = name + " " + text
+                if name.startswith("mcp__rex__") or "rex" in text:
+                    rex_calls += 1
+                if name == "Bash":
+                    for m in REX_CLI.finditer(text):
+                        cli.append(text[max(0, m.start() - 40): m.end() + 80])
+        elif kind == "user":
+            for block in (event.get("message") or {}).get("content") or []:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                content = block.get("content")
+                if isinstance(content, list):
+                    content = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+                text = content if isinstance(content, str) else json.dumps(content)
+                source = tool_inputs.get(block.get("tool_use_id"), "")
+                if "rex" in source and CLIENT_ERROR.search(text[:4000]):
+                    found = CLIENT_ERROR.search(text)
+                    client_errors.append(text[max(0, found.start() - 200): found.end() + 300])
+    per_request = [
+        u["input_tokens"] + u["cache_creation_input_tokens"] + u["cache_read_input_tokens"]
+        for u in usage.values()
+    ]
+    out = {
+        "input_tokens": sum(per_request),
+        "cached_tokens": sum(u["cache_read_input_tokens"] for u in usage.values()),
+        "output_tokens": sum(u["output_tokens"] for u in usage.values()),
+        "peak_context": max(per_request, default=0),
+        "requests": len(per_request),
+        "client_calls": calls,
+        "client_rex_calls": rex_calls,
+        "client_errors": len(client_errors),
+        "client_error_samples": client_errors[:5],
+        "rex_cli": cli[:5],
+        "model": init.get("model"),
+        "agent_version": init.get("claude_code_version"),
+        "mcp_servers": [f"{s.get('name')}:{s.get('status')}" for s in init.get("mcp_servers") or []],
+        "rex_tools": sum(1 for t in init.get("tools") or [] if t.startswith("mcp__rex__")),
+        "rex_skill": "rex" in (init.get("skills") or []),
+        "hooks": hooks,
+        "cost_usd": sum(r.get("total_cost_usd") or 0 for r in results),
+        "turns": sum(r.get("num_turns") or 0 for r in results),
+        "agent_turns": len(results),
+    }
+    # The results' own totals, to check the per-request sums against.
+    out["result_input_tokens"] = sum(
+        (r.get("usage") or {}).get(k) or 0
+        for r in results for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    )
+    if not init:
+        out["api_error"] = "Claude Code didn't start: " + (work / "stderr.txt").read_text()[-300:] \
+            if (work / "stderr.txt").exists() else "Claude Code didn't start"
+    elif result.get("is_error") or result.get("subtype", "success") != "success":
+        out["api_error"] = f"{result.get('subtype')}: {str(result.get('result') or result.get('errors'))[:300]}"
+    return out
+
+
 def mean(values):
     values = [v for v in values if v is not None]
     return round(statistics.mean(values), 3) if values else None
@@ -568,7 +748,8 @@ def summarize(results):
         }
     summary = {}
     results = [r for r in results if not r.get("infra")]
-    for arm in sorted({r["arm"] for r in results}):
+    # In the bench's arm order: the first arm of each agent is what its others are compared with.
+    for arm in sorted({r["arm"] for r in results}, key=lambda a: min(r.get("arm_index", 99) for r in results if r["arm"] == a)):
         runs = [r for r in results if r["arm"] == arm]
         summary[arm] = agg(runs)
         summary[arm]["tasks"] = {
@@ -594,8 +775,15 @@ def print_summary(summary, results):
         by_key = {}
         for r in results:
             by_key.setdefault((r["task"], r["index"]), {})[r["arm"]] = r
-        base = arms[0]
-        for arm in arms[1:]:
+        # Each arm against the first arm of its own agent.
+        harness = {r["arm"]: r.get("harness", "codex") for r in results}
+        bases = {}
+        for arm in arms:
+            bases.setdefault(harness.get(arm), arm)
+        for arm in arms:
+            base = bases[harness.get(arm)]
+            if arm == base:
+                continue
             pairs = [v for v in by_key.values() if base in v and arm in v]
             if len(pairs) < 2:
                 continue
@@ -617,6 +805,34 @@ def print_summary(summary, results):
             print(f"  {n:3} {arm} {name} {code}: {message}")
 
 
+ARM_FORMS = "NAME=[claude:|codex:][tools:|codemode:|bare:]BINARY or NAME=[claude:|codex:]cli"
+
+
+def parse_arm(spec):
+    """NAME=[agent:][mode:]BINARY, or NAME=[agent:]cli: the agent defaults to codex, and the
+    mode to what `rex-mcp setup` picks for it; bare is the MCP server with no guidance."""
+    name, _, rest = spec.partition("=")
+    harness, kind, mode = "codex", "mcp", None
+    head, sep, tail = rest.partition(":")
+    if sep and head in ("claude", "codex"):
+        harness, rest = head, tail
+    head, sep, tail = rest.partition(":")
+    if sep and head in ("tools", "codemode"):
+        mode, rest = head, tail
+    elif sep and head == "bare":
+        kind, rest = "bare", tail
+    binary = None
+    if rest == "cli" and mode is None and kind == "mcp":
+        kind = "cli"
+    else:
+        binary = str(Path(rest).resolve())
+    if not name or (binary is not None and not os.access(binary, os.X_OK)):
+        sys.exit(f"bench: --arm {spec}: expected {ARM_FORMS}")
+    if kind == "bare" and harness != "codex":
+        sys.exit(f"bench: --arm {spec}: a bare arm is Codex only")
+    return name, harness, kind, mode, binary
+
+
 class Bench:
     def __init__(self, args):
         self.args = args
@@ -625,26 +841,21 @@ class Bench:
         if self.root == self.real_home.resolve():
             sys.exit("bench: pick a work directory that isn't your home")
         self.root.mkdir(parents=True, exist_ok=True)
-        self.codex = which_codex()
-        self.homes, self.binaries, self.kinds = {}, {}, {}
+        self.homes, self.binaries, self.kinds, self.harness, self.modes = {}, {}, {}, {}, {}
+        self.halted = None
         self.host_sessions, self.host_lock = {}, threading.Lock()
         self.real_rex = shutil.which("rex") or ""
         for spec in args.arm:
-            name, _, binary = spec.partition("=")
-            kind = "mcp"
-            if binary == "cli":
-                kind, binary = "cli", None
-            elif binary.startswith("bare:"):
-                kind, binary = "bare", binary.removeprefix("bare:")
-            if binary is not None:
-                binary = str(Path(binary).resolve())
-            if not name or (binary is not None and not os.access(binary, os.X_OK)):
-                sys.exit(f"bench: --arm {spec}: expected NAME=BINARY, NAME=bare:BINARY or NAME=cli")
+            name, harness, kind, mode, binary = parse_arm(spec)
             if kind == "cli" and not self.real_rex:
                 sys.exit("bench: a cli arm needs rex on PATH")
             self.binaries[name], self.kinds[name] = binary, kind
+            self.harness[name], self.modes[name] = harness, mode
             self.homes[name] = self.root / "homes" / name
-            set_up_home(self.homes[name], kind, binary, self.real_home)
+            set_up_home(self.homes[name], harness, kind, mode, binary, self.real_home)
+        # Codex is the agent tasks' helper, whatever the arm's agent.
+        self.codex = which_agent("codex")
+        self.claude = which_agent("claude") if "claude" in self.harness.values() else None
         self.driver = args.driver or next((b for b in self.binaries.values() if b), None)
         if not self.driver:
             sys.exit("bench: pass --driver, a rex-mcp binary to set up sessions with")
@@ -731,18 +942,22 @@ class Bench:
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--arm", action="append", required=True, metavar="NAME=BINARY",
-                        help="a rex-mcp build to bench, with its setup (NAME=BINARY), with no guidance "
-                             "(NAME=bare:BINARY), or Rex's own CLI skill without MCP (NAME=cli); "
-                             "repeat to compare")
+                        help="a rex-mcp build to bench, with its setup (NAME=BINARY), in an exposure mode "
+                             "(NAME=tools:BINARY or codemode:BINARY), with no guidance (NAME=bare:BINARY), "
+                             "or Rex's own CLI skill without MCP (NAME=cli); prefix claude: to run Claude "
+                             "Code rather than Codex. Repeat to compare; each arm is compared with the "
+                             "first arm of its agent")
     parser.add_argument("--task", action="append", help="only these tasks (default: all)")
     parser.add_argument("--group", action="append", choices=["local", "remote", "agents"],
                         help="only the tasks of these groups (default: all)")
     parser.add_argument("--runs", type=int, default=1, help="runs per task and arm")
     parser.add_argument("--parallel", type=int, default=12, help="agents at once")
     parser.add_argument("--timeout", type=int, default=900, help="seconds a run may take")
-    parser.add_argument("--model", default="gpt-6.2-sol")
-    parser.add_argument("--effort", default="xhigh")
-    parser.add_argument("--tier", default="ultrafast")
+    parser.add_argument("--model", default="gpt-6.2-sol", help="Codex's model")
+    parser.add_argument("--effort", default="xhigh", help="Codex's reasoning effort")
+    parser.add_argument("--tier", default="ultrafast", help="Codex's service tier")
+    parser.add_argument("--claude-model", help="Claude Code's model (default: its own default)")
+    parser.add_argument("--claude-effort", default="high", help="Claude Code's effort")
     parser.add_argument("--driver", help="rex-mcp binary that sets up sessions (default: the first arm's)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path, help="work directory (default: a new temporary one)")
