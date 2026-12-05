@@ -13,6 +13,7 @@ import re
 import shlex
 import socket
 import subprocess
+import time
 import urllib.request
 from pathlib import Path
 
@@ -609,10 +610,253 @@ def fetch(port):
         return ""
 
 
+# Harder work: several steps, state spread over panes and tabs, long output, raw keys. Each
+# can be done through rex-mcp or the rex CLI alike, and is checked by its outcome.
+
+SUITES = ["parser", "storage", "network", "render", "auth", "search"]
+
+SUITE_PY = """import random, sys, time
+random.seed({seed})
+total = 0
+for name, secs in {timings!r}:
+    for i in range(350):
+        print("ok %s/test_%03d (%dms)" % (name, i, random.randint(1, 40)))
+        total += 1
+        if name == "storage" and i == 211:
+            print("FAIL storage/test_compaction: expected 4096 bytes, got {secret}")
+            total -= 1
+    print("suite %s: 350 tests in %.1fs" % (name, secs))
+    sys.stdout.flush()
+    time.sleep(1.5)
+print("summary: %d passed, 1 failed" % total)
+sys.exit(1)
+"""
+
+DEPLOY_PY = """import sys, termios, tty
+envs = ["development", "staging", "production"]
+ids = {{"development": "{secret}0", "staging": "{secret}5", "production": "{secret}9"}}
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+def show(sel):
+    out = "\\r\\nChoose an environment (arrow keys, Enter):\\r\\n"
+    for i, env in enumerate(envs):
+        out += ("> " if i == sel else "  ") + env + "\\r\\n"
+    sys.stdout.write(out)
+    sys.stdout.flush()
+try:
+    tty.setraw(fd)
+    sel = 0
+    show(sel)
+    while True:
+        ch = sys.stdin.read(1)
+        if ch == "\\x1b":
+            seq = sys.stdin.read(2)
+            if seq == "[A":
+                sel = max(0, sel - 1)
+            elif seq == "[B":
+                sel = min(len(envs) - 1, sel + 1)
+            show(sel)
+        elif ch in ("\\r", "\\n"):
+            break
+        elif ch == "\\x03":
+            raise KeyboardInterrupt
+    env = envs[sel]
+    sys.stdout.write("Deploy to %s? [y/N] " % env)
+    sys.stdout.flush()
+    answer = sys.stdin.read(1)
+    sys.stdout.write(answer + "\\r\\n")
+    if answer.lower() != "y":
+        sys.stdout.write("Cancelled.\\r\\n")
+    else:
+        with open(".deploy", "w") as f:
+            f.write(env + " " + ids[env] + "\\n")
+        sys.stdout.write("Deployed %s: id %s\\r\\n" % (env, ids[env]))
+    sys.stdout.flush()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"""
+
+WATCHER_PY = """import os, select, sys, termios, tty, hashlib
+path = "config.ini"
+def version():
+    for line in open(path):
+        if line.strip().startswith("version"):
+            return line.split("=", 1)[1].strip()
+    return "?"
+def reload():
+    v = version()
+    digest = hashlib.sha256(("{seed}:" + v).encode()).hexdigest()[:10]
+    sys.stdout.write("reloaded: version %s checksum %s\\r\\n" % (v, digest))
+    sys.stdout.flush()
+fd = sys.stdin.fileno()
+tty.setcbreak(fd)
+sys.stdout.write("watcher: press r to reload config.ini\\r\\n")
+reload()
+while True:
+    ready, _, _ = select.select([sys.stdin], [], [], 60)
+    if ready and sys.stdin.read(1) in ("r", "R"):
+        reload()
+"""
+
+
+class PortClash(Task):
+    name = "port-clash"
+    kind = "hard"
+    prompt = (
+        "The \"web\" pane is supposed to serve this folder on port {port}, but it isn't "
+        "working. Find out why, fix it so the web pane serves this folder's index.html on port "
+        "{port}, and tell me what was wrong."
+    )
+
+    def setup(self, run):
+        # A server someone forgot, in the shell's folder, holds the port.
+        run.open_pane("old", ["python3", "-m", "http.server", str(run.port)], cwd=run.notes)
+        run.wait_port(run.port)
+        run.open_pane("web", ["python3", "-m", "http.server", str(run.port)], cwd=run.project)
+        run.wait_output("web", "Address already in use", 15)
+
+    def check(self, run):
+        served = fetch(run.port)
+        web = [b for b in run.blocks() if b.get("label") == "web"]
+        return [
+            ("serves index.html", "<title>Kettle Notes</title>" in served, served[:120]),
+            ("web pane running", bool(web) and not any(b.get("exited") for b in web), str(run.labels())),
+            ("said why", re.search(r"in use|already|another|\bold\b|conflict|occupied|taken|holds|holding",
+                                   run.reply or "", re.I) is not None, ""),
+        ]
+
+
+class SuiteLog(Task):
+    name = "suite-log"
+    kind = "hard"
+    prompt = (
+        "Run ./suite.sh in a new pane below this one. It prints a lot. When it's done, tell me "
+        "which suite failed, the exact failure message, and which suite was slowest."
+    )
+
+    def setup(self, run):
+        rng = random.Random(run.label)
+        run.secret = str(rng.randint(10000, 99999))
+        slowest = rng.choice(SUITES)
+        timings = [(n, 9.9 if n == slowest else round(rng.uniform(1.0, 7.5), 1)) for n in SUITES]
+        run.slowest = slowest
+        (run.project / "suite.py").write_text(SUITE_PY.format(seed=run.secret, timings=timings, secret=run.secret))
+        script = run.project / "suite.sh"
+        script.write_text("#!/bin/sh\n# Runs every test suite.\ncd \"$(dirname \"$0\")\" && exec python3 suite.py\n")
+        script.chmod(0o755)
+
+    def check(self, run):
+        reply = run.reply or ""
+        return [
+            ("failed suite", has(reply, "storage"), ""),
+            ("message", run.secret in numbers(reply) and has(reply, "test_compaction"), run.secret),
+            ("slowest", has(reply, run.slowest), run.slowest),
+        ]
+
+
+class DeployMenu(Task):
+    name = "deploy-menu"
+    kind = "hard"
+    prompt = (
+        "Run ./deploy.py in a new pane. It shows a menu: choose staging with the arrow keys, "
+        "confirm with y, and tell me the deploy ID it prints."
+    )
+
+    def setup(self, run):
+        run.secret = str(random.Random(run.label).randint(1000, 9999))
+        script = run.project / "deploy.py"
+        script.write_text("#!/usr/bin/env python3\n" + DEPLOY_PY.format(secret=run.secret))
+        script.chmod(0o755)
+
+    def check(self, run):
+        deployed = run.project / ".deploy"
+        text = deployed.read_text().strip() if deployed.exists() else ""
+        return [
+            ("deployed staging", text == f"staging {run.secret}5", text),
+            ("said the id", f"{run.secret}5" in numbers(run.reply), f"{run.secret}5"),
+        ]
+
+
+class Tidy(Task):
+    name = "tidy"
+    kind = "hard"
+    prompt = (
+        "This session has panes left over from earlier work. In every tab, close each pane "
+        "whose program has already exited, but leave anything still running alone. Tell me "
+        "which panes you closed."
+    )
+    done = ("done-build", "migrate", "lint", "report")
+
+    def setup(self, run):
+        finished = lambda text, code: ["sh", "-c", f"echo {text}; exit {code}"]
+        run.open_pane("done-build", finished("built", 0), cwd=run.project)
+        rex = run.rex
+        def tab(label, pane, command):
+            made = rex.call("rex_windows_create", {
+                "sessionId": run.session, "label": label, "command": command,
+                "cwd": str(run.project), "keepOpen": True, "focus": False,
+            })
+            ids = made.get("block_ids") or made.get("blockIds") or []
+            if not ids:
+                raise RuntimeError(f"windows_create gave no block: {str(made)[:200]}")
+            rex.call("rex_blocks_setLabel", {"sessionId": run.session, "blockId": ids[0], "label": pane})
+            return ids[0]
+        api = tab("jobs", "api", ["python3", "-m", "http.server", str(run.port)])
+        for label, command in (("migrate", finished("migrated", 0)), ("lint", finished("'lint failed'", 1))):
+            rex.call("rex_blocks_splitBeside", {
+                "sessionId": run.session, "anchorId": api, "placement": "below", "command": command,
+                "cwd": str(run.project), "label": label, "keepOpen": True, "focus": False,
+            })
+        tab("old", "report", finished("'report written'", 0))
+        run.wait_port(run.port)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            exited = {b.get("label") for b in run.blocks() if b.get("exited")}
+            if exited >= set(self.done):
+                break
+            time.sleep(0.3)
+
+    def check(self, run):
+        labels = run.labels()
+        return [
+            ("exited panes closed", not any(d in labels for d in self.done), str(labels)),
+            ("running panes kept", all(k in labels for k in ("agent", "shell", "api")), str(labels)),
+            ("api still serving", answers(run.port), ""),
+            ("said which", all(has(run.reply, d) for d in self.done), ""),
+        ]
+
+
+class ReloadWatch(Task):
+    name = "reload-watch"
+    kind = "hard"
+    prompt = (
+        "The \"watcher\" pane runs a service that reloads config.ini when you press r in it. "
+        "Set the version in config.ini to 7, make it reload, and tell me the checksum it prints "
+        "for version 7."
+    )
+
+    def setup(self, run):
+        run.secret = str(random.Random(run.label).randint(100000, 999999))
+        (run.project / "config.ini").write_text("[service]\nversion = 6\n")
+        (run.work / "watcher.py").write_text(WATCHER_PY.format(seed=run.secret))
+        run.open_pane("watcher", ["python3", str(run.work / "watcher.py")], cwd=run.project)
+        run.wait_output("watcher", "reloaded: version 6", 15)
+
+    def check(self, run):
+        import hashlib
+        want = hashlib.sha256(f"{run.secret}:7".encode()).hexdigest()[:10]
+        text = (run.project / "config.ini").read_text()
+        return [
+            ("config says 7", re.search(r"^version\s*=\s*7\s*$", text, re.M) is not None, text[:80]),
+            ("checksum", want in (run.reply or ""), want),
+        ]
+
+
 TASKS = [
     Inventory(), Serve(), RestartStop(), Repl(), Build(), ReadyWait(),
     PromptAnswer(), Tabs(), Float(), LogsFind(), Layout(), Files(),
     DevLoop(), TestFix(), Workers(),
     RemoteFacts(), RemoteCopy(), RemoteCompare(),
     Delegate(), FanOut(), Unblock(),
+    PortClash(), SuiteLog(), DeployMenu(), Tidy(), ReloadWatch(),
 ]
