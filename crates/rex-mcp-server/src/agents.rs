@@ -1636,7 +1636,10 @@ mod tests {
         let mut codex = agent();
         codex.process = Some("codex".into());
         assert_eq!(action_keys(&codex, "trust").unwrap(), ["enter"]);
-        assert!(action_keys(&codex, "approve").is_err());
+        // Its command approval: "1. Yes, proceed (y)" and "3. No, and tell Codex what to do
+        // differently (esc)".
+        assert_eq!(action_keys(&codex, "approve").unwrap(), ["y"]);
+        assert_eq!(action_keys(&codex, "deny").unwrap(), ["esc"]);
         // Clearing the input line works without a profile.
         assert_eq!(action_keys(&agent(), "clear").unwrap(), ["ctrl+u"]);
         let mut oc = agent();

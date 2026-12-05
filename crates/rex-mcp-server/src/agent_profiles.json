@@ -16,6 +16,8 @@
   "codex": {
     "names": ["codex"],
     "actions": {
+      "approve": { "keys": ["y"] },
+      "deny": { "keys": ["esc"] },
       "trust": { "keys": ["enter"] },
       "interrupt": { "keys": ["esc"] },
       "clear": { "keys": ["ctrl+u"] }
