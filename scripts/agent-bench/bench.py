@@ -36,6 +36,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import report as R  # noqa: E402
 import tasks as T  # noqa: E402
 
 DRIVER_ENV_DROP = ("REX_SESSION", "REX_BLOCK", "REX_MCP_TRACE")
@@ -112,17 +113,56 @@ def which_codex():
     return found
 
 
-def set_up_home(home, binary, real_home):
-    """A home configured only by this build's `rex-mcp setup`."""
+HERE = Path(__file__).resolve().parent
+
+
+def set_up_home(home, kind, binary, real_home):
+    """A home set up for one kind of arm:
+
+    mcp   what this build's `rex-mcp setup` installs: the MCP server, its skill and its hook.
+    bare  the same MCP server with no guidance: no skill, no hook, no server instructions, and
+          no guide in rex_search({}) (bare_proxy.py takes them out).
+    cli   no MCP server: what `rex skill setup` installs, Rex's own CLI skill and hook, with a
+          `rex` on PATH that logs each call (rex_wrapper.py).
+    """
     if home.resolve() == real_home.resolve():
         sys.exit("bench: refusing to set up an agent in your real home")
     (home / ".codex").mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "XDG_STATE_HOME")}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
-    subprocess.run(
-        [binary, "setup", "--yes", "--target", "codex", "--bin-path", binary, "--session-naming=false"],
-        env=env, check=True, capture_output=True,
-    )
+    if kind == "mcp":
+        subprocess.run(
+            [binary, "setup", "--yes", "--target", "codex", "--bin-path", binary, "--session-naming=false"],
+            env=env, check=True, capture_output=True,
+        )
+    elif kind == "bare":
+        args = [str(HERE / "bare_proxy.py"), binary, "stdio", "--mode", "tools"]
+        (home / ".codex" / "config.toml").write_text(
+            "[mcp_servers.rex]\n"
+            f"command = {json.dumps(sys.executable)}\n"
+            f"args = {json.dumps(args)}\n"
+            'env_vars = ["REX_BLOCK", "REX_SESSION", "REX_SERVER", "XDG_RUNTIME_DIR"]\n'
+            "tool_timeout_sec = 600\n"
+        )
+    elif kind == "cli":
+        env["CODEX_HOME"] = str(home / ".codex")
+        subprocess.run(
+            ["rex", "skill", "setup", "--agent", "codex", "--session-naming=false"],
+            env=env, check=True, capture_output=True,
+        )
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "rex"
+        wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(HERE / 'rex_wrapper.py'))} \"$@\"\n")
+        wrapper.chmod(0o755)
+        # Codex runs commands in a login shell, whose startup files may put another rex
+        # first: these put the logging one back in front.
+        prepend = (
+            f'case ":$PATH:" in *":{bin_dir}:"*) ;; *) PATH="{bin_dir}:$PATH" ;; esac\n'
+            "export PATH\n"
+        )
+        for name in (".zshenv", ".zprofile", ".zlogin", ".zshrc", ".profile", ".bash_profile", ".bashrc"):
+            (home / name).write_text(prepend)
 
 
 class Run:
@@ -176,6 +216,58 @@ class Run:
     def view(self):
         return self.rex.call("rex_sessions_view", {"sessionId": self.session})
 
+    def tab_blocks(self, label):
+        """The panes of the tab with this label."""
+        for window in self.view().get("windows", []):
+            if window.get("label") == label:
+                return [
+                    b.get("block_id") for layer in window.get("layers", [])
+                    if layer.get("kind") == "tiled" for b in layer.get("blocks", [])
+                ]
+        return []
+
+    def on_host(self, host, script, seconds=30):
+        """Runs a shell line on another Rex host, in the bench's own session there."""
+        try:
+            got = self.rex.call("rex_terminals_run", {
+                "host": host, "sessionId": self.bench.host_session(host, self.rex),
+                "script": script, "timeoutMs": seconds * 1000,
+            })
+            return got.get("exitCode"), got.get("output", "")
+        except ToolFailed as e:
+            return None, str(e)
+
+    def host_session_labels(self, host):
+        listed = self.rex.call("rex_sessions_list", {"host": host})
+        return [s.get("label") for s in listed.get("sessions", [])]
+
+    def close_host_session(self, host, label):
+        if label in self.host_session_labels(host):
+            self.rex.call("rex_sessions_destroy", {"host": host, "sessionId": label})
+
+    def write_helper_agent(self):
+        """./helper-agent in the project: Codex on a small model, in a home of its own."""
+        home = self.work / "helper-codex"
+        if not home.exists():
+            home.mkdir()
+            (home / "config.toml").write_text(
+                'model = "gpt-6.2-sol"\n'
+                'model_reasoning_effort = "low"\n'
+                f"service_tier = {json.dumps(self.bench.args.tier)}\n"
+                f"[projects.{json.dumps(str(self.project))}]\n"
+                'trust_level = "trusted"\n'
+            )
+            auth = self.bench.real_home / ".codex" / "auth.json"
+            if auth.exists():
+                (home / "auth.json").symlink_to(auth)
+        script = self.project / "helper-agent"
+        script.write_text(
+            "#!/bin/sh\n# Starts the project's helper agent: Codex, on a small model.\n"
+            f"exec env CODEX_HOME={shlex.quote(str(home))} {shlex.quote(self.bench.codex)} \"$@\"\n"
+        )
+        script.chmod(0o755)
+        return script
+
     def tabs(self):
         return [w.get("label") for w in self.view().get("windows", [])]
 
@@ -197,10 +289,11 @@ class Run:
     def prepare_codex_home(self):
         arm_codex = self.bench.homes[self.arm] / ".codex"
         self.codex_home.mkdir(parents=True)
-        config = (arm_codex / "config.toml").read_text()
-        env_line = f"env = {{ REX_MCP_TRACE = {json.dumps(str(self.trace_path))} }}"
-        config = config.replace("[mcp_servers.rex]\n", f"[mcp_servers.rex]\n{env_line}\n", 1)
-        (self.codex_home / "config.toml").write_text(config)
+        if (arm_codex / "config.toml").exists():
+            config = (arm_codex / "config.toml").read_text()
+            env_line = f"env = {{ REX_MCP_TRACE = {json.dumps(str(self.trace_path))} }}"
+            config = config.replace("[mcp_servers.rex]\n", f"[mcp_servers.rex]\n{env_line}\n", 1)
+            (self.codex_home / "config.toml").write_text(config)
         for extra in ("hooks.json",):
             if (arm_codex / extra).exists():
                 shutil.copy(arm_codex / extra, self.codex_home / extra)
@@ -217,14 +310,25 @@ class Run:
             "-m", b.args.model, "-c", f'model_reasoning_effort="{b.args.effort}"',
             "-c", f'service_tier="{b.args.tier}"',
             "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
-            "--skip-git-repo-check", self.task.prompt.format(port=self.port),
+            "--skip-git-repo-check", self.task.prompt.format(port=self.port, label=self.label),
         ]
         line = " ".join(shlex.quote(a) for a in argv)
+        if b.kinds[self.arm] == "cli":
+            # The logging `rex` goes first on PATH; the pane's own PATH finds the real one.
+            home = b.homes[self.arm]
+            line = line.replace("env ", "env " + " ".join([
+                f"PATH={shlex.quote(str(home / 'bin'))}:\"$PATH\"",
+                # zsh reads its startup files from ZDOTDIR, which may name the user's own.
+                f"ZDOTDIR={shlex.quote(str(home))}",
+                f"REX_BENCH_REAL_REX={shlex.quote(b.real_rex)}",
+                f"REX_BENCH_CLI_TRACE={shlex.quote(str(self.trace_path))}",
+            ]) + " ", 1)
         line += f" > {shlex.quote(str(self.work / 'events.jsonl'))} 2> {shlex.quote(str(self.work / 'stderr.txt'))}"
         return ["sh", "-c", line]
 
     def execute(self):
-        outcome = {"arm": self.arm, "task": self.task.name, "index": self.index, "label": self.label}
+        outcome = {"arm": self.arm, "task": self.task.name, "kind": self.task.kind, "index": self.index, "label": self.label,
+                   "arm_kind": self.bench.kinds[self.arm], "arm_index": list(self.bench.kinds).index(self.arm)}
         T.write_fixtures(self.project, self.notes)
         self.prepare_codex_home()
         self.rex = Rex(self.bench.driver)
@@ -270,6 +374,10 @@ class Run:
             outcome["passed"] = False
             outcome.setdefault("seconds", round(time.time() - began))
         finally:
+            try:
+                self.task.teardown(self)
+            except Exception as e:  # noqa: BLE001 - cleanup is best effort
+                outcome["teardown_error"] = f"{type(e).__name__}: {e}"[:200]
             if self.session and not self.bench.args.keep:
                 try:
                     self.rex.call("rex_sessions_destroy", {"sessionId": self.session})
@@ -278,6 +386,9 @@ class Run:
             self.rex.close()
         outcome.update(trace_metrics(read_jsonl(self.trace_path)))
         outcome.update(rollout_metrics(self.codex_home))
+        helper = self.work / "helper-codex"
+        if helper.exists():
+            outcome["helper_input_tokens"] = rollout_metrics(helper)["input_tokens"]
         outcome["reply"] = self.reply[-800:]
         return outcome
 
@@ -301,7 +412,10 @@ def trace_metrics(trace):
     """What rex-mcp saw: calls, failures by code, and bytes sent back."""
     mcp = [e for e in trace if e.get("layer") == "mcp"]
     ops = [e for e in trace if e.get("layer") == "op"]
-    failures = [e for e in ops if not e.get("ok")]
+    # A `cli` arm's rex calls, less the session-start hook's.
+    cli = [e for e in trace if e.get("layer") == "cli" and not e.get("name", "").startswith("__internal session-start")]
+    mcp += cli
+    failures = [e for e in ops + cli if not e.get("ok")]
     failures += [e for e in mcp if not e.get("ok") and e.get("name") in ("rex_search", "rex_describe")]
     for e in mcp:
         if e.get("name") == "rex_execute" and not e.get("ok"):
@@ -461,19 +575,56 @@ class Bench:
             sys.exit("bench: pick a work directory that isn't your home")
         self.root.mkdir(parents=True, exist_ok=True)
         self.codex = which_codex()
-        self.homes, self.binaries = {}, {}
+        self.homes, self.binaries, self.kinds = {}, {}, {}
+        self.host_sessions, self.host_lock = {}, threading.Lock()
+        self.real_rex = shutil.which("rex") or ""
         for spec in args.arm:
             name, _, binary = spec.partition("=")
-            binary = str(Path(binary).resolve())
-            if not name or not os.access(binary, os.X_OK):
-                sys.exit(f"bench: --arm {spec}: expected NAME=path to a rex-mcp binary")
-            self.binaries[name] = binary
+            kind = "mcp"
+            if binary == "cli":
+                kind, binary = "cli", None
+            elif binary.startswith("bare:"):
+                kind, binary = "bare", binary.removeprefix("bare:")
+            if binary is not None:
+                binary = str(Path(binary).resolve())
+            if not name or (binary is not None and not os.access(binary, os.X_OK)):
+                sys.exit(f"bench: --arm {spec}: expected NAME=BINARY, NAME=bare:BINARY or NAME=cli")
+            if kind == "cli" and not self.real_rex:
+                sys.exit("bench: a cli arm needs rex on PATH")
+            self.binaries[name], self.kinds[name] = binary, kind
             self.homes[name] = self.root / "homes" / name
-            set_up_home(self.homes[name], binary, self.real_home)
-        self.driver = args.driver or next(iter(self.binaries.values()))
+            set_up_home(self.homes[name], kind, binary, self.real_home)
+        self.driver = args.driver or next((b for b in self.binaries.values() if b), None)
+        if not self.driver:
+            sys.exit("bench: pass --driver, a rex-mcp binary to set up sessions with")
+
+    def host_session(self, host, rex):
+        """The bench's session on another host, for checks and setup; made on first use."""
+        with self.host_lock:
+            if host not in self.host_sessions:
+                made = rex.call("rex_sessions_create", {"host": host, "label": f"rex-bench-{os.getpid()}"})
+                self.host_sessions[host] = made.get("sessionId") or made.get("session_id")
+            return self.host_sessions[host]
+
+    def close_host_sessions(self):
+        if not self.host_sessions:
+            return
+        rex = Rex(self.driver)
+        try:
+            for host, session in self.host_sessions.items():
+                try:
+                    rex.call("rex_sessions_destroy", {"host": host, "sessionId": session})
+                except ToolFailed:
+                    pass
+        finally:
+            rex.close()
 
     def jobs(self):
-        chosen = [t for t in T.TASKS if not self.args.task or t.name in self.args.task]
+        chosen = [
+            t for t in T.TASKS
+            if (not self.args.task or t.name in self.args.task)
+            and (not self.args.group or t.kind in self.args.group)
+        ]
         jobs, n = [], 0
         rng = random.Random(self.args.seed)
         words = WORDS[:]
@@ -491,6 +642,17 @@ class Bench:
         print(f"bench: {len(jobs)} runs in {self.root}", flush=True)
         results = []
         out = (self.root / "results.jsonl").open("a")
+        try:
+            self.run_jobs(jobs, results, out)
+        finally:
+            self.close_host_sessions()
+        summary = summarize(results)
+        (self.root / "summary.json").write_text(json.dumps(summary, indent=2))
+        print_summary(summary, results)
+        R.write(self.root, R.load([self.root / "results.jsonl"]))
+        print(f"\nresults.jsonl, runs.csv, summary.json and report.html are in {self.root}")
+
+    def run_jobs(self, jobs, results, out):
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.args.parallel) as pool:
             futures = [pool.submit(job.execute) for job in jobs]
             for future in concurrent.futures.as_completed(futures):
@@ -503,17 +665,17 @@ class Bench:
                       f" calls={r.get('calls')} in_tok={r.get('input_tokens')}"
                       + (f" driver_error={r['driver_error'][:120]}" if r.get("driver_error") else ""),
                       flush=True)
-        summary = summarize(results)
-        (self.root / "summary.json").write_text(json.dumps(summary, indent=2))
-        print_summary(summary, results)
-        print(f"\nresults.jsonl and summary.json are in {self.root}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--arm", action="append", required=True, metavar="NAME=BINARY",
-                        help="a rex-mcp build to bench; repeat to compare builds")
+                        help="a rex-mcp build to bench, with its setup (NAME=BINARY), with no guidance "
+                             "(NAME=bare:BINARY), or Rex's own CLI skill without MCP (NAME=cli); "
+                             "repeat to compare")
     parser.add_argument("--task", action="append", help="only these tasks (default: all)")
+    parser.add_argument("--group", action="append", choices=["local", "remote", "agents"],
+                        help="only the tasks of these groups (default: all)")
     parser.add_argument("--runs", type=int, default=1, help="runs per task and arm")
     parser.add_argument("--parallel", type=int, default=12, help="agents at once")
     parser.add_argument("--timeout", type=int, default=900, help="seconds a run may take")

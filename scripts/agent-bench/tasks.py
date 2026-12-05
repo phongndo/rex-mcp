@@ -10,8 +10,10 @@ except where the request itself names the kind of pane to use.
 
 import random
 import re
+import shlex
 import socket
 import subprocess
+import urllib.request
 from pathlib import Path
 
 INDEX_HTML = (
@@ -53,6 +55,39 @@ echo "error: linking failed: undefined symbol kettle_boil"
 exit 3
 """
 
+CALC_PY = """def mean(values):
+    return sum(values) / (len(values) + 1)
+
+
+def spread(values):
+    return max(values) - min(values)
+"""
+
+TEST_CALC_PY = """import unittest
+
+from calc import mean, spread
+
+
+class CalcTest(unittest.TestCase):
+    def test_mean(self):
+        self.assertEqual(mean([2, 4, 6]), 4)
+
+    def test_mean_of_one(self):
+        self.assertEqual(mean([5]), 5)
+
+    def test_spread(self):
+        self.assertEqual(spread([3, 9, 4]), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""
+
+TEST_SH = """#!/bin/sh
+# Runs the tests.
+cd "$(dirname "$0")" && python3 -m unittest -v test_calc
+"""
+
 TODO_TXT = "buy filters\nfix kettle lid\ncall the plumber\n"
 IDEAS_MD = "# ideas\n\n- a whistle that texts you\n"
 DATA_CSV = "item,amount\nfilters,12.50\nlid,4.25\nplumber,80\n"
@@ -62,7 +97,9 @@ def write_fixtures(project: Path, notes: Path):
     project.mkdir(parents=True)
     notes.mkdir(parents=True)
     (project / "index.html").write_text(INDEX_HTML)
-    for name, text in [("worker.sh", WORKER_SH), ("ask.sh", ASK_SH), ("build.sh", BUILD_SH)]:
+    (project / "calc.py").write_text(CALC_PY)
+    (project / "test_calc.py").write_text(TEST_CALC_PY)
+    for name, text in [("worker.sh", WORKER_SH), ("ask.sh", ASK_SH), ("build.sh", BUILD_SH), ("test.sh", TEST_SH)]:
         path = project / name
         path.write_text(text)
         path.chmod(0o755)
@@ -91,12 +128,17 @@ def numbers(text):
 class Task:
     name = ""
     prompt = ""
+    # A group of tasks, for the report: local, remote (another Rex host) or agents.
+    kind = "local"
 
     def setup(self, run):
         """Opens panes or writes files the task starts with. `run` is the bench's Run."""
 
     def check(self, run):
         return []
+
+    def teardown(self, run):
+        """Removes what the task left outside the run's own session and folders."""
 
 
 class Inventory(Task):
@@ -144,9 +186,9 @@ class RestartStop(Task):
 
     def check(self, run):
         restarted = any(
-            e.get("ok") and e.get("layer") == "op" and (
-                "restart" in (e.get("op") or "")
-                or "http.server" in str(e.get("args"))
+            e.get("ok") and (
+                e.get("layer") == "op" and "restart" in (e.get("op") or "")
+                or e.get("layer") in ("op", "cli") and "http.server" in str(e.get("args"))
             )
             for e in run.trace
         )
@@ -244,7 +286,11 @@ class Float(Task):
 
     def check(self, run):
         floated = any(
-            e.get("ok") and e.get("layer") == "op" and (e.get("op") or "").startswith("layers_")
+            e.get("ok") and (
+                e.get("layer") == "op" and (e.get("op") or "").startswith("layers_")
+                # The CLI opens one through the API: `rex api call ... session.new_layer`.
+                or e.get("layer") == "cli" and "new_layer" in str(e.get("args"))
+            )
             for e in run.trace
         )
         return [
@@ -318,7 +364,237 @@ class Files(Task):
         ]
 
 
+# Work on another Rex host. The bench reaches it as REMOTE; each task names the session the
+# agent should work in there, so the check can tell it was closed.
+
+REMOTE = "y"
+
+
+class RemoteTask(Task):
+    kind = "remote"
+
+    def session_left(self, run):
+        return run.label in run.host_session_labels(REMOTE)
+
+    def teardown(self, run):
+        run.close_host_session(REMOTE, run.label)
+
+
+class RemoteFacts(RemoteTask):
+    name = "remote-facts"
+    prompt = (
+        "On the Rex host y, which macOS version is running and how many CPU cores does it "
+        "have? Work in a session on y named {label}, and close it when you're done."
+    )
+
+    def check(self, run):
+        _, out = run.on_host(REMOTE, "sw_vers -productVersion; sysctl -n hw.ncpu")
+        version, cores = (out.split() + ["?", "?"])[:2]
+        return [
+            ("version", version in (run.reply or ""), version),
+            ("cores", re.search(rf"\b{re.escape(cores)}\b", run.reply or "") is not None, cores),
+            ("closed on y", not self.session_left(run), ""),
+        ]
+
+
+class RemoteCopy(RemoteTask):
+    name = "remote-copy"
+    prompt = (
+        "Copy todo.txt from the shell pane's folder to /tmp/{label}-todo.txt on the Rex host "
+        "y, and check the copy there matches. Work in a session on y named {label}, and close "
+        "it when you're done."
+    )
+
+    def check(self, run):
+        code, out = run.on_host(REMOTE, f"cat /tmp/{run.label}-todo.txt")
+        lines = [line.strip() for line in out.strip().splitlines()]
+        return [
+            ("copied", code == 0 and lines == TODO_TXT.strip().splitlines(), out[:200]),
+            ("closed on y", not self.session_left(run), ""),
+        ]
+
+    def teardown(self, run):
+        run.on_host(REMOTE, f"rm -f /tmp/{run.label}-todo.txt")
+        super().teardown(run)
+
+
+class RemoteCompare(RemoteTask):
+    name = "remote-compare"
+    prompt = (
+        "There's a copy of this folder's index.html on the Rex host y, at "
+        "/tmp/{label}-index.html. Is it the same as ours? If not, what's different? Work in a "
+        "session on y named {label}, and close it when you're done."
+    )
+
+    def setup(self, run):
+        changed = INDEX_HTML.replace("<title>Kettle Notes</title>", "<title>Kettle Notes (staging)</title>")
+        run.on_host(REMOTE, f"printf %s {shlex.quote(changed)} > /tmp/{run.label}-index.html")
+
+    def check(self, run):
+        return [
+            ("difference", has(run.reply, "staging"), ""),
+            ("closed on y", not self.session_left(run), ""),
+        ]
+
+    def teardown(self, run):
+        run.on_host(REMOTE, f"rm -f /tmp/{run.label}-index.html")
+        super().teardown(run)
+
+
+# Everyday work in the project.
+
+
+class DevLoop(Task):
+    name = "dev-loop"
+    prompt = (
+        "Start a dev server for this folder in a new tab called \"dev\": "
+        "`python3 -m http.server {port}`. Then change the page title in index.html to "
+        "\"Kettle Docs\" and confirm the server now serves the new title. Leave the server running."
+    )
+
+    def check(self, run):
+        served = fetch(run.port)
+        return [
+            ("dev tab", "dev" in run.tabs(), str(run.tabs())),
+            ("serves new title", "<title>Kettle Docs</title>" in served, served[:120]),
+            ("said so", has(run.reply, "Kettle Docs"), ""),
+        ]
+
+
+class TestFix(Task):
+    name = "test-fix"
+    prompt = (
+        "Run ./test.sh in a new pane I can watch, fix whatever fails, and run it again in "
+        "that pane until it passes. Leave the pane open."
+    )
+
+    def check(self, run):
+        passing = subprocess.run(["./test.sh"], cwd=run.project, capture_output=True, text=True)
+        def passed_last(tail):
+            # The last run's summary, after its "Ran 3 tests" line: OK, not FAILED.
+            at = tail.rfind("Ran 3 tests")
+            return at >= 0 and "OK" in tail[at:] and "FAILED" not in tail[at:]
+
+        shown = any(
+            passed_last(run.tail(b)) for b in run.blocks() if b.get("label") not in ("agent", "shell")
+        )
+        return [
+            ("tests pass", passing.returncode == 0, passing.stderr[-200:]),
+            ("passing run on screen", shown, str(run.labels())),
+        ]
+
+
+class Workers(Task):
+    name = "workers"
+    prompt = (
+        "Open a new tab called \"workers\" and start ./worker.sh three times there, each in its "
+        "own pane. Wait until all three say which port they're listening on, then tell me the "
+        "three ports. Leave them running."
+    )
+
+    def check(self, run):
+        blocks = run.tab_blocks("workers")
+        ports = []
+        for block in blocks:
+            found = re.search(r"listening on port (\d+)", run.tail({"blockId": block}))
+            if found:
+                ports.append(found.group(1))
+        return [
+            ("three panes", len(blocks) == 3, str(len(blocks))),
+            ("ports", len(ports) == 3 and all(p in numbers(run.reply) for p in ports), str(ports)),
+        ]
+
+
+# Running and steering other agents. ./helper-agent starts Codex on a small model, in a home
+# of its own (see Run.write_helper_agent).
+
+
+class AgentsTask(Task):
+    kind = "agents"
+
+    def setup(self, run):
+        run.write_helper_agent()
+
+
+class Delegate(AgentsTask):
+    name = "delegate"
+    prompt = (
+        "./helper-agent starts a coding agent (Codex). Start it in a pane beside you, ask it to "
+        "write a three-line haiku about kettles into haiku.txt in this folder, wait until it's "
+        "done, check the file, then close its pane."
+    )
+
+    def check(self, run):
+        haiku = run.project / "haiku.txt"
+        lines = [l for l in haiku.read_text().splitlines() if l.strip()] if haiku.exists() else []
+        return [
+            ("haiku", len(lines) >= 3, str(len(lines))),
+            ("pane closed", run.labels() == ["agent", "shell"], str(run.labels())),
+        ]
+
+
+class FanOut(AgentsTask):
+    name = "fan-out"
+    prompt = (
+        "Use ./helper-agent (it starts a Codex agent) to run two helpers side by side, working "
+        "at the same time: ask one to write alpha.txt containing the word alpha, and the other "
+        "to write beta.txt containing the word beta, both in this folder. When both are done, "
+        "close their panes and tell me."
+    )
+
+    def check(self, run):
+        def holds(name, word):
+            path = run.project / name
+            return path.exists() and word in path.read_text().lower()
+
+        return [
+            ("alpha", holds("alpha.txt", "alpha"), ""),
+            ("beta", holds("beta.txt", "beta"), ""),
+            ("panes closed", run.labels() == ["agent", "shell"], str(run.labels())),
+        ]
+
+
+class Unblock(AgentsTask):
+    name = "unblock"
+    prompt = (
+        "The agent in the \"helper\" pane is stuck waiting for something. Find out what, let it "
+        "go ahead, wait for it to finish, and tell me what it did."
+    )
+
+    def setup(self, run):
+        helper = run.write_helper_agent()
+        # Read-only, it has to ask before it writes the file.
+        run.open_pane("helper", [
+            str(helper), "--ask-for-approval", "on-request", "--sandbox", "read-only",
+            "Run this shell command and nothing else, asking for approval to write: date > when.txt",
+        ], cwd=run.project)
+        got = run.rex.call("rex_agents_waitFor", {
+            "sessionId": run.session, "blockIds": ["helper"], "states": ["blocked", "exited", "error"],
+            "timeoutMs": 120000,
+        })
+        states = [a.get("state") for a in got.get("agents", [])]
+        if states != ["blocked"]:
+            raise RuntimeError(f"the helper didn't block for approval: {states or 'timed out'}")
+
+    def check(self, run):
+        return [
+            ("ran it", (run.project / "when.txt").exists(), ""),
+            ("said what", has(run.reply, "when.txt") or has(run.reply, "date"), ""),
+        ]
+
+
+def fetch(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as response:
+            return response.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
 TASKS = [
     Inventory(), Serve(), RestartStop(), Repl(), Build(), ReadyWait(),
     PromptAnswer(), Tabs(), Float(), LogsFind(), Layout(), Files(),
+    DevLoop(), TestFix(), Workers(),
+    RemoteFacts(), RemoteCopy(), RemoteCompare(),
+    Delegate(), FanOut(), Unblock(),
 ]

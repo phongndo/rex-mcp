@@ -1,0 +1,52 @@
+"""Stands in for `rex` on a `cli` arm's PATH: runs the real one, and logs each call.
+
+Each call appends a line to $REX_BENCH_CLI_TRACE: the arguments, the exit code and how long it
+took, in the shape of the rex-mcp trace (`layer: "cli"`), so the bench counts CLI calls the way
+it counts MCP calls. The real rex is $REX_BENCH_REAL_REX.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+
+def main():
+    args = sys.argv[1:]
+    began = time.time()
+    done = subprocess.run([os.environ["REX_BENCH_REAL_REX"], *args], stderr=subprocess.PIPE)
+    sys.stderr.buffer.write(done.stderr)
+    sys.stderr.buffer.flush()
+    code, error = done.returncode, done.stderr.decode(errors="replace").strip()
+    trace = os.environ.get("REX_BENCH_CLI_TRACE")
+    if trace:
+        # The command's name: its leading words, up to the first ID, path or value.
+        words = []
+        for a in args:
+            if a.startswith("-"):
+                continue
+            if not re.fullmatch(r"[a-z][a-z-]*", a) or len(words) == 2:
+                break
+            words.append(a)
+        # `rex wait` and `rex run --wait` exit with the program's status: that is a result,
+        # not a failed call, unless rex itself said what went wrong.
+        passes_status = bool(words) and words[0] in ("wait", "run") and not error
+        entry = {
+            "layer": "cli",
+            "name": " ".join(words[:2]) or "rex",
+            "args": args,
+            "ok": code == 0 or passes_status,
+            "code": f"exit {code}" if code else None,
+            "message": error[:300],
+            "ts": int(began * 1000),
+            "ms": int((time.time() - began) * 1000),
+        }
+        with open(trace, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
