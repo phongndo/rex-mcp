@@ -543,12 +543,12 @@ The tools use Rex's words, as `rex_<namespace>_<operation>`, where the namespace
 
 - Act on the session and pane the user names, and otherwise on `here`. Leave out `sessionId` to act on the session of the pane you name, or on your own. Outside Rex there is no `here`: create a named session with `rex_sessions_create` (it opens with one terminal) and tell the user the session's name.
 - To run a command and get its exit code and output, use `rex_terminals_run`. If it returns `timedOut: true`, the program is still running in the returned `blockId`: wait with `rex_terminals_waitForExit` or tail it with `rex_terminals_follow`.
-- Before you type into a pane you didn't open, check what it runs: `rex_sessions_listBlocks({ details: true })` gives each terminal's `cwd`, `program` and whether it `exited`.
+- Before you type into a pane you didn't open, or read files in its folder, check it: `rex_sessions_listBlocks({ details: true })` gives each terminal's `cwd`, `program` and whether it `exited`. `readFile` and `listDir` read a relative path in the folder of the pane you name.
 - To restart a pane's program, such as a dev server, use `rex_terminals_restart`: the new terminal takes the old one's place and label. Leave out the command for a pane you started with one, and pass it otherwise.
 - To type into a pane that's already open, use `rex_terminals_writeLine` and pass its `markId` as `since` to `rex_terminals_waitForOutput`, so earlier output can't match.
 - To work on another machine, pass `host` on every operation against it, including waits and cleanup. There is no `here` on another host, so pass `sessionId` too.
-- To run or steer another agent, use the agents tools (`rex_agents_start`, `rex_agents_act`, `rex_agents_waitFor`) rather than reading its screen.
-- Close the panes and sessions you opened when you're done.
+- To run or steer another agent, use the agents tools (`rex_agents_start`, `rex_agents_act`, `rex_agents_waitFor`) rather than reading its screen or polling for its files: `rex_agents_waitFor` says when it's done.
+- Close the panes and sessions you opened when you're done. A pane opened on a program rather than a shell closes itself when the program exits.
 
 Where you'd reach for a `rex` command, use its tool instead:
 

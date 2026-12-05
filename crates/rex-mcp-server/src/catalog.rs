@@ -14,16 +14,16 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 /// What every agent is told, in both modes.
 macro_rules! common_instructions {
     () => {
-        r#"Rex MCP drives Rex, a terminal multiplexer, on this machine and on other Rex hosts. Use it rather than the `rex` CLI.
+        r#"Rex MCP drives Rex, a terminal multiplexer, here and on other Rex hosts. Use it, not the `rex` CLI.
 
-Rex's words: a session is a workspace, a window is a tab, a block is a pane, a terminal is a block that runs a shell or a program, a layer is a floating pane, and a label is the name any of them shows (renaming is setLabel). Tools are rex_<namespace>_<operation>: panes are rex_blocks_* (splitBeside, close, zoom, move, setLabel), tabs rex_windows_* (create, close, setLabel), what runs in a pane and the files on its machine rex_terminals_* (run, writeLine, sendKeys, readTail, waitForOutput, readFile, listDir), and what a session holds rex_sessions_view (tabs and panes) and rex_sessions_listBlocks (with details: true, what each pane runs). rex_search lists the tools you may use.
+Rex's words: a session is a workspace, a window a tab, a block a pane, a terminal a block that runs a shell or a program, a layer a floating pane, and a label the name any of them shows (renaming is setLabel). Tools are rex_<namespace>_<operation>: panes are rex_blocks_* (splitBeside, close, zoom, move, setLabel), tabs rex_windows_* (create, close, setLabel), what runs in a pane and the files on its machine rex_terminals_* (run, writeLine, sendKeys, readTail, waitForOutput, readFile, listDir), and what a session holds rex_sessions_view and rex_sessions_listBlocks (with details: true, each pane's cwd and program).
 
-- rex_search({}) returns `here`, your own session and pane. Leave out sessionId to act in your own session. IDs also take a label or the end of an ID.
-- rex_terminals_run runs a command in a new pane, waits for it to exit and returns its exit code and output.
-- For a program that keeps running or asks for input, rex_terminals_writeLine returns a markId: pass it as `since` to rex_terminals_waitForOutput so only new output matches. Waits take timeoutMs and return { timedOut: true } rather than failing.
-- rex_terminals_sendKeys presses keys such as ctrl+c. rex_tunnels_fetch sends HTTP to a port on the Rex machine.
-- Errors start with a stable code, such as RexSessionNotFound. ApprovalRequired: give the user its approvalId and call rex_approvals_wait; never retry the call.
-- Pass `host` to work on another Rex host. To run another agent, such as Claude Code or Codex, use rex_agents_start, rex_agents_act and rex_agents_waitFor rather than reading its screen."#
+- rex_search({}) lists the tools you may use and returns `here`, your own session and pane. Leave out sessionId for your own session. IDs also take a label or an ID's end.
+- rex_terminals_run runs a command in a new pane and returns its exit code and output. A pane started on a program closes when it exits.
+- For a program that keeps running or reads input, rex_terminals_writeLine returns a markId: pass it as `since` to rex_terminals_waitForOutput so only new output matches. Waits take timeoutMs and return { timedOut: true } rather than failing.
+- readFile and listDir resolve relative paths in the named pane's folder. rex_terminals_sendKeys presses keys such as ctrl+c. rex_tunnels_fetch sends HTTP to a port on the Rex machine.
+- Errors start with a stable code. ApprovalRequired: give the user its approvalId and call rex_approvals_wait; never retry the call.
+- Pass `host` to reach another Rex host. To run another agent, use rex_agents_start, rex_agents_act and rex_agents_waitFor rather than reading its screen or polling its files."#
     };
 }
 
