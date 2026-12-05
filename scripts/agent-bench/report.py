@@ -139,7 +139,7 @@ def build(runs, history, base=None):
     bases = {}
     for arm in arms:
         bases.setdefault(harness[arm], arm)
-    order = {"local": 0, "remote": 1, "agents": 2}
+    order = {"local": 0, "remote": 1, "agents": 2, "hard": 3}
     tasks = sorted(
         {(r["task"], r.get("kind", "local")) for r in runs},
         key=lambda t: (order.get(t[1], 9), t[0]),
