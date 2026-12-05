@@ -2314,11 +2314,11 @@ impl RexDispatcher {
                     "side": side,
                     "layout": layout,
                 });
-                if let Some(anchor) = args.anchor_id {
-                    payload["anchor_id"] = Value::String(anchor);
-                }
-                if let Some(wid) = args.window_id {
-                    payload["window_id"] = Value::String(wid);
+                // Rex takes an anchor or a window, not both; the anchor names its own window.
+                match (args.anchor_id, args.window_id) {
+                    (Some(anchor), _) => payload["anchor_id"] = Value::String(anchor),
+                    (None, Some(window)) => payload["window_id"] = Value::String(window),
+                    (None, None) => {}
                 }
                 if let Some(ratio) = args.ratio {
                     payload["ratio"] = json!(ratio);

@@ -907,7 +907,9 @@ pub struct SplitBesideArgs {
     pub session_id: Id,
     /// Block (ID, label or end of its ID) or split ID to place beside; defaults to the focused block.
     pub anchor_id: Option<String>,
-    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2.
+    /// Rex window: its ID (window:<uuid>), its label, or its position, such as 2. Without
+    /// `anchorId`, the pane goes beside that window's focused block; an anchor already names
+    /// its window, so this is left out then.
     pub window_id: Option<String>,
     /// Where the new pane goes beside the anchor. Defaults to right, as `rex split` does.
     pub placement: Option<Placement>,
