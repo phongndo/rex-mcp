@@ -1,5 +1,5 @@
 {
-  "api_revision": 24,
+  "api_revision": 31,
   "methods": {
     "block.close": {
       "additionalProperties": false,
@@ -352,7 +352,7 @@
                   ]
                 },
                 "kind": {
-                  "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), or 'anonymous' (not identified). Show a kind you don't know by its name.",
+                  "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), 'paired_device' (a paired device), or 'anonymous' (not identified). Show a kind you don't know by its name.",
                   "type": "string"
                 },
                 "login_name": {
@@ -399,7 +399,7 @@
                   ]
                 },
                 "transport": {
-                  "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', or 'tailscale'. A login server passes it on unchanged.",
+                  "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', 'tailscale', or 'pairing'. A login server passes it on unchanged. Show a transport you don't know by its name.",
                   "type": "string"
                 },
                 "uid": {
@@ -749,7 +749,7 @@
                     ]
                   },
                   "kind": {
-                    "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), or 'anonymous' (not identified). Show a kind you don't know by its name.",
+                    "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), 'paired_device' (a paired device), or 'anonymous' (not identified). Show a kind you don't know by its name.",
                     "type": "string"
                   },
                   "login_name": {
@@ -796,7 +796,7 @@
                     ]
                   },
                   "transport": {
-                    "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', or 'tailscale'. A login server passes it on unchanged.",
+                    "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', 'tailscale', or 'pairing'. A login server passes it on unchanged. Show a transport you don't know by its name.",
                     "type": "string"
                   },
                   "uid": {
@@ -1632,7 +1632,7 @@
                 "type": "boolean"
               },
               "command": {
-                "description": "The command that starts the program again, as a list of arguments that begins with the program. It can hold a secret, such as a token passed as a flag, so don't log it.",
+                "description": "The command that starts the program again, as a list of arguments that begins with the program. For a trusted record, it is the command a restart would run, which Rex builds from the rule and the command line the process was started with. Otherwise it is the reported command, or only the program's name for a detected record. It can hold a secret, such as a token passed as a flag, so don't log it.",
                 "items": {
                   "type": "string"
                 },
@@ -1641,6 +1641,13 @@
               "cwd": {
                 "description": "The directory to run the command in. Left out when it isn't known, and the program then starts where a new shell would.",
                 "type": "string"
+              },
+              "env": {
+                "description": "The environment variables a restart would set for command, as NAME=value entries sorted by name. Set only for a trusted record, and left out when there are none. Rex reads them from the environment the process was started with, and the trust rule decides which of them come back. A value can hold a secret, so don't log it.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "owner": {
                 "additionalProperties": false,
@@ -1666,20 +1673,31 @@
                 "type": "string"
               },
               "reported_at": {
-                "description": "The time the report gave, as an RFC 3339 timestamp.",
+                "description": "The time the report gave, as an RFC 3339 timestamp. For a detected record, the time the terminal detected the program.",
                 "format": "date-time",
                 "type": "string"
+              },
+              "reported_command": {
+                "description": "The command from the report, when it differs from command. Left out when they are the same. It can hold a secret, so don't log it.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "rule": {
                 "description": "The name of the rule that trusts the record, such as claude. Set only when trusted is true.",
                 "type": "string"
               },
+              "source": {
+                "description": "Where the record came from. Left out when the program reported the record itself. 'detected': the program never reported, and a trust rule with detect set named it while it ran in the terminal's foreground. Rex built the command from the command line the program was started with. Treat a value you don't know as a record that no report set, and show it like any other.",
+                "type": "string"
+              },
               "trusted": {
-                "description": "True if Rex would run the command without asking the user first, because a trust rule names it exactly. Left out for a record that isn't trusted.",
+                "description": "True if Rex would run the command without asking the user first, because a trust rule names the start of it. Left out for a record that isn't trusted.",
                 "type": "boolean"
               },
               "untrusted_reason": {
-                "description": "Why Rex doesn't trust the record. 'wrapped': its process runs under a program, such as bwrap, that running the command alone would leave out. 'no_rule': no trust rule names the command. 'program_differs': its process isn't the program the command starts. 'flag_not_listed': its process was started with a flag the rule doesn't list. 'flag_value': a flag's values don't fit the rule. 'flags_differ': the command's flags aren't the ones its process was started with. 'dir_not_allowed': the command would start outside the directories the rule allows. 'launch_unreadable': the server couldn't read its process's command line. 'config_incomplete': init.lua failed before it finished loading, so nothing is trusted. Treat a value you don't know as not trusted, for a reason you can't name. Left out when there is no reason to give.",
+                "description": "Why Rex doesn't trust the record. 'wrapped': its process runs under a program, such as bwrap, that running the command alone would leave out. 'no_rule': no trust rule names the command. 'program_differs': its process isn't the program the command starts. 'flag_not_listed': its process was started with a flag the rule doesn't list. 'flag_value': a flag's values don't fit the rule. 'word_excepted': its process was started with a subcommand, such as run in crush run, that the rule lists in except because it means there is no interactive session. 'flags_differ': the command goes on after the part the rule names, and the rule allows nothing there. 'extra_argument': a detected program's command line has an argument that the rule doesn't name. 'dir_not_allowed': the command would start outside the directories the rule allows. 'launch_unreadable': the server couldn't read its process's command line. 'config_incomplete': init.lua failed before it finished loading, so nothing is trusted. Treat a value you don't know as not trusted, for a reason you can't name. Left out when there is no reason to give.",
                 "type": "string"
               }
             },
@@ -1987,7 +2005,7 @@
       "additionalProperties": false,
       "properties": {
         "address": {
-          "description": "For a listen tunnel, the IP address and port it listens on, including the port it picked if it was asked for port 0. Left out for a dial tunnel.",
+          "description": "For a listen tunnel, the IP address and port it listens on, including the port it picked if it was asked for port 0, or the absolute path of the Unix socket it listens on. A path starts with a slash, which an IP address and port never do. Left out for a dial tunnel.",
           "type": "string"
         },
         "client_address": {
@@ -2010,8 +2028,16 @@
           "description": "The client that owned the tunnel most recently. It stays set after the tunnel loses its owner, as it does as soon as the owner's connection drops, so it can be the owner of a tunnel that has none now. Left out if the tunnel has had no owner since it was created or restored.",
           "type": "string"
         },
+        "requested_path": {
+          "description": "For a tunnel on a Unix socket, the path option it was created with, exactly as it was sent. target or address holds the path the server resolved it to, which differs for a path that started with ~/. Left out for a tunnel on a TCP address.",
+          "type": "string"
+        },
+        "ssh_agent": {
+          "description": "True for a listen tunnel that is the SSH agent of the terminals in its session. address holds the Unix socket the server chose for it. Left out otherwise.",
+          "type": "boolean"
+        },
         "target": {
-          "description": "For a dial tunnel, the host and port it connects to. Left out for a listen tunnel.",
+          "description": "For a dial tunnel, the host and port it connects to, or the absolute path of the Unix socket it connects to. A path starts with a slash, which a host and port never do. Left out for a listen tunnel.",
           "type": "string"
         }
       },
@@ -2394,6 +2420,466 @@
       ],
       "type": "object"
     },
+    "server.pairing.close": {
+      "additionalProperties": false,
+      "properties": {
+        "pairing": {
+          "additionalProperties": false,
+          "description": "The pairing status after the call.",
+          "properties": {
+            "devices": {
+              "description": "The paired devices, oldest first. Left out when there are none.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "connected": {
+                    "description": "True while the device has a connection to the server open. Left out when it has none.",
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "description": "Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "What the device called itself when it paired, such as Jack's iPhone. Left out when the device gave none.",
+                    "type": "string"
+                  },
+                  "paired_at": {
+                    "description": "When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "null",
+                "array"
+              ]
+            },
+            "error": {
+              "description": "Why pairing couldn't come online, such as no network. Left out when there is no problem.",
+              "type": "string"
+            },
+            "open_until": {
+              "description": "Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new device can. Allowing a device closes the window early.",
+              "type": "string"
+            },
+            "request": {
+              "additionalProperties": false,
+              "description": "The device that has asked to pair and is waiting for an answer. Left out when no device is waiting. Answer it with server.pairing.confirm or server.pairing.reject.",
+              "properties": {
+                "code": {
+                  "description": "Six digits that the device also shows. Confirm only if the device in hand shows the same code.",
+                  "type": "string"
+                },
+                "device_id": {
+                  "description": "Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm or server.pairing.reject.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "What the device calls itself, such as Jack's iPhone. The device chose it, so it proves nothing. Left out when the device gave none.",
+                  "type": "string"
+                },
+                "requested_at": {
+                  "description": "When the device asked, as an RFC 3339 timestamp.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "code",
+                "requested_at"
+              ],
+              "type": "object"
+            },
+            "state": {
+              "description": "'off' (no device is paired and no pairing window is open), 'starting' (coming online), or 'on' (paired devices can connect). Treat a value you don't know as 'starting'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "pairing"
+      ],
+      "type": "object"
+    },
+    "server.pairing.confirm": {
+      "additionalProperties": false,
+      "properties": {
+        "pairing": {
+          "additionalProperties": false,
+          "description": "The pairing status after the call.",
+          "properties": {
+            "devices": {
+              "description": "The paired devices, oldest first. Left out when there are none.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "connected": {
+                    "description": "True while the device has a connection to the server open. Left out when it has none.",
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "description": "Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "What the device called itself when it paired, such as Jack's iPhone. Left out when the device gave none.",
+                    "type": "string"
+                  },
+                  "paired_at": {
+                    "description": "When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "null",
+                "array"
+              ]
+            },
+            "error": {
+              "description": "Why pairing couldn't come online, such as no network. Left out when there is no problem.",
+              "type": "string"
+            },
+            "open_until": {
+              "description": "Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new device can. Allowing a device closes the window early.",
+              "type": "string"
+            },
+            "request": {
+              "additionalProperties": false,
+              "description": "The device that has asked to pair and is waiting for an answer. Left out when no device is waiting. Answer it with server.pairing.confirm or server.pairing.reject.",
+              "properties": {
+                "code": {
+                  "description": "Six digits that the device also shows. Confirm only if the device in hand shows the same code.",
+                  "type": "string"
+                },
+                "device_id": {
+                  "description": "Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm or server.pairing.reject.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "What the device calls itself, such as Jack's iPhone. The device chose it, so it proves nothing. Left out when the device gave none.",
+                  "type": "string"
+                },
+                "requested_at": {
+                  "description": "When the device asked, as an RFC 3339 timestamp.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "code",
+                "requested_at"
+              ],
+              "type": "object"
+            },
+            "state": {
+              "description": "'off' (no device is paired and no pairing window is open), 'starting' (coming online), or 'on' (paired devices can connect). Treat a value you don't know as 'starting'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "pairing"
+      ],
+      "type": "object"
+    },
+    "server.pairing.open": {
+      "additionalProperties": false,
+      "properties": {
+        "link": {
+          "description": "The pairing link, such as rex://pair?a=…&n=Studio&t=…. Show it as a QR code or copy it to the new device. Every call returns a new link, and a device can use it to ask to pair only until pairing.open_until. Don't log it.",
+          "type": "string"
+        },
+        "pairing": {
+          "additionalProperties": false,
+          "description": "The pairing status after the call.",
+          "properties": {
+            "devices": {
+              "description": "The paired devices, oldest first. Left out when there are none.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "connected": {
+                    "description": "True while the device has a connection to the server open. Left out when it has none.",
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "description": "Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "What the device called itself when it paired, such as Jack's iPhone. Left out when the device gave none.",
+                    "type": "string"
+                  },
+                  "paired_at": {
+                    "description": "When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "null",
+                "array"
+              ]
+            },
+            "error": {
+              "description": "Why pairing couldn't come online, such as no network. Left out when there is no problem.",
+              "type": "string"
+            },
+            "open_until": {
+              "description": "Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new device can. Allowing a device closes the window early.",
+              "type": "string"
+            },
+            "request": {
+              "additionalProperties": false,
+              "description": "The device that has asked to pair and is waiting for an answer. Left out when no device is waiting. Answer it with server.pairing.confirm or server.pairing.reject.",
+              "properties": {
+                "code": {
+                  "description": "Six digits that the device also shows. Confirm only if the device in hand shows the same code.",
+                  "type": "string"
+                },
+                "device_id": {
+                  "description": "Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm or server.pairing.reject.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "What the device calls itself, such as Jack's iPhone. The device chose it, so it proves nothing. Left out when the device gave none.",
+                  "type": "string"
+                },
+                "requested_at": {
+                  "description": "When the device asked, as an RFC 3339 timestamp.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "code",
+                "requested_at"
+              ],
+              "type": "object"
+            },
+            "state": {
+              "description": "'off' (no device is paired and no pairing window is open), 'starting' (coming online), or 'on' (paired devices can connect). Treat a value you don't know as 'starting'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "pairing",
+        "link"
+      ],
+      "type": "object"
+    },
+    "server.pairing.reject": {
+      "additionalProperties": false,
+      "properties": {
+        "pairing": {
+          "additionalProperties": false,
+          "description": "The pairing status after the call.",
+          "properties": {
+            "devices": {
+              "description": "The paired devices, oldest first. Left out when there are none.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "connected": {
+                    "description": "True while the device has a connection to the server open. Left out when it has none.",
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "description": "Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "What the device called itself when it paired, such as Jack's iPhone. Left out when the device gave none.",
+                    "type": "string"
+                  },
+                  "paired_at": {
+                    "description": "When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "null",
+                "array"
+              ]
+            },
+            "error": {
+              "description": "Why pairing couldn't come online, such as no network. Left out when there is no problem.",
+              "type": "string"
+            },
+            "open_until": {
+              "description": "Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new device can. Allowing a device closes the window early.",
+              "type": "string"
+            },
+            "request": {
+              "additionalProperties": false,
+              "description": "The device that has asked to pair and is waiting for an answer. Left out when no device is waiting. Answer it with server.pairing.confirm or server.pairing.reject.",
+              "properties": {
+                "code": {
+                  "description": "Six digits that the device also shows. Confirm only if the device in hand shows the same code.",
+                  "type": "string"
+                },
+                "device_id": {
+                  "description": "Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm or server.pairing.reject.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "What the device calls itself, such as Jack's iPhone. The device chose it, so it proves nothing. Left out when the device gave none.",
+                  "type": "string"
+                },
+                "requested_at": {
+                  "description": "When the device asked, as an RFC 3339 timestamp.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "code",
+                "requested_at"
+              ],
+              "type": "object"
+            },
+            "state": {
+              "description": "'off' (no device is paired and no pairing window is open), 'starting' (coming online), or 'on' (paired devices can connect). Treat a value you don't know as 'starting'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "pairing"
+      ],
+      "type": "object"
+    },
+    "server.pairing.remove": {
+      "additionalProperties": false,
+      "properties": {
+        "pairing": {
+          "additionalProperties": false,
+          "description": "The pairing status after the call.",
+          "properties": {
+            "devices": {
+              "description": "The paired devices, oldest first. Left out when there are none.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "connected": {
+                    "description": "True while the device has a connection to the server open. Left out when it has none.",
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "description": "Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "What the device called itself when it paired, such as Jack's iPhone. Left out when the device gave none.",
+                    "type": "string"
+                  },
+                  "paired_at": {
+                    "description": "When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "null",
+                "array"
+              ]
+            },
+            "error": {
+              "description": "Why pairing couldn't come online, such as no network. Left out when there is no problem.",
+              "type": "string"
+            },
+            "open_until": {
+              "description": "Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new device can. Allowing a device closes the window early.",
+              "type": "string"
+            },
+            "request": {
+              "additionalProperties": false,
+              "description": "The device that has asked to pair and is waiting for an answer. Left out when no device is waiting. Answer it with server.pairing.confirm or server.pairing.reject.",
+              "properties": {
+                "code": {
+                  "description": "Six digits that the device also shows. Confirm only if the device in hand shows the same code.",
+                  "type": "string"
+                },
+                "device_id": {
+                  "description": "Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm or server.pairing.reject.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "What the device calls itself, such as Jack's iPhone. The device chose it, so it proves nothing. Left out when the device gave none.",
+                  "type": "string"
+                },
+                "requested_at": {
+                  "description": "When the device asked, as an RFC 3339 timestamp.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "code",
+                "requested_at"
+              ],
+              "type": "object"
+            },
+            "state": {
+              "description": "'off' (no device is paired and no pairing window is open), 'starting' (coming online), or 'on' (paired devices can connect). Treat a value you don't know as 'starting'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "pairing"
+      ],
+      "type": "object"
+    },
     "server.status": {
       "additionalProperties": false,
       "properties": {
@@ -2483,6 +2969,88 @@
             "null",
             "array"
           ]
+        },
+        "pairing": {
+          "additionalProperties": false,
+          "description": "The status of pairing: whether paired devices can reach the server, a device that is asking to pair, and the paired devices. Present only when the server can pair and the caller connected through the server's Unix socket or named pipe, where pairing is managed.",
+          "properties": {
+            "devices": {
+              "description": "The paired devices, oldest first. Left out when there are none.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "connected": {
+                    "description": "True while the device has a connection to the server open. Left out when it has none.",
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "description": "Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "What the device called itself when it paired, such as Jack's iPhone. Left out when the device gave none.",
+                    "type": "string"
+                  },
+                  "paired_at": {
+                    "description": "When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "null",
+                "array"
+              ]
+            },
+            "error": {
+              "description": "Why pairing couldn't come online, such as no network. Left out when there is no problem.",
+              "type": "string"
+            },
+            "open_until": {
+              "description": "Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new device can. Allowing a device closes the window early.",
+              "type": "string"
+            },
+            "request": {
+              "additionalProperties": false,
+              "description": "The device that has asked to pair and is waiting for an answer. Left out when no device is waiting. Answer it with server.pairing.confirm or server.pairing.reject.",
+              "properties": {
+                "code": {
+                  "description": "Six digits that the device also shows. Confirm only if the device in hand shows the same code.",
+                  "type": "string"
+                },
+                "device_id": {
+                  "description": "Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm or server.pairing.reject.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "What the device calls itself, such as Jack's iPhone. The device chose it, so it proves nothing. Left out when the device gave none.",
+                  "type": "string"
+                },
+                "requested_at": {
+                  "description": "When the device asked, as an RFC 3339 timestamp.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "code",
+                "requested_at"
+              ],
+              "type": "object"
+            },
+            "state": {
+              "description": "'off' (no device is paired and no pairing window is open), 'starting' (coming online), or 'on' (paired devices can connect). Treat a value you don't know as 'starting'.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
         },
         "pid": {
           "description": "The server's process ID.",
@@ -3111,7 +3679,7 @@
               ]
             },
             "kind": {
-              "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), or 'anonymous' (not identified). Show a kind you don't know by its name.",
+              "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), 'paired_device' (a paired device), or 'anonymous' (not identified). Show a kind you don't know by its name.",
               "type": "string"
             },
             "login_name": {
@@ -3158,7 +3726,7 @@
               ]
             },
             "transport": {
-              "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', or 'tailscale'. A login server passes it on unchanged.",
+              "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', 'tailscale', or 'pairing'. A login server passes it on unchanged. Show a transport you don't know by its name.",
               "type": "string"
             },
             "uid": {
@@ -4217,6 +4785,88 @@
                 "array"
               ]
             },
+            "pairing": {
+              "additionalProperties": false,
+              "description": "The status of pairing: whether paired devices can reach the server, a device that is asking to pair, and the paired devices. Present only when the server can pair and the caller connected through the server's Unix socket or named pipe, where pairing is managed.",
+              "properties": {
+                "devices": {
+                  "description": "The paired devices, oldest first. Left out when there are none.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "connected": {
+                        "description": "True while the device has a connection to the server open. Left out when it has none.",
+                        "type": "boolean"
+                      },
+                      "id": {
+                        "description": "Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.",
+                        "type": "string"
+                      },
+                      "name": {
+                        "description": "What the device called itself when it paired, such as Jack's iPhone. Left out when the device gave none.",
+                        "type": "string"
+                      },
+                      "paired_at": {
+                        "description": "When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ],
+                    "type": "object"
+                  },
+                  "type": [
+                    "null",
+                    "array"
+                  ]
+                },
+                "error": {
+                  "description": "Why pairing couldn't come online, such as no network. Left out when there is no problem.",
+                  "type": "string"
+                },
+                "open_until": {
+                  "description": "Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new device can. Allowing a device closes the window early.",
+                  "type": "string"
+                },
+                "request": {
+                  "additionalProperties": false,
+                  "description": "The device that has asked to pair and is waiting for an answer. Left out when no device is waiting. Answer it with server.pairing.confirm or server.pairing.reject.",
+                  "properties": {
+                    "code": {
+                      "description": "Six digits that the device also shows. Confirm only if the device in hand shows the same code.",
+                      "type": "string"
+                    },
+                    "device_id": {
+                      "description": "Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm or server.pairing.reject.",
+                      "type": "string"
+                    },
+                    "name": {
+                      "description": "What the device calls itself, such as Jack's iPhone. The device chose it, so it proves nothing. Left out when the device gave none.",
+                      "type": "string"
+                    },
+                    "requested_at": {
+                      "description": "When the device asked, as an RFC 3339 timestamp.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "device_id",
+                    "code",
+                    "requested_at"
+                  ],
+                  "type": "object"
+                },
+                "state": {
+                  "description": "'off' (no device is paired and no pairing window is open), 'starting' (coming online), or 'on' (paired devices can connect). Treat a value you don't know as 'starting'.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
             "pid": {
               "description": "The server's process ID.",
               "type": "integer"
@@ -4902,7 +5552,7 @@
                     ]
                   },
                   "kind": {
-                    "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), or 'anonymous' (not identified). Show a kind you don't know by its name.",
+                    "description": "How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer' (named pipe credentials), 'tailscale' (a Tailscale login), 'paired_device' (a paired device), or 'anonymous' (not identified). Show a kind you don't know by its name.",
                     "type": "string"
                   },
                   "login_name": {
@@ -4949,7 +5599,7 @@
                     ]
                   },
                   "transport": {
-                    "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', or 'tailscale'. A login server passes it on unchanged.",
+                    "description": "How the client first reached Rex: 'unix', 'named_pipe', 'tcp', 'tailscale', or 'pairing'. A login server passes it on unchanged. Show a transport you don't know by its name.",
                     "type": "string"
                   },
                   "uid": {
@@ -5849,5 +6499,5 @@
       "type": "object"
     }
   },
-  "rex_version": "0.1.0-preview.25"
+  "rex_version": "1.0.1-preview.1"
 }
