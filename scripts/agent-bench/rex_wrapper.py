@@ -13,6 +13,9 @@ import sys
 import time
 
 
+RESULT = re.compile(r"^Error: (exit status \d+|wait timed out\b.*)$")
+
+
 def main():
     args = sys.argv[1:]
     began = time.time()
@@ -30,9 +33,11 @@ def main():
             if not re.fullmatch(r"[a-z][a-z-]*", a) or len(words) == 2:
                 break
             words.append(a)
-        # `rex wait` and `rex run --wait` exit with the program's status: that is a result,
-        # not a failed call, unless rex itself said what went wrong.
-        passes_status = bool(words) and words[0] in ("wait", "run") and not error
+        # `rex wait`, and `rex run` or `rex split` with --wait, exit with the program's status
+        # and say only "Error: exit status N": that is a result, not a failed call. So is a
+        # wait that runs out of time, which MCP's waits return as { timedOut: true }.
+        relays = "--wait" in args or (bool(words) and words[0] == "wait")
+        passes_status = relays and (not error or bool(RESULT.match(error)))
         entry = {
             "layer": "cli",
             "name": " ".join(words[:2]) or "rex",
