@@ -7,9 +7,10 @@ use rex_client::{AmbientContext, RexRuntimePool};
 use rex_codemode::{CodeModeEngine, CodeModeLimits, DjsCodeModeEngine};
 use rex_policy::{PolicyEngine, Principal};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams, ProgressNotificationParam,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
+    Implementation, InitializeRequestParams, InitializeResult, JsonObject, ListToolsResult,
+    MetaObject, PaginatedRequestParams, ProgressNotificationParam, ServerCapabilities,
+    ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -166,13 +167,65 @@ impl ServerHandler for RexMcpHandler {
         cfg
     }
 
+    // A client that repeats the instructions in every tool gets them in rex_search's
+    // description instead (see `repeats_instructions`), from discover, initialize and the
+    // tool list alike: a 2026-07-28 client such as Codex asks server/discover first.
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        let mut result = DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        );
+        if context
+            .meta
+            .client_info()
+            .is_some_and(|c| repeats_instructions(&c))
+        {
+            result.instructions = None;
+        }
+        Ok(result)
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        if repeats_instructions(&request.client_info) {
+            result.instructions = None;
+        }
+        Ok(result)
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let principal = self.principal_from_context(&context);
-        let tools = self.tools_for_principal(&principal);
+        let mut tools = self.tools_for_principal(&principal);
+        let client = context
+            .meta
+            .client_info()
+            .or_else(|| context.peer.peer_info().map(|p| p.client_info.clone()));
+        if client.is_some_and(|c| repeats_instructions(&c)) {
+            let search = tools.iter_mut().find(|t| t.name == "rex_search");
+            if let Some(search) = search {
+                let instructions =
+                    crate::catalog::instructions(self.mode == ExposureMode::CodeMode);
+                search.description = Some(
+                    format!(
+                        "{}\n\n{instructions}",
+                        search.description.as_deref().unwrap_or_default()
+                    )
+                    .into(),
+                );
+            }
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -468,6 +521,13 @@ fn start_progress_heartbeat(
     HeartbeatGuard(Some(handle))
 }
 
+/// Whether the client copies the server's instructions into every tool's description, as Codex
+/// does in code mode: 86 copies of them, and one more in each tool an agent looks up. Such a
+/// client gets them once, at the end of rex_search's description, which agents read first.
+fn repeats_instructions(client: &Implementation) -> bool {
+    client.name.starts_with("codex-mcp-client")
+}
+
 fn json_object(value: Value) -> Arc<JsonObject> {
     Arc::new(value.as_object().cloned().unwrap_or_else(JsonObject::new))
 }
@@ -536,6 +596,18 @@ fn rex_execute_tool(catalog: &[OperationSpec], principal: &Principal) -> Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_codex_gets_the_instructions_in_rex_search() {
+        assert!(repeats_instructions(&Implementation::new(
+            "codex-mcp-client",
+            "0.174.0"
+        )));
+        assert!(!repeats_instructions(&Implementation::new(
+            "claude-code",
+            "2.1"
+        )));
+    }
 
     #[test]
     fn execute_advertises_the_effects_of_a_read_scoped_webhook() {
