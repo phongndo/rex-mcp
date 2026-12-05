@@ -235,40 +235,54 @@ impl RexDispatcher {
         describe_operation(&self.catalog, &self.principal, name, true)
     }
 
-    /// Remembers how the one terminal a create call opened was started, for a later restart.
-    async fn record_launch(
+    /// Before a create call opens a pane on `terminal`: when the pane will close as its program
+    /// exits, starts keeping its session's events, so a later wait or close on it is answered
+    /// from them even when the program exits at once. Whether they are kept.
+    async fn keep_exits_for(
         &self,
         client: &rex_client::RexHostClient,
+        session_id: &str,
+        terminal: &t::TerminalOptions,
+    ) -> bool {
+        let program = terminal.command.as_ref().is_some_and(|c| !c.is_empty());
+        // Without them a closed pane's calls fail as before; that isn't worth failing for.
+        program && terminal.keep_open != Some(true) && client.keep_exits(session_id).await.is_ok()
+    }
+
+    /// Remembers how the one terminal a create call opened was started, for a later restart.
+    fn record_launch(
+        &self,
         host: &str,
         session_id: &str,
-        res: &Value,
+        block_ids: &Value,
+        label: Option<&str>,
         terminal: &t::TerminalOptions,
+        watched: bool,
     ) {
-        if let Some([block]) = res["block_ids"].as_array().map(Vec::as_slice)
+        if let Some([block]) = block_ids.as_array().map(Vec::as_slice)
             && let Some(block) = block.as_str()
         {
-            self.launched_pane(client, host, session_id, block, terminal)
-                .await;
+            self.launched_pane(host, session_id, block, label, terminal, watched);
         }
     }
 
-    /// Remembers how `block` was started, and, when it runs a program, keeps its session's
-    /// events: the pane closes when the program exits, and a later wait or close on it is
-    /// answered from them.
-    async fn launched_pane(
+    /// Remembers how `block` was started, in `session_id` and under `label`; `watched` says
+    /// whether its session's events are kept (see [`Self::keep_exits_for`]).
+    fn launched_pane(
         &self,
-        client: &rex_client::RexHostClient,
         host: &str,
         session_id: &str,
         block: &str,
+        label: Option<&str>,
         terminal: &t::TerminalOptions,
+        watched: bool,
     ) {
-        self.launched
-            .record(&self.principal.id, host, block, terminal);
-        if terminal.command.as_ref().is_some_and(|c| !c.is_empty()) {
-            // Without them a closed pane's calls fail as before; that isn't worth failing for.
-            let _ = client.keep_exits(session_id).await;
-        }
+        self.launched.record(
+            &self.principal.id,
+            host,
+            block,
+            crate::launched::Launch::new(session_id, label, terminal, watched),
+        );
     }
 
     /// `terminals_waitForOutput`, kept out of `dispatch_composed` so its stack frame stays small.
@@ -291,7 +305,8 @@ impl RexDispatcher {
             .await
         {
             Err(e) if gone(&e) => Some(OutputWait::Exited(
-                self.exit_after_close(client, host, &b.block_id, e).await?,
+                self.exit_after_close(client, host, &b.session_id, &b.block_id, e)
+                    .await?,
             )),
             found => found?,
         };
@@ -316,7 +331,10 @@ impl RexDispatcher {
             .wait_for_exit(&b.session_id, &b.block_id, args.timeout_ms.duration())
             .await
         {
-            Err(e) if gone(&e) => Some(self.exit_after_close(client, host, &b.block_id, e).await?),
+            Err(e) if gone(&e) => Some(
+                self.exit_after_close(client, host, &b.session_id, &b.block_id, e)
+                    .await?,
+            ),
             code => code?,
         };
         Ok(Wait::from_option(code.map(t::Exited::new)))
@@ -328,10 +346,11 @@ impl RexDispatcher {
         &self,
         client: &rex_client::RexHostClient,
         host: &str,
+        session: &str,
         block: &str,
         e: rex_client::RexError,
     ) -> Result<i64, ToolError> {
-        match self.closed_launch(client, host, block).await {
+        match self.closed_launch(client, host, session, block).await {
             Some(rex_client::RexClosedBlock {
                 exit_code: Some(code),
             }) => Ok(code),
@@ -350,19 +369,20 @@ impl RexDispatcher {
         payload: Option<Value>,
         timeout: Option<Duration>,
     ) -> Result<Value, ToolError> {
+        let target = |key: &str| {
+            payload
+                .as_ref()
+                .and_then(|p| p.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         let closing = (op == t::BlocksClose::NAME)
-            .then(|| {
-                payload
-                    .as_ref()?
-                    .get("block_id")?
-                    .as_str()
-                    .map(str::to_owned)
-            })
+            .then(|| target("session_id").zip(target("block_id")))
             .flatten();
         match client.call(method, payload, timeout).await {
             Err(e) if gone(&e) && closing.is_some() => {
-                let block = closing.unwrap_or_default();
-                match self.closed_launch(client, host, &block).await {
+                let (session, block) = closing.unwrap_or_default();
+                match self.closed_launch(client, host, &session, &block).await {
                     Some(_) => Ok(json!({ "block_id": block, "already_closed": true })),
                     None => Err(e.into()),
                 }
@@ -371,15 +391,20 @@ impl RexDispatcher {
         }
     }
 
-    /// How a pane this grant started on a program ended, once Rex has closed it, for a wait or
-    /// close that found it gone. `None` for another grant's pane, or one not seen closing.
+    /// How a pane this grant started on a program in `session` ended, once Rex has closed it,
+    /// for a wait or close that found it gone. `None` for another grant's or session's pane, a
+    /// pane kept open on exit, one whose session's events aren't kept, or one not seen closing.
     async fn closed_launch(
         &self,
         client: &rex_client::RexHostClient,
         host: &str,
+        session: &str,
         block: &str,
     ) -> Option<rex_client::RexClosedBlock> {
-        self.launched.get(&self.principal.id, host, block)?;
+        let launch = self.launched.get(&self.principal.id, host, block)?;
+        if launch.session != session || !launch.answers_after_close() {
+            return None;
+        }
         client.closed_block(block, CLOSE_EVENT_WAIT).await
     }
 
@@ -464,6 +489,13 @@ impl RexDispatcher {
         };
         let defaulted = if op.session_default && !session_given {
             self.default_session(host, &obj, resolve_timeout).await
+        } else if op.name == t::AgentsWaitFor::NAME && !session_given {
+            // Panes named without a session are in the session of the first one named by full
+            // ID, as other tools take it, or in the caller's own on the local host.
+            match first_named_block(&obj) {
+                Some(named) => self.default_session(host, &named, resolve_timeout).await,
+                None => Ok(None),
+            }
         } else {
             Ok(None)
         };
@@ -625,6 +657,13 @@ impl RexDispatcher {
             {
                 return Ok(Some(session.to_owned()));
             }
+        }
+        // A pane this grant started may have closed, so Rex can't look it up: it was in the
+        // session it started in.
+        if let Some(block) = named_block
+            && let Some(launch) = self.launched.get(&self.principal.id, host, block)
+        {
+            return Ok(Some(launch.session));
         }
         if host != "local" {
             return Ok(None);
@@ -1002,13 +1041,20 @@ impl RexDispatcher {
             }
             t::TunnelsFetch::NAME => {
                 let args = parse_input::<t::TunnelsFetch>(&obj)?;
-                return emit::<t::TunnelsFetch>(crate::tunnels::fetch(client, &args).await?);
+                let opened = |block: &str| {
+                    let label = Some(crate::tunnels::FETCH_LABEL);
+                    self.launched
+                        .label(host, args.session_id.as_str(), block, label);
+                };
+                return emit::<t::TunnelsFetch>(
+                    crate::tunnels::fetch(client, &args, opened).await?,
+                );
             }
             t::TunnelsForward::NAME => {
                 let args = parse_input::<t::TunnelsForward>(&obj)?;
                 let forward = self
                     .forwards
-                    .open(client, &self.principal.id, host, &args)
+                    .open(client, &self.principal.id, host, &args, &self.launched)
                     .await?;
                 return emit::<t::TunnelsForward>(forward);
             }
@@ -1067,6 +1113,16 @@ impl RexDispatcher {
                     },
                     _ => None,
                 };
+                // A label set here is kept, as Rex says nothing of a closed pane's label.
+                let relabelled = payload_opt
+                    .as_ref()
+                    .filter(|_| method == "session.set_block_label")
+                    .and_then(|p| {
+                        let session = p.get("session_id")?.as_str()?.to_owned();
+                        let block = p.get("block_id")?.as_str()?.to_owned();
+                        let label = p.get("label").and_then(Value::as_str).map(str::to_owned);
+                        Some((session, block, label))
+                    });
                 let res = Box::pin(self.call_closing(
                     &client,
                     host,
@@ -1077,6 +1133,10 @@ impl RexDispatcher {
                 ))
                 .await?;
                 drop(turn);
+                if let Some((session, block, label)) = relabelled {
+                    self.launched
+                        .label(host, &session, &block, label.as_deref());
+                }
                 // Hosts named by label resolve through the local host list: drop the cached
                 // routes when it changes.
                 if method == "hosts.remove" && host == "local" {
@@ -1363,7 +1423,7 @@ impl RexDispatcher {
             let Some(session) = session.clone() else {
                 return Ok(());
             };
-            let result = resolve(kind, query.clone(), Some(session)).await?;
+            let result = resolve(kind, query.clone(), Some(session.clone())).await?;
             let id = match result["status"].as_str() {
                 Some("resolved") => result["target"][id_field].as_str().map(str::to_owned),
                 Some("ambiguous") => {
@@ -1372,6 +1432,53 @@ impl RexDispatcher {
                         "`{query}` matches several {kind}s; pass one of their IDs: {}",
                         describe_candidates(&candidates, id_field)
                     )));
+                }
+                // A pane this grant started on a program closes when the program exits: a wait
+                // or close may still name it as it was named, and is answered from its events.
+                _ if kind == "block" && key == "blockId" && answers_closed(op.name) => {
+                    match self
+                        .launched
+                        .closed_by_name(&self.principal.id, host, &session, &query)
+                    {
+                        Some(named) if named.by_label => {
+                            // Still open, it was renamed elsewhere: the label isn't its own.
+                            let payload = json!({ "session_id": session });
+                            let listed = client
+                                .call("session.list_blocks", Some(payload), timeout)
+                                .await?;
+                            let open = listed["blocks"].as_array().is_some_and(|blocks| {
+                                blocks.iter().any(|b| b["block_id"] == named.block.as_str())
+                            });
+                            // Rex says nothing of a closed pane's label: if a pane closed since
+                            // that this server doesn't know by another label, the label may
+                            // have been that pane's.
+                            let moved =
+                                client
+                                    .closed_after(&session, &named.block)
+                                    .is_none_or(|later| {
+                                        later.iter().any(|block| {
+                                            self.launched.may_have_been(host, block, &query)
+                                        })
+                                    });
+                            if open {
+                                None
+                            } else if moved {
+                                return Err(ToolError::new(
+                                    ErrorCode::RexNotFound,
+                                    format!(
+                                        "no block in the session matches `{query}`. The pane this \
+                                     server started as `{query}`, {}, has closed, and so has a \
+                                     pane since that may have had that label: name the one you \
+                                     mean by its ID",
+                                        named.block
+                                    ),
+                                ));
+                            } else {
+                                Some(named.block)
+                            }
+                        }
+                        named => named.map(|named| named.block),
+                    }
                 }
                 _ => None,
             };
@@ -1551,6 +1658,9 @@ impl RexDispatcher {
             let message = format!("{} (the command's pane is {block_id})", e.message);
             ToolError::new(e.code, message).with("blockId", block_id.clone())
         };
+        // It closes under its label, which Rex then forgets.
+        self.launched
+            .label(host, &session_id, &block_id, args.label.as_deref());
         let wait = args
             .timeout_ms
             .map_or(RUN_WAIT, crate::schema::Millis::duration);
@@ -1603,8 +1713,15 @@ impl RexDispatcher {
                 .is_ok();
         tidy.armed = false;
         if !closed {
-            self.launched
-                .record(&self.principal.id, host, &block_id, &terminal);
+            // It stays open on exit (`keepOpen` above), so its events needn't be kept.
+            self.launched_pane(
+                host,
+                &session_id,
+                &block_id,
+                args.label.as_deref(),
+                &terminal,
+                false,
+            );
         }
         Ok(t::RunResult {
             timed_out: exit_code.is_none(),
@@ -1620,7 +1737,8 @@ impl RexDispatcher {
     /// pane's machine, or else why it can't be. Restarting stops that program even when the new
     /// one can't start, so this takes only what surely reruns it: a program, not a shell, whose
     /// command line is complete, starts with the `argv0` Rex reports, and names the file Rex says
-    /// was run. A relative path to it becomes that file, as the folder may have changed.
+    /// was run. A bare name or a relative path becomes that file: the new pane's PATH or folder
+    /// may find another program, or none.
     async fn running_command(
         &self,
         client: &rex_client::RexHostClient,
@@ -1678,16 +1796,19 @@ impl RexDispatcher {
         }) else {
             return Err("its program's command line can't be read whole, or doesn't name it");
         };
-        if argv[0].contains('/') && !argv[0].starts_with('/') {
+        if !argv[0].starts_with('/') {
             argv[0] = invoked.to_owned();
         }
         Ok(argv)
     }
 
     /// Replaces a terminal with a new one in the same place. Rex can't start a pane's program
-    /// again, so the new pane opens beside the old one, which is then closed, leaving the new
-    /// one its space; it takes the old one's label and zoom. A detached terminal is replaced by
-    /// a detached one.
+    /// again, so the new pane opens beside the old one, which closes, leaving the new one its
+    /// space; it takes the old one's label, zoom and focus. A program still running may hold
+    /// what its replacement needs, such as a server's port, so it is stopped first, while a
+    /// placeholder keeps the pane's place: Rex's close returns once the program has exited. An
+    /// exited program holds nothing, so its pane closes only once the new one has opened. A
+    /// detached terminal is replaced by a detached one.
     async fn restart_terminal(
         &self,
         host: &str,
@@ -1717,7 +1838,7 @@ impl RexDispatcher {
             (None, Some(_)) => {}
             (None, None) => match self.launched.get(grant, host, &old) {
                 Some(started) => {
-                    terminal = terminal.or(started);
+                    terminal = terminal.or(started.terminal);
                     command_from = Some("started");
                 }
                 None => command_from = Some("process"),
@@ -1750,6 +1871,9 @@ impl RexDispatcher {
                 "rex_terminals_restart: {old} isn't a terminal"
             )));
         }
+        // It closes under the label it has now.
+        self.launched
+            .label(host, &session_id, &old, block["label"].as_str());
         let process = client
             .call_block_method(&session_id, &old, "process", None, timeout)
             .await?;
@@ -1805,7 +1929,9 @@ impl RexDispatcher {
             (None, None)
         };
         let detached = block["placement"] == "detached";
-        let zoomed = !detached && {
+        let (zoomed, focused) = if detached {
+            (false, false)
+        } else {
             let view = client
                 .call(
                     "session.view",
@@ -1813,11 +1939,75 @@ impl RexDispatcher {
                     timeout,
                 )
                 .await?;
-            view["windows"]
-                .as_array()
-                .is_some_and(|windows| windows.iter().any(|w| w["zoomed_block_id"] == old.as_str()))
+            let windows = view["windows"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let zoomed = windows.iter().any(|w| w["zoomed_block_id"] == old.as_str());
+            // Focusing a pane makes its window the active one, so focus follows the pane only
+            // in the window the user is on.
+            let focused = windows.iter().any(|w| {
+                w["focused_block_id"] == old.as_str() && w["window_id"] == view["active_window_id"]
+            });
+            (zoomed, focused)
+        };
+        let close = |block: &str| {
+            let payload = json!({ "session_id": session_id, "block_id": block });
+            client.call("block.close", Some(payload), timeout)
         };
 
+        let watched = self.keep_exits_for(client, &session_id, &terminal).await;
+        // A Rex without the placeholder's kind of block gets the old order.
+        let holder = if running.is_some() && !detached {
+            let payload = json!({
+                "session_id": session_id,
+                "anchor_id": old,
+                "direction": "horizontal",
+                "side": "after",
+                "layout": { "block": { "flavor": PLACEHOLDER_FLAVOR } },
+                "focus": false,
+            });
+            let holder = client
+                .call("session.new_split", Some(payload), timeout)
+                .await
+                .ok()
+                .and_then(|created| created["block_ids"][0].as_str().map(str::to_owned));
+            if let Some(holder) = &holder {
+                self.launched.label(host, &session_id, holder, None);
+            }
+            holder
+        } else {
+            None
+        };
+        let stop_first = running.is_some() && (detached || holder.is_some());
+        // Once the old program is stopping, an error says what was to run, so the caller can
+        // start it: it may not have passed it.
+        let stopped = |what: String, e: rex_client::RexError| {
+            let e = ToolError::from(e);
+            let mut error = ToolError::new(e.code, format!("{} ({what})", e.message))
+                .with("previousBlockId", old.clone())
+                .with("command", json!(terminal.command));
+            if let Some(cwd) = &terminal.cwd {
+                error = error.with("cwd", cwd.clone());
+            }
+            error
+        };
+        if stop_first {
+            // Gone already, its program exited and Rex closed it: it holds nothing.
+            if let Err(e) = close(&old).await
+                && !gone(&e)
+            {
+                if let Some(holder) = &holder {
+                    let _ = close(holder).await;
+                }
+                return Err(stopped(
+                    format!(
+                        "the old pane {old} didn't close, and may still be stopping; nothing \
+                         was started in its place"
+                    ),
+                    e,
+                ));
+            }
+            self.launched.forget(grant, host, &old);
+        }
+        let anchor = holder.as_deref().unwrap_or(&old);
         let created = if detached {
             let mut payload = json!({ "session_id": session_id, "flavor": t::TERMINAL_FLAVOR });
             let options = terminal.to_rex_options();
@@ -1826,12 +2016,12 @@ impl RexDispatcher {
             }
             let created = client
                 .call("session.new_block", Some(payload), timeout)
-                .await?;
-            created["block_id"].clone()
+                .await;
+            created.map(|created| created["block_id"].clone())
         } else {
             let payload = json!({
                 "session_id": session_id,
-                "anchor_id": old,
+                "anchor_id": anchor,
                 "direction": "horizontal",
                 "side": "after",
                 "layout": terminal.layout(None),
@@ -1840,8 +2030,24 @@ impl RexDispatcher {
             });
             let created = client
                 .call("session.new_split", Some(payload), timeout)
-                .await?;
-            created["block_ids"][0].clone()
+                .await;
+            created.map(|created| created["block_ids"][0].clone())
+        };
+        let created = match created {
+            Ok(created) => created,
+            Err(e) if stop_first => {
+                if let Some(holder) = &holder {
+                    let _ = close(holder).await;
+                }
+                return Err(stopped(
+                    format!(
+                        "the old program was stopped first and its pane {old} closed, so \
+                         nothing runs in its place: start it with rex_blocks_splitBeside"
+                    ),
+                    e,
+                ));
+            }
+            Err(e) => return Err(e.into()),
         };
         let new = created
             .as_str()
@@ -1852,11 +2058,20 @@ impl RexDispatcher {
                 )
             })?
             .to_owned();
-        self.launched_pane(client, host, &session_id, &new, &terminal)
-            .await;
+        let label = args
+            .label
+            .or_else(|| block["label"].as_str().map(str::to_owned));
+        self.launched_pane(
+            host,
+            &session_id,
+            &new,
+            label.as_deref(),
+            &terminal,
+            watched,
+        );
 
-        // From here both panes exist: an error names them, so the caller can finish the job
-        // rather than start another program.
+        // From here the new pane exists: an error names it, and the old one, so the caller can
+        // finish the job rather than start another program.
         let both = |what: &str, e: rex_client::RexError| {
             let e = ToolError::from(e);
             let message = format!(
@@ -1867,18 +2082,26 @@ impl RexDispatcher {
                 .with("blockId", new.clone())
                 .with("previousBlockId", old.clone())
         };
-        client
-            .call(
-                "block.close",
-                Some(json!({ "session_id": session_id, "block_id": old })),
-                timeout,
-            )
-            .await
-            .map_err(|e| both("the new pane started, but the old one didn't close", e))?;
-        self.launched.forget(grant, host, &old);
-        let label = args
-            .label
-            .or_else(|| block["label"].as_str().map(str::to_owned));
+        if let Some(holder) = &holder {
+            close(holder).await.map_err(|e| {
+                both(
+                    &format!("the pane restarted, but its placeholder {holder} didn't close"),
+                    e,
+                )
+            })?;
+        }
+        if !stop_first {
+            match close(&old).await {
+                Err(e) if !gone(&e) => {
+                    return Err(both(
+                        "the new pane started, but the old one didn't close",
+                        e,
+                    ));
+                }
+                _ => {}
+            }
+            self.launched.forget(grant, host, &old);
+        }
         if let Some(label) = &label {
             let payload = json!({ "session_id": session_id, "block_id": new, "label": label });
             client
@@ -1892,6 +2115,13 @@ impl RexDispatcher {
                 .call("session.zoom_block", Some(payload), timeout)
                 .await
                 .map_err(|e| both("the pane restarted, but wasn't zoomed again", e))?;
+        }
+        if focused {
+            let payload = json!({ "session_id": session_id, "block_id": new });
+            client
+                .call("session.focus_block", Some(payload), timeout)
+                .await
+                .map_err(|e| both("the pane restarted, but wasn't focused again", e))?;
         }
         Ok(t::RestartResult {
             block_id: new,
@@ -2033,6 +2263,9 @@ impl RexDispatcher {
         let session_id = args.session_id.to_string();
         // Before the pane exists, so its first report can't slip past the wait.
         client.control().ensure_attached(&session_id).await?;
+        let watched = self
+            .keep_exits_for(client, &session_id, &args.terminal)
+            .await;
         let cursor = agents::cursor_now(client).await?;
         let layout = args.terminal.layout(args.label.as_deref());
         let focus = args.focus.unwrap_or(false);
@@ -2070,8 +2303,14 @@ impl RexDispatcher {
                 )
             })?
             .to_owned();
-        self.launched
-            .record(&self.principal.id, host, &block_id, &args.terminal);
+        self.launched_pane(
+            host,
+            &session_id,
+            &block_id,
+            args.label.as_deref(),
+            &args.terminal,
+            watched,
+        );
         let window_id = created["window_id"].as_str().map(str::to_owned);
         // From here the program is running: an error names its pane.
         let in_pane = |e: ToolError| {
@@ -2135,28 +2374,13 @@ impl RexDispatcher {
         args: t::AgentsWaitForArgs,
         timeout: Option<Duration>,
     ) -> Result<t::AgentWait, ToolError> {
-        let mut args = args;
-        // Blocks without a session: the session of the first one named by full ID, as other
-        // tools take it, or the caller's own on the local host.
-        if args.session_id.is_none()
-            && let Some(ids) = &args.block_ids
-        {
-            let first = ids
-                .iter()
-                .map(|id| id.trim())
-                .find(|id| id.starts_with("block:"))
-                .or_else(|| ids.first().map(|id| id.trim()))
-                .unwrap_or_default();
-            let named = Map::from_iter([("blockId".to_owned(), Value::from(first))]);
-            match self.default_session(host, &named, timeout).await? {
-                Some(session) => args.session_id = Some(session),
-                None => {
-                    return Err(ToolError::invalid_input(
-                        "rex_agents_waitFor: pass `sessionId` with `blockIds` on another host, \
-                         where there is no `here` to take it from",
-                    ));
-                }
-            }
+        // The dispatcher fills in the session for panes named without one, before checking
+        // the grant may use it. Without `here`, on another host or outside Rex, there's none.
+        if args.session_id.is_none() && args.block_ids.is_some() {
+            return Err(ToolError::invalid_input(
+                "rex_agents_waitFor: pass `sessionId` with `blockIds`: there is no `here` to \
+                 take it from on another host or outside Rex",
+            ));
         }
         let listed = match &args.session_id {
             Some(session) => vec![session.clone()],
@@ -2543,7 +2767,8 @@ impl RexDispatcher {
                 let mut payload = to_snake_payload(obj, &skip);
                 // Like `rex new`, a session starts with one terminal unless `initialWindows`
                 // says otherwise (`[]` for none), so panes can be opened in it straight away.
-                if !payload.contains_key("initial_windows") {
+                let one_terminal = !payload.contains_key("initial_windows");
+                if one_terminal {
                     payload.insert(
                         "initial_windows".to_owned(),
                         json!([{ "layout": args.terminal.layout(None) }]),
@@ -2556,6 +2781,35 @@ impl RexDispatcher {
                     self.policy
                         .ownership()
                         .record_session(&self.principal.id, host, created_id);
+                    // Its terminal, when it runs a program, is remembered like any other. Its
+                    // events can only be kept once the session exists: a program that closed
+                    // its pane before then left no close to read back.
+                    if one_terminal {
+                        let mut watched = self
+                            .keep_exits_for(client, created_id, &args.terminal)
+                            .await;
+                        if watched
+                            && let Some(block) = res["initial_windows"][0]["block_ids"][0].as_str()
+                        {
+                            let payload = json!({ "session_id": created_id });
+                            watched = client
+                                .call("session.list_blocks", Some(payload), timeout)
+                                .await
+                                .is_ok_and(|listed| {
+                                    listed["blocks"].as_array().is_some_and(|blocks| {
+                                        blocks.iter().any(|b| b["block_id"] == block)
+                                    })
+                                });
+                        }
+                        self.record_launch(
+                            host,
+                            created_id,
+                            &res["initial_windows"][0]["block_ids"],
+                            None,
+                            &args.terminal,
+                            watched,
+                        );
+                    }
                 }
                 emit::<t::SessionsCreate>(RexResponse(res))
             }
@@ -2585,6 +2839,9 @@ impl RexDispatcher {
                 if let Some(focus) = args.focus {
                     payload["focus"] = json!(focus);
                 }
+                let watched = !explicit
+                    && Box::pin(self.keep_exits_for(client, &args.session_id, &args.terminal))
+                        .await;
                 let mut res = client
                     .call("session.new_split", Some(payload), timeout)
                     .await?;
@@ -2592,18 +2849,15 @@ impl RexDispatcher {
                 if let Some([block]) = res["block_ids"].as_array().map(Vec::as_slice) {
                     res["block_id"] = block.clone();
                 }
-                if let (false, Some([block])) =
-                    (explicit, res["block_ids"].as_array().map(Vec::as_slice))
-                    && let Some(block) = block.as_str()
-                {
-                    Box::pin(self.launched_pane(
-                        client,
+                if !explicit {
+                    self.record_launch(
                         host,
                         &args.session_id,
-                        block,
+                        &res["block_ids"],
+                        args.label.as_deref(),
                         &args.terminal,
-                    ))
-                    .await;
+                        watched,
+                    );
                 }
                 emit::<t::BlocksSplitBeside>(RexResponse(res))
             }
@@ -2621,18 +2875,21 @@ impl RexDispatcher {
                 if let Some(focus) = args.focus {
                     payload["focus"] = json!(focus);
                 }
+                let watched = !explicit
+                    && Box::pin(self.keep_exits_for(client, &args.session_id, &args.terminal))
+                        .await;
                 let res = client
                     .call("session.new_window", Some(payload), timeout)
                     .await?;
                 if !explicit {
-                    Box::pin(self.record_launch(
-                        client,
+                    self.record_launch(
                         host,
                         &args.session_id,
-                        &res,
+                        &res["block_ids"],
+                        None,
                         &args.terminal,
-                    ))
-                    .await;
+                        watched,
+                    );
                 }
                 emit::<t::WindowsCreate>(RexResponse(res))
             }
@@ -2664,18 +2921,21 @@ impl RexDispatcher {
                 if let Some(focus) = args.focus {
                     payload["focus"] = json!(focus);
                 }
+                let watched = !explicit
+                    && Box::pin(self.keep_exits_for(client, &args.session_id, &args.terminal))
+                        .await;
                 let res = client
                     .call("session.new_layer", Some(payload), timeout)
                     .await?;
                 if !explicit {
-                    Box::pin(self.record_launch(
-                        client,
+                    self.record_launch(
                         host,
                         &args.session_id,
-                        &res,
+                        &res["block_ids"],
+                        args.label.as_deref(),
                         &args.terminal,
-                    ))
-                    .await;
+                        watched,
+                    );
                 }
                 emit::<t::LayersCreate>(RexResponse(res))
             }
@@ -3422,12 +3682,47 @@ const TERMINAL_OPTION_KEYS: &[&str] = &[
 
 /// Default size of the output `terminals_run` returns.
 const RUN_TAIL_BYTES: usize = 16 * 1024;
+/// The kind of block that holds a restarting pane's place while its old program stops: one
+/// that runs nothing, so none of the user's code starts and stops with it.
+const PLACEHOLDER_FLAVOR: &str = "com.superlogical.fs.fs";
+
 /// Most bytes of an exited program's output `terminals_restart` returns.
 const RESTART_TAIL_BYTES: usize = 4 * 1024;
 
 /// How long a wait or close that found a pane gone waits for Rex's word that it closed, which
 /// can come just after.
 const CLOSE_EVENT_WAIT: Duration = Duration::from_secs(2);
+
+/// For `agents_waitFor`'s `blockIds` without a session: the first pane named by full ID, or
+/// else the first named, as `blockId`, for [`RexDispatcher::default_session`].
+fn first_named_block(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let ids: Vec<&str> = obj
+        .get("blockIds")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .collect();
+    let first = ids
+        .iter()
+        .find(|id| id.starts_with("block:"))
+        .or_else(|| ids.first())?;
+    Some(Map::from_iter([(
+        "blockId".to_owned(),
+        Value::from(*first),
+    )]))
+}
+
+/// The operations that answer for a pane this grant started on a program after Rex closed it
+/// on exit.
+fn answers_closed(op: &str) -> bool {
+    [
+        t::TerminalsWaitForOutput::NAME,
+        t::TerminalsWaitForExit::NAME,
+        t::BlocksClose::NAME,
+    ]
+    .contains(&op)
+}
 
 /// Rex's answer for a pane that is gone, or that closed or lost its program while a call
 /// watched it.

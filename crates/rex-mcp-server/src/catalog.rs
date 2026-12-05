@@ -161,6 +161,9 @@ impl OperationSpec {
             && let Some(rex_schema) = rex_output_schema(&method)
         {
             output_schema = rex_schema;
+            if T::NAME == "blocks_close" {
+                already_closed(&mut output_schema);
+            }
         }
         if T::NAME == "api_call" {
             output_schema["description"] =
@@ -334,6 +337,28 @@ fn relax_session(name: &str, schema: &mut Value) -> bool {
             .to_owned()
     );
     true
+}
+
+/// `blocks_close` answers for a pane its grant started on a program after the pane closed on
+/// exit, with `{ block_id, already_closed: true }` and no `revision`, as Rex didn't close it.
+fn already_closed(schema: &mut Value) {
+    schema["properties"]["already_closed"] = json!({
+        "type": "boolean",
+        "const": true,
+        "description": "Present when the pane had already closed itself as its program exited; \
+                        `revision` is then left out.",
+    });
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.retain(|key| key != "revision");
+    }
+    let described = schema["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    schema["description"] = json!(format!(
+        "{described} Or, for a pane you started on a program that closed itself when the \
+         program exited, `{{ block_id, already_closed: true }}`."
+    ));
 }
 
 /// Rex's output schema for `method`, opened up for fields newer Rex versions add.

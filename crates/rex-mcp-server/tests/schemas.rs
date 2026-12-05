@@ -287,3 +287,26 @@ fn passthrough_results_carry_rex_schemas() {
             .contains("block_ids")
     );
 }
+
+/// Found in review: `blocks_close` advertised Rex's `block.close` schema, which requires
+/// `revision`, though closing a pane that closed itself on exit returns
+/// `{ block_id, already_closed: true }` without one.
+#[test]
+fn closing_an_already_closed_pane_is_in_the_close_schema() {
+    let catalog = build_catalog();
+    let close = catalog.iter().find(|op| op.name == "blocks_close").unwrap();
+    let schema = &close.output_schema;
+    assert_eq!(
+        schema["properties"]["already_closed"]["const"], true,
+        "{schema}"
+    );
+    let required = schema["required"].as_array().unwrap();
+    assert!(
+        required.contains(&serde_json::json!("block_id")),
+        "{schema}"
+    );
+    assert!(
+        !required.contains(&serde_json::json!("revision")),
+        "{schema}"
+    );
+}

@@ -66,7 +66,6 @@ pub enum OutputWait {
     Exited(i64),
 }
 
-/// Result of downloading a file from a terminal's machine via `rex.data.bytes.v1`.
 /// A block Rex has closed, as its kept events tell it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RexClosedBlock {
@@ -74,6 +73,7 @@ pub struct RexClosedBlock {
     pub exit_code: Option<i64>,
 }
 
+/// Result of downloading a file from a terminal's machine via `rex.data.bytes.v1`.
 #[derive(Clone, Debug)]
 pub struct RexDownloadedFile {
     pub info: RexFileInfo,
@@ -977,11 +977,15 @@ impl RexHostClient {
             let changed = log.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if find("block_closed").is_some() {
-                let exit_code = find("child_exited").and_then(|(_, ev)| {
-                    ev.view()
-                        .and_then(|v| v.fields.get("exit_code").and_then(Value::as_i64))
-                });
+            if let Some((closed_at, _)) = find("block_closed") {
+                // Only an exit before the close is the program's own: closing a pane while its
+                // program runs ends the program too.
+                let exit_code = find("child_exited")
+                    .filter(|(exited_at, _)| *exited_at < closed_at)
+                    .and_then(|(_, ev)| {
+                        ev.view()
+                            .and_then(|v| v.fields.get("exit_code").and_then(Value::as_i64))
+                    });
                 return Some(RexClosedBlock { exit_code });
             }
             if tokio::time::timeout_at(deadline.into(), changed)
@@ -990,6 +994,37 @@ impl RexHostClient {
             {
                 return None;
             }
+        }
+    }
+
+    /// The blocks Rex closed in `session_id` after `block_id`, as the kept events tell it, so a
+    /// caller can tell whether a closed pane was the last to close under its name. Empty while
+    /// no close of `block_id` is kept, since events arrive in order. `None` when events in
+    /// between were lost, so any block may have closed. A close that names no session counts.
+    pub fn closed_after(&self, session_id: &str, block_id: &str) -> Option<Vec<String>> {
+        let log = &self.events;
+        let closed = |ev: &RexEventMessage, block: Option<&str>| {
+            ev.view().is_some_and(|event| {
+                event.name == "block_closed"
+                    && event.session_id.is_none_or(|sid| sid == session_id)
+                    && block.is_none_or(|block| event.block_id == Some(block))
+            })
+        };
+        let Some((mut at, _)) = log.scan(log.first(), |ev| closed(ev, Some(block_id))).hit else {
+            return Some(Vec::new());
+        };
+        let mut later = Vec::new();
+        loop {
+            let scan = log.scan(at + 1, |ev| closed(ev, None));
+            if scan.gap {
+                return None;
+            }
+            let Some((position, ev)) = scan.hit else {
+                return Some(later);
+            };
+            // A close that names no block may be any block's.
+            later.push(ev.view().and_then(|event| event.block_id)?.to_owned());
+            at = position;
         }
     }
 

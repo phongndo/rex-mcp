@@ -1076,8 +1076,6 @@ async fn agents_tools_drive_a_program_that_reports_its_status() {
     .await;
 }
 
-/// A restarted terminal takes the old one's place, label and zoom, keeps its directory while
-/// its program runs, and hands back what an exited program printed.
 /// A pane started on a program closes when the program exits. A wait or close on it after
 /// that, from the grant that started it, answers with the exit rather than "not found".
 #[tokio::test]
@@ -1127,6 +1125,51 @@ async fn a_program_pane_that_closed_on_exit_still_answers_its_starter() {
             .unwrap();
         assert_eq!(closed["already_closed"], true, "{closed}");
 
+        // Found in review: a pane named by its label, as agents name them, and a program that
+        // exits at once, before its create call has returned, answer too.
+        agent
+            .dispatch(
+                "blocks_splitBeside",
+                json!({ "sessionId": session, "label": "quick", "command": ["true"] }),
+            )
+            .await
+            .unwrap();
+        let exited = agent
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "blockId": "quick", "timeoutMs": 5000 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exited["exit"]["exitCode"], 0, "{exited}");
+        let closed = agent
+            .dispatch("blocks_close", json!({ "blockId": "quick" }))
+            .await
+            .unwrap();
+        assert_eq!(closed["already_closed"], true, "{closed}");
+
+        // Named in another session, the pane is gone there: its own session's record doesn't
+        // answer for it.
+        let elsewhere = agent
+            .dispatch(
+                "sessions_create",
+                json!({ "label": format!("{scratch}-elsewhere"), "initialWindows": [] }),
+            )
+            .await
+            .unwrap();
+        let elsewhere = elsewhere["session_id"].as_str().unwrap().to_owned();
+        let wrong = agent
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "sessionId": elsewhere, "blockId": block, "timeoutMs": 2000 }),
+            )
+            .await;
+        let _ = agent
+            .dispatch("sessions_destroy", json!({ "sessionId": elsewhere }))
+            .await;
+        let error = wrong.unwrap_err();
+        assert_eq!(error.code.as_str(), "RexNotFound", "{error}");
+
         // Another grant didn't start it: the pane is just gone.
         let other = &live.full;
         let error = other
@@ -1145,6 +1188,48 @@ async fn a_program_pane_that_closed_on_exit_still_answers_its_starter() {
             .await
             .unwrap_err();
         assert_eq!(error.code.as_str(), "RexNotFound", "{error}");
+    })
+    .await;
+}
+
+/// `agents_waitFor` with `blockIds` and no session takes the caller's own session, but never
+/// one the grant may not read: a sandboxed grant in a pane of another's session can't watch
+/// the agents there by leaving the session out.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_session_filled_in_for_agents_wait_for_is_checked_like_a_named_one() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, scratch| async move {
+        let mut principal = Principal::local_stdio(Preset::Sandboxed);
+        principal.id = "live:sandboxed-here".into();
+        let sandboxed = RexDispatcher::new(
+            live.pool.clone(),
+            live.catalog.clone(),
+            live.policy.clone(),
+            principal,
+            AmbientContext {
+                session_id: Some(session.clone()),
+                block_id: Some(scratch.clone()),
+                ..AmbientContext::default()
+            },
+            WebhookBroker::default(),
+        );
+        let wait = json!({ "blockIds": [scratch], "states": ["none", "idle"], "timeoutMs": 300 });
+        let error = sandboxed
+            .dispatch("agents_waitFor", wait.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.code.as_str(), "PolicyDenied" | "RexInvalidInput"),
+            "{error}"
+        );
+        // A grant that may read the session gets its own session filled in.
+        let waited = live
+            .at(&session, &scratch)
+            .dispatch("agents_waitFor", wait)
+            .await
+            .unwrap();
+        assert!(waited.get("timedOut").is_some(), "{waited}");
     })
     .await;
 }
@@ -1191,9 +1276,15 @@ async fn a_pane_started_elsewhere_restarts_with_its_running_command() {
             )
             .await
             .unwrap();
-        assert_eq!(
-            (&restarted["command"], &restarted["commandFrom"]),
-            (&json!(["sleep", "60"]), &json!("process")),
+        // A program found on PATH reruns from where it was found, which the new pane's PATH
+        // might not find first.
+        let command = restarted["command"].as_array().unwrap();
+        assert!(
+            command[0]
+                .as_str()
+                .is_some_and(|p| p.starts_with('/') && p.ends_with("/sleep"))
+                && command[1..] == [json!("60")]
+                && restarted["commandFrom"] == "process",
             "{restarted}"
         );
         let process = live
@@ -1228,6 +1319,8 @@ async fn a_pane_started_elsewhere_restarts_with_its_running_command() {
     .await;
 }
 
+/// A restarted terminal takes the old one's place, label and zoom, keeps its directory while
+/// its program runs, and hands back what an exited program printed.
 #[tokio::test]
 #[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
 async fn a_restarted_terminal_takes_the_old_ones_place() {
@@ -1357,6 +1450,269 @@ async fn a_restarted_terminal_takes_the_old_ones_place() {
             .filter(|b| b["label"] == "dev")
             .count();
         assert_eq!(labelled, 1, "{listed}");
+    })
+    .await;
+}
+
+/// Found in review: Rex says nothing of a closed pane's label, so a label could answer for an
+/// older pane after another pane took it and closed. The panes this server opens and closes
+/// itself, for a fetch, a run or a restart, don't stop a label answering; a pane closed that
+/// it doesn't know does, and the error gives the ID that still answers.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_closed_panes_label_answers_only_while_no_unknown_pane_has_closed_since() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, scratch| async move {
+        let call = |name: &'static str, args: Value| {
+            let live = live.clone();
+            Box::pin(async move { live.full.dispatch(name, args).await })
+        };
+        let gone = |label: &'static str| {
+            let session = session.clone();
+            async move {
+                for _ in 0..50 {
+                    let listed = call("sessions_listBlocks", json!({ "sessionId": session }))
+                        .await
+                        .unwrap();
+                    let open = listed["blocks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b["label"] == label);
+                    if !open {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                panic!("`{label}` didn't close");
+            }
+        };
+        let split = call(
+            "blocks_splitBeside",
+            // A quick failure would keep it open.
+            json!({ "sessionId": session, "anchorId": scratch, "label": "build",
+            "command": ["true"] }),
+        )
+        .await
+        .unwrap();
+        let build = split["block_ids"][0].as_str().unwrap().to_owned();
+        gone("build").await;
+
+        // This server's own panes open and close.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let fetched = call(
+            "tunnels_fetch",
+            json!({ "sessionId": session, "port": port }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched["refused"], true, "{fetched}");
+        call(
+            "terminals_run",
+            json!({ "sessionId": session, "anchorId": scratch, "script": "true",
+            "timeoutMs": 10000 }),
+        )
+        .await
+        .unwrap();
+        call(
+            "blocks_splitBeside",
+            json!({ "sessionId": session, "anchorId": scratch, "label": "srv",
+            "command": ["sleep", "60"], "keepOpen": true }),
+        )
+        .await
+        .unwrap();
+        call(
+            "terminals_restart",
+            json!({ "sessionId": session, "blockId": "srv" }),
+        )
+        .await
+        .unwrap();
+        let wait = json!({ "sessionId": session, "blockId": "build", "timeoutMs": 5000 });
+        let exited = call("terminals_waitForExit", wait.clone()).await.unwrap();
+        assert_eq!(exited["exit"]["exitCode"], 0, "{exited}");
+
+        // Another server's pane closes: it may have had the label.
+        live.at(&session, &scratch)
+            .dispatch(
+                "blocks_splitBeside",
+                json!({ "sessionId": session, "label": "elsewhere", "command": ["true"] }),
+            )
+            .await
+            .unwrap();
+        gone("elsewhere").await;
+        let error = call("terminals_waitForExit", wait).await.unwrap_err();
+        assert!(error.is(rex_mcp_server::ErrorCode::RexNotFound), "{error}");
+        assert!(error.message.contains(&build), "{error}");
+        // By its ID, it still answers, even without the session, which Rex can't look up.
+        let exited = call(
+            "terminals_waitForExit",
+            json!({ "blockId": build, "timeoutMs": 5000 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exited["exit"]["exitCode"], 0, "{exited}");
+
+        // Renamed elsewhere, a pane this server started is still open under another label:
+        // its old label names nothing, so closing by it closes nothing.
+        let split = call(
+            "blocks_splitBeside",
+            json!({ "sessionId": session, "anchorId": scratch, "label": "renamed",
+            "command": ["sleep", "60"] }),
+        )
+        .await
+        .unwrap();
+        let renamed = split["block_ids"][0].as_str().unwrap().to_owned();
+        live.at(&session, &scratch)
+            .dispatch(
+                "blocks_setLabel",
+                json!({ "sessionId": session, "blockId": renamed, "label": "moved" }),
+            )
+            .await
+            .unwrap();
+        let error = call(
+            "blocks_close",
+            json!({ "sessionId": session, "blockId": "renamed" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is(rex_mcp_server::ErrorCode::RexNotFound), "{error}");
+        let listed = call("sessions_listBlocks", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        assert!(
+            listed["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["block_id"] == renamed.as_str()),
+            "{listed}"
+        );
+    })
+    .await;
+}
+
+/// Found in review: the new pane opened while the old program still ran, so a server that
+/// took a moment to let go of its port left its replacement unable to listen. The old
+/// program now stops first; and when the new one then can't start, the error says so.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_restart_stops_the_old_program_before_starting_the_new_one() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, scratch| async move {
+        let call = |name: &'static str, args: Value| {
+            let live = live.clone();
+            Box::pin(async move { live.full.dispatch(name, args).await })
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        // Holds its port for a second after it is told to stop.
+        let server = "import signal, socket, sys, time\n\
+                      s = socket.socket()\n\
+                      s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+                      s.bind(('127.0.0.1', int(sys.argv[1])))\n\
+                      s.listen()\n\
+                      def stop(*_):\n    time.sleep(1)\n    sys.exit(0)\n\
+                      signal.signal(signal.SIGHUP, stop)\n\
+                      signal.signal(signal.SIGTERM, stop)\n\
+                      print('listening', flush=True)\n\
+                      while True:\n    s.accept()[0].close()\n";
+        call(
+            "blocks_splitBeside",
+            json!({ "sessionId": session, "anchorId": scratch, "label": "slow",
+            "placement": "right", "command": ["python3", "-c", server, port],
+            "keepOpen": true, "focus": true }),
+        )
+        .await
+        .unwrap();
+        let listening = json!({ "sessionId": session, "blockId": "slow",
+            "match": "listening", "timeoutMs": 10000 });
+        let matched = call("terminals_waitForOutput", listening.clone())
+            .await
+            .unwrap();
+        assert_eq!(matched["timedOut"], false, "{matched}");
+
+        let restarted = call(
+            "terminals_restart",
+            json!({ "sessionId": session, "blockId": "slow" }),
+        )
+        .await
+        .unwrap();
+        let new = restarted["blockId"].as_str().unwrap().to_owned();
+        let matched = call("terminals_waitForOutput", listening).await.unwrap();
+        assert_eq!(matched["timedOut"], false, "{matched}");
+        let exited = call(
+            "terminals_waitForExit",
+            json!({ "sessionId": session, "blockId": new, "timeoutMs": 1500 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exited["timedOut"], true, "the new server exited: {exited}");
+        // It had the focus, so its replacement has it; the placeholder is gone.
+        let view = call("sessions_view", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        assert_eq!(
+            view["windows"][0]["focused_block_id"],
+            new.as_str(),
+            "{view}"
+        );
+        let panes = |listed: &Value| -> Vec<(String, String)> {
+            listed["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    let text = |key: &str| b[key].as_str().unwrap_or_default().to_owned();
+                    (text("flavor"), text("label"))
+                })
+                .collect()
+        };
+        let listed = call("sessions_listBlocks", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        let listed = panes(&listed);
+        assert!(
+            listed.iter().all(|(flavor, _)| flavor.contains("terminal")),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed.iter().filter(|(_, label)| label == "slow").count(),
+            1,
+            "{listed:?}"
+        );
+
+        // A program that can't start: the old one is stopped all the same, and nothing is
+        // left in its place.
+        let error = call(
+            "terminals_restart",
+            json!({ "sessionId": session, "blockId": "slow", "shell": "none",
+            "command": ["rex-mcp-no-such-program"] }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.is(rex_mcp_server::ErrorCode::RexProgramNotFound),
+            "{error}"
+        );
+        assert!(error.message.contains("stopped first"), "{error}");
+        assert_eq!(
+            error.details["command"],
+            json!(["rex-mcp-no-such-program"]),
+            "{error:?}"
+        );
+        let listed = call("sessions_listBlocks", json!({ "sessionId": session }))
+            .await
+            .unwrap();
+        let listed = panes(&listed);
+        assert_eq!(listed.len(), 1, "only the scratch pane: {listed:?}");
     })
     .await;
 }

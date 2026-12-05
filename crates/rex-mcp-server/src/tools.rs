@@ -1860,7 +1860,7 @@ tools! {
         errors: [RexBlockClosed, RexProgramNotFound], rex_api: true, structured: true,
     }
     TerminalsRestart = "terminals_restart" {
-        "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label and zoom, then closes the old one, stopping its program if it still runs. Leave the command out to rerun the pane's own: the one this server started it with, or else the running program's command line, read on its machine (Linux, and only for a program the pane was started on, not a shell); pass it otherwise, as Rex doesn't keep a pane's command. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
+        "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label, zoom and focus, and closes the old one. A program still running is stopped first, so a server's replacement finds its port free. Leave the command out to rerun the pane's own: the one this server started it with, or else the running program's command line, read on its machine (Linux, and only for a program the pane was started on, not a shell); pass it otherwise, as Rex doesn't keep a pane's command. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
         scope: RexSessionAdmin, mutation: true, destructive: true,
         kind: Composed,
         input: RestartArgs, output: RestartResult,

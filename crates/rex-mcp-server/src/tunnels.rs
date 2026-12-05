@@ -114,10 +114,18 @@ async fn nothing_accepts(
     )
 }
 
+/// The label of a fetch's tunnel pane.
+pub(crate) const FETCH_LABEL: &str = "rex-mcp fetch";
+
+/// The label of a forward's tunnel pane.
+const FORWARD_LABEL: &str = "rex-mcp forward";
+
 /// Sends one HTTP/1.1 request through a temporary dial tunnel and returns the response.
+/// `opened` is told the tunnel pane's block ID once Rex opens it.
 pub(crate) async fn fetch(
     client: Arc<RexHostClient>,
     args: &FetchArgs,
+    opened: impl FnOnce(&str),
 ) -> Result<FetchOutcome, ToolError> {
     let session = args.session_id.as_str();
     let host = target_host(args.target_host.as_deref())?;
@@ -179,8 +187,9 @@ pub(crate) async fn fetch(
         .map_err(|e| ToolError::invalid_input(e.to_string()))?;
 
     let block = client
-        .create_dial_tunnel(session, host, port, Some("rex-mcp fetch"), None, None)
+        .create_dial_tunnel(session, host, port, Some(FETCH_LABEL), None, None)
         .await?;
+    opened(&block);
     let guard = BlockGuard {
         client: client.clone(),
         session: session.to_owned(),
@@ -361,6 +370,7 @@ impl Forwards {
         owner: &str,
         host: &str,
         args: &ForwardArgs,
+        launched: &crate::launched::Launched,
     ) -> Result<ForwardSummary, ToolError> {
         let session = args.session_id.as_str();
         let target_host = target_host(args.target_host.as_deref())?.to_owned();
@@ -391,11 +401,12 @@ impl Forwards {
                 session,
                 &target_host,
                 port,
-                Some("rex-mcp forward"),
+                Some(FORWARD_LABEL),
                 Some(&address),
                 None,
             )
             .await?;
+        launched.label(host, session, &block, Some(FORWARD_LABEL));
         let connections = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(Stopped::default());
         let task = {
