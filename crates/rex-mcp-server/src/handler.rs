@@ -199,9 +199,15 @@ impl ServerHandler for RexMcpHandler {
                 .any(|op| op.structured && op.tool_name() == name);
         let span = crate::trace::Span::start("mcp", name, &args);
         let result = self.run_tool(name, args, &dispatcher).await;
-        let call_result = match &result {
-            Ok(val) => bounded_result(val.clone(), structured),
-            Err(error) => error_result(error),
+        // Only a traced script's call count is kept: the result itself is moved, not copied.
+        let tool_calls = match (&span, &result) {
+            (Some(_), Ok(val)) if name == "rex_execute" => Some(val["toolCalls"].clone()),
+            _ => None,
+        };
+        // A result too large to send fails here, after its operation succeeded.
+        let (call_result, failure) = match result.and_then(|val| checked_result(val, structured)) {
+            Ok(call_result) => (call_result, None),
+            Err(error) => (error_result(&error), Some(error)),
         };
         if let Some(mut span) = span {
             // What the client receives: the text content, plus structuredContent when present.
@@ -216,14 +222,12 @@ impl ServerHandler for RexMcpHandler {
                 .map_or(0, |v| serde_json::to_vec(v).map_or(0, |v| v.len()));
             span.set("textBytes", json!(text));
             span.set("structuredBytes", json!(structured_bytes));
-            if name == "rex_execute"
-                && let Ok(val) = &result
-            {
-                span.set("toolCalls", val["toolCalls"].clone());
+            if let Some(tool_calls) = tool_calls {
+                span.set("toolCalls", tool_calls);
             }
-            match &result {
-                Ok(_) => span.finish(Ok(text + structured_bytes)),
-                Err(error) => span.finish(Err(error)),
+            match &failure {
+                None => span.finish(Ok(text + structured_bytes)),
+                Some(error) => span.finish(Err(error)),
             }
         }
         Ok(call_result.into())
@@ -360,9 +364,16 @@ const MAX_RESULT_BYTES: usize = 15 * 1024 * 1024;
 // Keep both MCP representations for small results. Larger payloads travel once as text.
 const MAX_DUPLICATED_RESULT_BYTES: usize = 64 * 1024;
 
-/// Encodes a successful result. `structured` results always carry `structuredContent` (their
-/// tool advertises an `outputSchema`); others carry it only while small.
+/// Encodes a successful result, or the error a client receives in its place.
+#[cfg(test)]
 fn bounded_result(val: Value, structured: bool) -> CallToolResult {
+    checked_result(val, structured).unwrap_or_else(|error| error_result(&error))
+}
+
+/// Encodes a successful result. `structured` results always carry `structuredContent` (their
+/// tool advertises an `outputSchema`); others carry it only while small. A result too large
+/// for an MCP message is `RexTransferTooLarge`.
+fn checked_result(val: Value, structured: bool) -> Result<CallToolResult, ToolError> {
     struct Buffer(Vec<u8>);
     impl std::io::Write for Buffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -377,7 +388,7 @@ fn bounded_result(val: Value, structured: bool) -> CallToolResult {
         }
     }
     let too_large = || {
-        error_result(&ToolError::new(
+        Err(ToolError::new(
             ErrorCode::RexTransferTooLarge,
             "result exceeds the MCP message budget. For files, use readFile with chunkBytes and base64; in Code Mode return smaller results.",
         ))
@@ -403,7 +414,7 @@ fn bounded_result(val: Value, structured: bool) -> CallToolResult {
     if include_structured {
         result.structured_content = Some(val);
     }
-    result
+    Ok(result)
 }
 
 fn is_long_running_tool(name: &str) -> bool {
