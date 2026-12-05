@@ -99,8 +99,8 @@ error_codes! {
     RexBlockClosed,
     /// The terminal's program exited before the wait was satisfied. Details carry `blockId` and `exitCode`.
     RexTerminalExited,
-    /// The program a new terminal was to run does not exist on the Rex machine. Details carry
-    /// `program`.
+    /// The program a new terminal was to run does not exist on the Rex machine, or is a script
+    /// whose `#!` interpreter does not. Details carry `program`.
     RexProgramNotFound,
     /// The `since` mark is unknown, expired, or belongs to another terminal. Details carry `markId`.
     RexUnknownMark,
@@ -261,10 +261,14 @@ impl From<RexError> for ToolError {
         let code = ErrorCode::parse(err.tag()).unwrap_or(ErrorCode::RexInternalError);
         let full = err.to_string();
         if let Some((program, on_path)) = missing_program(&full) {
+            // The kernel says the same when a script's `#!` interpreter is missing.
             let message = if on_path {
                 format!("`{program}` is not on the Rex machine's PATH")
             } else {
-                format!("`{program}` does not exist on the Rex machine")
+                format!(
+                    "`{program}` does not exist on the Rex machine, or it is a script whose \
+                     `#!` interpreter does not"
+                )
             };
             return ToolError::new(
                 ErrorCode::RexProgramNotFound,
@@ -542,6 +546,8 @@ mod tests {
         assert!(
             err.to_string()
                 .starts_with("RexProgramNotFound: `/usr/bin/python3` does not exist")
+                && err.message.contains("`#!` interpreter"),
+            "{err}"
         );
         let bare: ToolError = RexError::BadRequest(
             "creating \"com.superlogical.terminal.shell\": executable \"nope\" not found in PATH \
