@@ -102,11 +102,17 @@ function rex_search(args) {
 function describeTool(name) {
   return __rex_describe(String(name));
 }
-// `tools.rex_describe({ name })` or `({ names })`, as the rex_describe tool takes them.
+// `tools.rex_describe({ name })`, `({ names })`, or a search, `({ query })` or `({ namespace })`,
+// as the rex_describe tool takes them.
 async function __rex_describe_tools(args) {
   const given = typeof args === "string" ? { name: args } : (args ?? {});
-  const names = Array.isArray(given.names) ? given.names
+  let names = Array.isArray(given.names) ? given.names
     : given.name !== undefined ? [given.name] : [];
+  if (names.length === 0 && (given.query !== undefined || given.namespace !== undefined)) {
+    const found = await rex_search({ query: given.query, namespace: given.namespace });
+    names = (found?.tools ?? []).map((t) => (typeof t === "string" ? t : t?.name))
+      .filter((name) => typeof name === "string");
+  }
   if (names.length === 0) {
     throw new RexToolError({
       _tag: "RexInvalidInput",
@@ -774,7 +780,9 @@ mod tests {
             args: JsonValue,
         ) -> Pin<Box<dyn Future<Output = Result<JsonValue, ToolFailure>> + Send + '_>> {
             Box::pin(async move {
-                Ok(json!({ "query": args["query"], "tools": ["rex_terminals_writeLine"] }))
+                Ok(
+                    json!({ "query": args["query"], "tools": [{ "name": "rex_terminals_writeLine" }] }),
+                )
             })
         }
 
@@ -1013,9 +1021,10 @@ mod tests {
             const found = await tools.rex_search({ query: "write" });
             const described = await tools.rex_describe({ names: ["rex_terminals_writeLine"] });
             const one = await tools.rex_describe({ name: "rex_terminals_run" });
+            const searched = await tools.rex_describe({ query: "write" });
             let error;
             try { await tools.rex_describe({}); } catch (e) { error = e.code; }
-            return { found: found.query, names: [...described.tools, ...one.tools].map((t) => t.name), error };
+            return { found: found.query, names: [...described.tools, ...one.tools, ...searched.tools].map((t) => t.name), error };
             "#,
             Duration::from_secs(5),
         )
@@ -1024,7 +1033,11 @@ mod tests {
         assert_eq!(out.value["found"], "write");
         assert_eq!(
             out.value["names"],
-            json!(["rex_terminals_writeLine", "rex_terminals_run"])
+            json!([
+                "rex_terminals_writeLine",
+                "rex_terminals_run",
+                "rex_terminals_writeLine"
+            ])
         );
         assert_eq!(out.value["error"], "RexInvalidInput");
     }
