@@ -160,18 +160,36 @@ pub(crate) async fn fetch(
         block: Some(block.clone()),
     };
     let exchange = async {
-        let stream = client.open_tunnel_stream(session, &block, None).await?;
+        let mut stream = client.open_tunnel_stream(session, &block, None).await?;
+        let outcome = stream.take_outcome();
         let tunnel_failed = |what: String| ToolError::new(ErrorCode::RexTunnelFailed, what);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| tunnel_failed(format!("HTTP handshake failed: {e}")))?;
         let driver = tokio::spawn(connection);
-        let response = sender.send_request(request).await.map_err(|e| {
-            tunnel_failed(format!(
-                "no HTTP response from {}: {e}",
-                host_port(host, port)
-            ))
-        })?;
+        let response = match sender.send_request(request).await {
+            Ok(response) => response,
+            Err(e) => {
+                // Rex closes the stream with "refused" when nothing accepts the connection.
+                let refused = match outcome {
+                    Some(outcome) => matches!(
+                        tokio::time::timeout(Duration::from_millis(500), outcome).await,
+                        Ok(Ok(Err(rex_client::RexError::Refused(_))))
+                    ),
+                    None => false,
+                };
+                let target = host_port(host, port);
+                return Err(if refused {
+                    tunnel_failed(format!(
+                        "nothing is listening on {target}: the connection was refused, so no \
+                         server is running there"
+                    ))
+                    .with("refused", true)
+                } else {
+                    tunnel_failed(format!("no HTTP response from {target}: {e}"))
+                });
+            }
+        };
         let status = response.status();
         let mut headers = std::collections::BTreeMap::<String, String>::new();
         for (name, value) in response.headers() {

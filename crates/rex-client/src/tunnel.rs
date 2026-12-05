@@ -46,6 +46,13 @@ pub struct RexTunnelStream {
 }
 
 impl RexTunnelStream {
+    /// Takes the stream's outcome, for a caller that hands the stream on (to an HTTP client,
+    /// say) and later wants to know why it ended, such as the target refusing the connection
+    /// (`RexError::Refused`). `finish` then reports success without waiting.
+    pub fn take_outcome(&mut self) -> Option<oneshot::Receiver<Result<(), RexError>>> {
+        self.done.take()
+    }
+
     /// Sends this side's FIN and waits until Rex confirms the connection finished cleanly
     /// (Close 1000 after a FIN; see the module docs).
     pub async fn finish(mut self) -> Result<(), RexError> {
