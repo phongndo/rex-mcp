@@ -504,6 +504,9 @@ def trace_metrics(trace):
     ops = [e for e in trace if e.get("layer") == "op"]
     # A `cli` arm's rex calls, less the session-start hook's.
     cli = [e for e in trace if e.get("layer") == "cli" and not e.get("name", "").startswith("__internal session-start")]
+    # A rex CLI call that SIGPIPE ended, its output piped to `head`, worked (rex_wrapper.py
+    # says so itself now; this reads traces written before it did).
+    cli = [dict(e, ok=True) if e.get("code") == "exit -13" and not e.get("message") else e for e in cli]
     mcp += cli
     failures = [e for e in ops + cli if not e.get("ok")]
     failures += [e for e in mcp if not e.get("ok") and e.get("name") in ("rex_search", "rex_describe")]

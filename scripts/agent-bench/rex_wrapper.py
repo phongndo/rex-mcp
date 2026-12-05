@@ -8,12 +8,19 @@ it counts MCP calls. The real rex is $REX_BENCH_REAL_REX.
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 
 
 RESULT = re.compile(r"^Error: (exit status \d+|wait timed out\b.*)$")
+
+
+def cut_short(code, error):
+    """Killed by SIGPIPE with nothing to say: what read rex's output, such as `| head`, had
+    enough and stopped reading. The call worked."""
+    return code == -signal.SIGPIPE and not error
 
 
 def main():
@@ -42,7 +49,7 @@ def main():
             "layer": "cli",
             "name": " ".join(words[:2]) or "rex",
             "args": args,
-            "ok": code == 0 or passes_status,
+            "ok": code == 0 or passes_status or cut_short(code, error),
             "code": f"exit {code}" if code else None,
             "message": error[:300],
             "ts": int(began * 1000),
