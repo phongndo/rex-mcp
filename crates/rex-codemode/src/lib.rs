@@ -51,6 +51,9 @@ function __rex_invoke(pending, site) {
 const tools = new Proxy(Object.create(null), {
   get(_target, prop) {
     if (typeof prop !== "string") return undefined;
+    // The server's own search and describe tools work here too, as they do outside scripts.
+    if (prop === "rex_search") return rex_search;
+    if (prop === "rex_describe") return __rex_describe_tools;
     return (args) => {
       const site = new RexToolError({ message: "" });
       return __rex_invoke(__rex_call(prop, args === undefined ? {} : args), site);
@@ -98,6 +101,20 @@ function rex_search(args) {
 }
 function describeTool(name) {
   return __rex_describe(String(name));
+}
+// `tools.rex_describe({ name })` or `({ names })`, as the rex_describe tool takes them.
+async function __rex_describe_tools(args) {
+  const given = typeof args === "string" ? { name: args } : (args ?? {});
+  const names = Array.isArray(given.names) ? given.names
+    : given.name !== undefined ? [given.name] : [];
+  if (names.length === 0) {
+    throw new RexToolError({
+      _tag: "RexInvalidInput",
+      code: "RexInvalidInput",
+      message: "RexInvalidInput: rex_describe: pass `name` or `names`, such as { names: [\"rex_terminals_run\"] }",
+    });
+  }
+  return { tools: names.map((name) => describeTool(name)) };
 }
 const console = Object.freeze({
   log: (...args) => __rex_log("log", args),
@@ -987,6 +1004,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CodeModeError::Timeout(200)), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_search_and_describe_tools_work_inside_a_script() {
+        let out = run(
+            r#"
+            const found = await tools.rex_search({ query: "write" });
+            const described = await tools.rex_describe({ names: ["rex_terminals_writeLine"] });
+            const one = await tools.rex_describe({ name: "rex_terminals_run" });
+            let error;
+            try { await tools.rex_describe({}); } catch (e) { error = e.code; }
+            return { found: found.query, names: [...described.tools, ...one.tools].map((t) => t.name), error };
+            "#,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value["found"], "write");
+        assert_eq!(
+            out.value["names"],
+            json!(["rex_terminals_writeLine", "rex_terminals_run"])
+        );
+        assert_eq!(out.value["error"], "RexInvalidInput");
     }
 
     #[tokio::test]

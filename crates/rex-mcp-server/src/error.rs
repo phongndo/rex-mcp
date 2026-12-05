@@ -99,6 +99,9 @@ error_codes! {
     RexBlockClosed,
     /// The terminal's program exited before the wait was satisfied. Details carry `blockId` and `exitCode`.
     RexTerminalExited,
+    /// The program a new terminal was to run does not exist on the Rex machine. Details carry
+    /// `program`.
+    RexProgramNotFound,
     /// The `since` mark is unknown, expired, or belongs to another terminal. Details carry `markId`.
     RexUnknownMark,
     /// The `host` is not in the Rex hosts list. Details carry `host`.
@@ -239,10 +242,39 @@ impl From<String> for ToolError {
     }
 }
 
+/// The program a new terminal's command names when Rex could not find it, and whether it was
+/// looked up on PATH: Rex says `fork/exec <path>: no such file or directory` for a path, and
+/// `executable "<name>" not found in PATH "..."` for a bare name.
+fn missing_program(message: &str) -> Option<(&str, bool)> {
+    if let Some(at) = message.find("fork/exec ") {
+        let rest = &message[at + "fork/exec ".len()..];
+        let program = rest.strip_suffix(": no such file or directory")?;
+        return (!program.is_empty()).then_some((program, false));
+    }
+    let rest = &message[message.find("executable \"")? + "executable \"".len()..];
+    let (program, rest) = rest.split_once('"')?;
+    (rest.starts_with(" not found in PATH") && !program.is_empty()).then_some((program, true))
+}
+
 impl From<RexError> for ToolError {
     fn from(err: RexError) -> Self {
         let code = ErrorCode::parse(err.tag()).unwrap_or(ErrorCode::RexInternalError);
         let full = err.to_string();
+        if let Some((program, on_path)) = missing_program(&full) {
+            let message = if on_path {
+                format!("`{program}` is not on the Rex machine's PATH")
+            } else {
+                format!("`{program}` does not exist on the Rex machine")
+            };
+            return ToolError::new(
+                ErrorCode::RexProgramNotFound,
+                format!(
+                    "{message}. Pass a program it has, or a `script` for the shell to run \
+                     (without `shell: \"none\"`, a command also runs through the shell)"
+                ),
+            )
+            .with("program", program);
+        }
         // RexError renders `Tag: message` (or `Tag (detail): message` for server/data errors).
         let rest = full.strip_prefix(err.tag()).unwrap_or(&full);
         let attached = rest.starts_with(" (")
@@ -493,6 +525,37 @@ mod tests {
                 .unwrap()
                 .starts_with("RexTerminalExited: ")
         );
+    }
+
+    #[test]
+    fn a_missing_program_has_its_own_code() {
+        let err: ToolError = RexError::Server {
+            code: "internal".into(),
+            status: 500,
+            message: "creating \"com.superlogical.terminal.shell\": creating terminal: fork/exec \
+                      /usr/bin/python3: no such file or directory"
+                .into(),
+        }
+        .into();
+        assert_eq!(err.code, ErrorCode::RexProgramNotFound);
+        assert_eq!(err.details["program"], "/usr/bin/python3");
+        assert!(err.to_string().starts_with("RexProgramNotFound: `/usr/bin/python3` does not exist"));
+        let bare: ToolError = RexError::BadRequest(
+            "creating \"com.superlogical.terminal.shell\": executable \"nope\" not found in PATH \
+             \"/usr/bin:/bin\""
+                .into(),
+        )
+        .into();
+        assert_eq!(bare.code, ErrorCode::RexProgramNotFound);
+        assert_eq!(bare.details["program"], "nope");
+        assert!(!bare.message.contains("/usr/bin:/bin"));
+        let other: ToolError = RexError::Server {
+            code: "internal".into(),
+            status: 500,
+            message: "fork/exec /bin/sh: permission denied".into(),
+        }
+        .into();
+        assert_eq!(other.code, ErrorCode::RexServerError);
     }
 
     #[test]

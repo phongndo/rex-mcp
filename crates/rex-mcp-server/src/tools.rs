@@ -1800,7 +1800,7 @@ tools! {
         scope: RexLayout, mutation: true, destructive: true,
         kind: Composed,
         input: SplitBesideArgs, output: RexResponse,
-        errors: [], rex_api: true, structured: false,
+        errors: [RexProgramNotFound], rex_api: true, structured: false,
     }
     TerminalsWriteLine = "terminals_writeLine" {
         "Record a mark before typing text + Return into a terminal. Returns { markId } for rex_terminals_waitForOutput({ since }).",
@@ -1822,14 +1822,14 @@ tools! {
         scope: RexWrite, mutation: true, destructive: true,
         kind: Composed,
         input: RunArgs, output: RunResult,
-        errors: [RexBlockClosed], rex_api: true, structured: true,
+        errors: [RexBlockClosed, RexProgramNotFound], rex_api: true, structured: true,
     }
     TerminalsRestart = "terminals_restart" {
         "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label and zoom, then closes the old one, stopping its program if it still runs. Rex doesn't keep the command a pane was started with: leave it out only for a pane this server started with one, which reruns that, and pass it otherwise. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
         scope: RexSessionAdmin, mutation: true, destructive: true,
         kind: Composed,
         input: RestartArgs, output: RestartResult,
-        errors: [], rex_api: true, structured: true,
+        errors: [RexProgramNotFound], rex_api: true, structured: true,
     }
     TerminalsMark = "terminals_mark" {
         "Mark the current end of a terminal's output and return { markId }.",
@@ -1879,7 +1879,7 @@ tools! {
         scope: RexSessionAdmin, mutation: true, destructive: true,
         kind: Composed,
         input: CreateSessionArgs, output: RexResponse,
-        errors: [], rex_api: true, structured: false,
+        errors: [RexProgramNotFound], rex_api: true, structured: false,
     }
     SessionsDestroy = "sessions_destroy" {
         "Destroy a session and close every block in it.",
@@ -1908,7 +1908,7 @@ tools! {
         scope: RexLayout, mutation: true, destructive: true,
         kind: Composed,
         input: CreateLayerArgs, output: RexResponse,
-        errors: [], rex_api: true, structured: false,
+        errors: [RexProgramNotFound], rex_api: true, structured: false,
     }
     LayersFloat = "layers_float" {
         "Move a block out of its window's layout into a new floating layer at `bounds`.",
@@ -1987,7 +1987,7 @@ tools! {
         scope: RexLayout, mutation: true, destructive: true,
         kind: Composed,
         input: CreateWindowArgs, output: RexResponse,
-        errors: [], rex_api: true, structured: false,
+        errors: [RexProgramNotFound], rex_api: true, structured: false,
     }
     WindowsClose = "windows_close" {
         "Close a window and every block in it.",
@@ -2245,7 +2245,7 @@ tools! {
         scope: RexWrite, mutation: true, destructive: true,
         kind: Composed,
         input: AgentsStartArgs, output: AgentStarted,
-        errors: [RexBlockClosed], rex_api: true, structured: true,
+        errors: [RexBlockClosed, RexProgramNotFound], rex_api: true, structured: true,
     }
     AgentsWaitFor = "agents_waitFor" {
         "Wait until any agent of a session (or of every session) is in one of `states`, such as [\"blocked\", \"done\", \"exited\"]. Returns every watched agent already there, or the first to get there, and a `cursor`: pass it back as `after` to get only agents that changed since, without missing any.",
