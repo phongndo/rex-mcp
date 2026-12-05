@@ -327,7 +327,7 @@ Every result is returned as JSON text. Results up to 64 KiB are also returned as
 { "sessionId": "session:…", "port": 3000, "path": "/health" }
 ```
 
-It returns `{ refused: false, status, headers, body }` (the body up to 8 MiB). When nothing is listening on the port, as after a server stops, it returns `{ refused: true, message }` rather than failing, so check `refused` before reading `status`. `targetHost` defaults to `127.0.0.1` on the Rex machine, and redirects are not followed. It needs `rex:write` on the session, so a `sandboxed` client can only use sessions it created.
+It returns `{ refused: false, status, headers, body }` (the body up to 8 MiB). When nothing is listening on the port, as after a server stops, it returns `{ refused: true, message }` rather than failing, so check `refused` before reading `status`. A server that accepts the connection and closes it without answering is listening, so that fails with `RexTunnelFailed`. `targetHost` defaults to `127.0.0.1` on the Rex machine, and redirects are not followed. It needs `rex:write` on the session, so a `sandboxed` client can only use sessions it created.
 
 `tunnels_forward` listens on a loopback port on the rex-mcp machine and forwards it to a port on the Rex machine, like `ssh -L`. It requires an unrestricted grant. List forwards with `tunnels_list` and stop them with `tunnels_close`.
 

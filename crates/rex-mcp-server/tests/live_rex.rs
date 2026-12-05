@@ -373,6 +373,28 @@ async fn tunnels_reach_a_dev_server_in_the_session() {
             .unwrap();
         assert_eq!(refused["refused"], true, "{refused}");
         assert!(refused.get("status").is_none(), "{refused}");
+        // Found in review: Rex closes a connection a server accepted and reset before answering
+        // just as it closes one nothing accepted. That server is listening: it's no refusal.
+        let resetting = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reset_port = resetting.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in resetting.incoming().flatten() {
+                std::thread::spawn(move || {
+                    // Closing with the request unread resets the connection.
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(conn);
+                });
+            }
+        });
+        let reset = live
+            .full
+            .dispatch(
+                "tunnels_fetch",
+                json!({ "sessionId": session, "port": reset_port }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(reset.code.as_str(), "RexTunnelFailed", "{reset}");
 
         let forward = live
             .full

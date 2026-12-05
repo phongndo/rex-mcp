@@ -88,6 +88,32 @@ fn host_port(host: &str, port: u16) -> String {
     }
 }
 
+/// How long a fetch whose connection failed waits for Rex to say why.
+const REFUSAL_WAIT: Duration = Duration::from_millis(500);
+
+/// The most a fetch waits for a second, idle stream to be refused.
+const MAX_REFUSAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether nothing accepts connections through `block`: an idle stream through it is refused
+/// within `wait`. A server that accepted the connection would hold it open.
+async fn nothing_accepts(
+    client: &RexHostClient,
+    session: &str,
+    block: &str,
+    wait: Duration,
+) -> bool {
+    let Ok(mut idle) = client.open_tunnel_stream(session, block, None).await else {
+        return false;
+    };
+    let Some(outcome) = idle.take_outcome() else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(wait, outcome).await,
+        Ok(Ok(Err(rex_client::RexError::Refused(_))))
+    )
+}
+
 /// Sends one HTTP/1.1 request through a temporary dial tunnel and returns the response.
 pub(crate) async fn fetch(
     client: Arc<RexHostClient>,
@@ -161,6 +187,7 @@ pub(crate) async fn fetch(
         block: Some(block.clone()),
     };
     let exchange = async {
+        let opened = std::time::Instant::now();
         let mut stream = client.open_tunnel_stream(session, &block, None).await?;
         let outcome = stream.take_outcome();
         let tunnel_failed = |what: String| ToolError::new(ErrorCode::RexTunnelFailed, what);
@@ -171,12 +198,19 @@ pub(crate) async fn fetch(
         let response = match sender.send_request(request).await {
             Ok(response) => response,
             Err(e) => {
-                // Rex closes the stream with "refused" when nothing accepts the connection.
+                // Rex closes the stream with "refused" when nothing accepts the connection, and
+                // just the same when a server accepts it and resets it before answering. A
+                // second stream that sends nothing tells them apart: Rex refuses it as fast
+                // as the first only when nothing accepts it. A far host refuses slowly, so the
+                // second stream is given twice as long as the first took, within bounds.
+                let wait = (opened.elapsed() * 2).clamp(REFUSAL_WAIT, MAX_REFUSAL_WAIT);
                 let refused = match outcome {
-                    Some(outcome) => matches!(
-                        tokio::time::timeout(Duration::from_millis(500), outcome).await,
-                        Ok(Ok(Err(rex_client::RexError::Refused(_))))
-                    ),
+                    Some(outcome) => {
+                        matches!(
+                            tokio::time::timeout(REFUSAL_WAIT, outcome).await,
+                            Ok(Ok(Err(rex_client::RexError::Refused(_))))
+                        ) && nothing_accepts(&client, session, &block, wait).await
+                    }
                     None => false,
                 };
                 let target = host_port(host, port);
@@ -189,7 +223,8 @@ pub(crate) async fn fetch(
                     }))
                 } else {
                     Err(tunnel_failed(format!(
-                        "no HTTP response from {target}: {e}"
+                        "no HTTP response from {target}: {e} (if something is listening, it \
+                         accepted the connection and closed it without answering)"
                     )))
                 };
             }
