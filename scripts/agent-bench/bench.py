@@ -27,6 +27,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -397,6 +398,7 @@ class Run:
                 except ToolFailed:
                     pass
             self.rex.close()
+            outcome["stray_processes"] = stop_processes_under(self.work)
         outcome.update(trace_metrics(read_jsonl(self.trace_path)))
         outcome.update(rollout_metrics(self.codex_home))
         helper = self.work / "helper-codex"
@@ -462,6 +464,36 @@ CLIENT_ERROR = re.compile(
     r"(Script (failed|error)|TypeError|ReferenceError|is not a function|Unknown tool|unknown tool|"
     r"tool .* not found|Uncaught)"
 )
+
+
+def stop_processes_under(path):
+    """Stops what a run left running from its own directory, such as the app-server daemon
+    Codex's TUI starts in its home and leaves behind when it exits (a helper agent's)."""
+    root = str(path).rstrip("/") + "/"
+
+    def left():
+        found = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                continue
+            if int(pid) != os.getpid() and root in cmd:
+                found.append(int(pid))
+        return found
+
+    stopped = 0
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = left()
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+                stopped += sig == signal.SIGTERM
+            except ProcessLookupError:
+                pass
+        if pids and sig == signal.SIGTERM:
+            time.sleep(1)
+    return stopped
 
 
 def rollout_metrics(codex_home):
