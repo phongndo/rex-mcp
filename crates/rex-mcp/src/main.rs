@@ -127,7 +127,7 @@ enum Command {
     },
     /// Run an MCP server over stdio for a local agent
     Stdio {
-        /// codemode exposes rex_search, rex_describe, rex_call and rex_execute; tools exposes every operation
+        /// codemode exposes rex_search, rex_describe and rex_execute; tools exposes every operation
         #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
         mode: ModeArg,
         /// Permission preset: readonly, sandboxed, operator or full
@@ -169,7 +169,7 @@ enum Command {
         /// Private hosts webhooks may reach, comma-separated; prefix with http:// to allow plain HTTP
         #[arg(long, value_delimiter = ',')]
         webhook_allow_hosts: Vec<String>,
-        /// codemode exposes rex_search, rex_describe, rex_call and rex_execute; tools exposes every operation
+        /// codemode exposes rex_search, rex_describe and rex_execute; tools exposes every operation
         #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
         mode: ModeArg,
         /// Rex server address (socket path or URL) [default: $REX_SERVER or the local socket]
@@ -263,7 +263,7 @@ enum Command {
         /// Private hosts webhooks may reach, comma-separated; prefix with http:// to allow plain HTTP
         #[arg(long, value_delimiter = ',')]
         webhook_allow_hosts: Vec<String>,
-        /// codemode exposes rex_search, rex_describe, rex_call and rex_execute; tools exposes every operation
+        /// codemode exposes rex_search, rex_describe and rex_execute; tools exposes every operation
         #[arg(long, value_enum, default_value_t = ModeArg::Codemode)]
         mode: ModeArg,
         /// Rex server address (socket path or URL) [default: $REX_SERVER or the local socket]

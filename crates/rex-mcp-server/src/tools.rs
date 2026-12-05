@@ -2462,36 +2462,6 @@ pub struct ExecuteResult {
     pub tool_calls: usize,
 }
 
-/// The most calls one `rex_call` runs at once.
-pub const MAX_CALLS: usize = 16;
-
-/// What `rex_call` runs: one operation, or several that don't depend on each other.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CallArgs {
-    /// The tool to run, such as `rex_terminals_run`; the `rex_` prefix is optional.
-    #[serde(alias = "tool")]
-    pub name: Option<String>,
-    /// Its arguments, as `rex_describe` gives them.
-    #[serde(alias = "arguments", alias = "input")]
-    pub args: Option<Map<String, Value>>,
-    /// Instead of `name` and `args`: up to 16 independent calls, run at the same time, each
-    /// `{ name, args }`. When one call needs another's result, use a `rex_execute` script.
-    pub calls: Option<Vec<CallItem>>,
-}
-
-/// One of the calls in `rex_call({ calls })`.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CallItem {
-    /// The tool to run, such as `rex_terminals_run`.
-    #[serde(alias = "tool")]
-    pub name: String,
-    /// Its arguments.
-    #[serde(default, alias = "arguments", alias = "input")]
-    pub args: Map<String, Value>,
-}
-
 /// Codes `rex_execute` itself fails with. Tool failures inside a script are thrown to the
 /// script as `RexToolError`s and only surface here if uncaught (as `ScriptError`).
 pub const EXECUTE_ERRORS: &[ErrorCode] = &[
