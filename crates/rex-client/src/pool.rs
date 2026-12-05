@@ -57,6 +57,15 @@ pub struct RexFollowResult {
     pub timed_out: bool,
 }
 
+/// How [`RexHostClient::wait_for_output`] ended, short of timing out.
+#[derive(Clone, Debug)]
+pub enum OutputWait {
+    /// A line matched.
+    Matched(OutputMatch),
+    /// The program exited, with this code, before any line matched.
+    Exited(i64),
+}
+
 /// Result of downloading a file from a terminal's machine via `rex.data.bytes.v1`.
 #[derive(Clone, Debug)]
 pub struct RexDownloadedFile {
@@ -678,7 +687,9 @@ impl RexHostClient {
             .await
     }
 
-    /// Zero-polling push-driven wait until a line matches `pattern`, returning `Ok(None)` on timeout.
+    /// Zero-polling push-driven wait until a line matches `pattern`, returning `Ok(None)` on
+    /// timeout. A program that exits before any line matches ends the wait too, with its code:
+    /// the match can no longer come, and the exit is usually what the caller needed to know.
     pub async fn wait_for_output(
         &self,
         session_id: &str,
@@ -687,7 +698,7 @@ impl RexHostClient {
         since_mark_id: Option<&str>,
         max_lines: Option<usize>,
         timeout: Duration,
-    ) -> Result<Option<OutputMatch>, RexError> {
+    ) -> Result<Option<OutputWait>, RexError> {
         let mark = match since_mark_id {
             Some(id) => Some(self.marks.get(id, session_id, block_id)?),
             None => None,
@@ -712,13 +723,10 @@ impl RexHostClient {
         loop {
             let text = self.read_tail(session_id, block_id, None, None).await?;
             if let Some(found) = find_output_match(&text, pattern, mark.as_ref(), max_lines)? {
-                return Ok(Some(found));
+                return Ok(Some(OutputWait::Matched(found)));
             }
             if let Some(code) = exit_code {
-                return Err(RexError::TerminalExited {
-                    block_id: block_id.to_owned(),
-                    exit_code: Some(code),
-                });
+                return Ok(Some(OutputWait::Exited(code)));
             }
 
             let now = Instant::now();

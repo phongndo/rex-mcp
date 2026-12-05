@@ -211,6 +211,60 @@ async fn wait_for_exit_reports_exit_codes_and_timeouts_as_results() {
 
 #[tokio::test]
 #[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn wait_for_output_reports_a_program_that_exits_first_as_a_result() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, shell| async move {
+        let open = |command: &'static str| {
+            let live = &live;
+            let session = session.clone();
+            let shell = shell.clone();
+            async move {
+                let split = live
+                    .full
+                    .dispatch(
+                        "blocks_splitBeside",
+                        json!({
+                            "sessionId": session, "anchorId": shell, "placement": "right",
+                            "command": ["sh", "-c", command], "keepOpen": true,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                split["block_ids"][0].as_str().expect("new block").to_owned()
+            }
+        };
+        let wait = |block: String, text: &'static str| {
+            let live = &live;
+            let session = session.clone();
+            async move {
+                live.full
+                    .dispatch(
+                        "terminals_waitForOutput",
+                        json!({ "sessionId": session, "blockId": block, "match": text, "timeoutMs": 10000 }),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // The program stops without ever printing the line: the exit ends the wait.
+        let stops = open("sleep 0.5; echo shutting down; exit 3").await;
+        assert_eq!(
+            wait(stops, "Listening on").await,
+            json!({ "timedOut": false, "exit": { "exitCode": 3, "error": null } })
+        );
+
+        // A line printed before the exit still matches.
+        let prints = open("echo Listening on 8080; sleep 0.3; exit 0").await;
+        let matched = wait(prints, "Listening on").await;
+        assert_eq!(matched["timedOut"], false);
+        assert_eq!(matched["match"]["text"], "Listening on", "{matched}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
 async fn follow_streams_new_lines_once_and_shares_the_data_connection() {
     let Some(live) = live() else { return };
     with_session(live, |live, session, block| async move {

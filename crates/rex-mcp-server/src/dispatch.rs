@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rex_auth::VerifiedCredential;
-use rex_client::{AmbientContext, RexRuntimePool};
+use rex_client::{AmbientContext, OutputWait, RexRuntimePool};
 use rex_codemode::{ToolDispatcher, ToolFailure};
 use rex_policy::{ActionRequest, AuditEntry, PolicyEngine, Principal, SessionRule};
 use serde_json::{Map, Value, json};
@@ -2515,12 +2515,15 @@ impl RexDispatcher {
                         args.timeout_ms.duration(),
                     )
                     .await?;
-                emit::<t::TerminalsWaitForOutput>(Wait::from_option(found.map(|found| {
-                    t::Matched {
-                        timed_out: Bool,
-                        found,
-                    }
-                })))
+                emit::<t::TerminalsWaitForOutput>(Wait::from_option(found.map(
+                    |found| match found {
+                        OutputWait::Matched(found) => t::OutputOutcome::Matched(t::Matched {
+                            timed_out: Bool,
+                            found,
+                        }),
+                        OutputWait::Exited(code) => t::OutputOutcome::Exited(t::Exited::new(code)),
+                    },
+                )))
             }
             t::TerminalsWaitForQuiet::NAME => {
                 let args = parse_input::<t::TerminalsWaitForQuiet>(obj)?;

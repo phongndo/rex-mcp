@@ -460,6 +460,15 @@ pub struct Matched {
     pub found: OutputMatch,
 }
 
+/// What ended a wait for output in time: a line matched, or the program exited first.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum OutputOutcome {
+    Matched(Matched),
+    /// The program exited before any line matched; no match can come now.
+    Exited(Exited),
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitForQuietArgs {
@@ -1812,10 +1821,10 @@ tools! {
         errors: [RexDataRejected, RexDataStreamFailed, RexBlockClosed], rex_api: true, structured: true,
     }
     TerminalsWaitForOutput = "terminals_waitForOutput" {
-        "Zero-polling wait until a terminal line matches a substring or ReDoS-safe regex. Pass `since` (markId) to ignore prior scrollback and echoed commands. Resolves to { timedOut: false, match } or { timedOut: true }; fails with RexTerminalExited if the program exits first.",
+        "Zero-polling wait until a terminal line matches a substring or ReDoS-safe regex. Pass `since` (markId) to ignore prior scrollback and echoed commands. Resolves to { timedOut: false, match }, to { timedOut: false, exit: { exitCode } } when the program exits before any line matches, or to { timedOut: true }: check which before reading `match`.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
-        input: WaitForOutputArgs, output: Wait<Matched>,
+        input: WaitForOutputArgs, output: Wait<OutputOutcome>,
         errors: [RexTerminalExited, RexBlockClosed, RexUnknownMark, RexDataRejected, RexDataStreamFailed],
         rex_api: true, structured: true,
     }

@@ -48,7 +48,7 @@ A non-zero exit code and a timeout are results, not errors. Common codes:
 | `RexInvalidInput` | Arguments are missing or malformed. The message names the tool and the field. |
 | `RexConnectionLost` | The connection to Rex dropped during the call. |
 | `RexSessionNotFound`, `RexNotFound` | The session, block or other target does not exist. |
-| `RexTerminalExited` | The program exited before `waitForOutput` matched. Details carry `exitCode`. |
+| `RexTerminalExited` | The terminal's output ended before `waitForOutput` matched, with no exit code. When the program exits with a code first, the wait returns `{ timedOut: false, exit: { exitCode } }` instead. |
 | `RexBlockClosed` | The pane closed. |
 
 ## Rex's names
