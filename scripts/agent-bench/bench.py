@@ -402,6 +402,11 @@ class Run:
         helper = self.work / "helper-codex"
         if helper.exists():
             outcome["helper_input_tokens"] = rollout_metrics(helper)["input_tokens"]
+        # Codex installs its plugins and caches in every fresh home (about 60 MB a run); the
+        # rollouts and config stay.
+        for home in (self.codex_home, helper):
+            for junk in ("plugins", "cache", ".tmp"):
+                shutil.rmtree(home / junk, ignore_errors=True)
         outcome["reply"] = self.reply[-800:]
         return outcome
 
