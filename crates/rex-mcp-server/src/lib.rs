@@ -12,6 +12,7 @@ pub mod keys;
 mod launched;
 pub mod schema;
 mod suggest;
+mod trace;
 pub mod tools;
 mod tunnels;
 mod webhook_delivery;

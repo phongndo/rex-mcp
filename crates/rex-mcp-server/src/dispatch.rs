@@ -232,6 +232,31 @@ impl RexDispatcher {
 
     /// Authorizes and executes a single Rex operation by name (`rex_<op>` or `<op>`).
     pub async fn dispatch(&self, raw_name: &str, args: Value) -> Result<Value, ToolError> {
+        let Some(mut span) = crate::trace::Span::start("op", raw_name, &args) else {
+            return self.dispatch_untraced(raw_name, args).await;
+        };
+        let bare = raw_name.strip_prefix("rex_").unwrap_or(raw_name);
+        let resolved = crate::aliases::resolve(bare, |n| self.catalog.iter().any(|o| o.name == n))
+            .unwrap_or_else(|| bare.to_owned());
+        let op = self.catalog.iter().find(|o| o.name == resolved);
+        span.set(
+            "op",
+            op.map_or(Value::Null, |o| Value::String(o.name.to_owned())),
+        );
+        let result = self.dispatch_untraced(raw_name, args).await;
+        match &result {
+            Ok(value) => span.finish(Ok(serde_json::to_vec(value).map_or(0, |v| v.len()))),
+            Err(error) => {
+                if let Some(op) = op {
+                    span.set("declared", Value::Bool(op.errors.contains(&error.code)));
+                }
+                span.finish(Err(error));
+            }
+        }
+        result
+    }
+
+    async fn dispatch_untraced(&self, raw_name: &str, args: Value) -> Result<Value, ToolError> {
         let bare = raw_name.strip_prefix("rex_").unwrap_or(raw_name);
         let aliased = crate::aliases::resolve(bare, |n| self.catalog.iter().any(|o| o.name == n));
         let bare = aliased.as_deref().unwrap_or(bare);

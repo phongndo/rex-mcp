@@ -195,11 +195,35 @@ impl ServerHandler for RexMcpHandler {
                 .catalog
                 .iter()
                 .any(|op| op.structured && op.tool_name() == name);
+        let span = crate::trace::Span::start("mcp", name, &args);
         let result = self.run_tool(name, args, &dispatcher).await;
-        let call_result = match result {
-            Ok(val) => bounded_result(val, structured),
-            Err(error) => error_result(&error),
+        let call_result = match &result {
+            Ok(val) => bounded_result(val.clone(), structured),
+            Err(error) => error_result(error),
         };
+        if let Some(mut span) = span {
+            // What the client receives: the text content, plus structuredContent when present.
+            let text: usize = call_result
+                .content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.len()))
+                .sum();
+            let structured_bytes = call_result
+                .structured_content
+                .as_ref()
+                .map_or(0, |v| serde_json::to_vec(v).map_or(0, |v| v.len()));
+            span.set("textBytes", json!(text));
+            span.set("structuredBytes", json!(structured_bytes));
+            if name == "rex_execute"
+                && let Ok(val) = &result
+            {
+                span.set("toolCalls", val["toolCalls"].clone());
+            }
+            match &result {
+                Ok(_) => span.finish(Ok(text + structured_bytes)),
+                Err(error) => span.finish(Err(error)),
+            }
+        }
         Ok(call_result.into())
     }
 }
