@@ -309,7 +309,10 @@ impl TerminalOptions {
         if let Some(shell) = &self.shell {
             put("shell", Value::String(shell.clone()));
         }
-        if let Some(login) = self.login {
+        // A login start names the program `-name`, which a multi-call binary such as
+        // coreutils reads as an unknown tool: without a shell, start it as itself.
+        let shellless = self.shell.as_deref() == Some("none");
+        if let Some(login) = self.login.or(shellless.then_some(false)) {
             put("login", Value::Bool(login));
         }
         if let Some(interactive) = self.interactive {
@@ -986,9 +989,9 @@ pub struct RestartArgs {
     /// unless this server started the pane with a command: Rex doesn't keep the command a pane
     /// was started with, so this server remembers the panes it starts.
     pub script: Option<String>,
-    /// How the new terminal starts. `cwd` defaults to the old program's working directory,
-    /// which is gone once it has exited: pass it then. `keepOpen` defaults to true, so a
-    /// program that fails again leaves its output to read.
+    /// How the new terminal starts. `cwd` defaults to the old program's working directory, or,
+    /// once it has exited, the one this server last saw it in. `keepOpen` defaults to true, so
+    /// a program that fails again leaves its output to read.
     #[serde(flatten)]
     pub terminal: TerminalOptions,
     /// The new pane's label. Defaults to the old pane's.
@@ -2474,6 +2477,26 @@ pub const EXECUTE_ERRORS: &[ErrorCode] = &[
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_program_started_without_a_shell_is_not_a_login_one() {
+        let direct = TerminalOptions {
+            command: Some(vec!["uname".into(), "-sr".into()]),
+            shell: Some("none".into()),
+            ..Default::default()
+        };
+        assert_eq!(direct.to_rex_options()["login"], json!(false));
+        let asked = TerminalOptions {
+            login: Some(true),
+            ..direct.clone()
+        };
+        assert_eq!(asked.to_rex_options()["login"], json!(true));
+        let shelled = TerminalOptions {
+            shell: None,
+            ..direct
+        };
+        assert!(!shelled.to_rex_options().contains_key("login"));
+    }
 
     #[test]
     fn snake_case_arguments_alias_camel_case() {

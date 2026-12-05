@@ -230,6 +230,15 @@ impl RexDispatcher {
         describe_operation(&self.catalog, &self.principal, name, true)
     }
 
+    /// Remembers how the one terminal a create call opened was started, for a later restart.
+    fn record_launch(&self, host: &str, res: &Value, terminal: &t::TerminalOptions) {
+        if let Some([block]) = res["block_ids"].as_array().map(Vec::as_slice)
+            && let Some(block) = block.as_str()
+        {
+            self.launched.record(&self.principal.id, host, block, terminal);
+        }
+    }
+
     /// Authorizes and executes a single Rex operation by name (`rex_<op>` or `<op>`).
     pub async fn dispatch(&self, raw_name: &str, args: Value) -> Result<Value, ToolError> {
         let Some(mut span) = crate::trace::Span::start("op", raw_name, &args) else {
@@ -868,6 +877,11 @@ impl RexDispatcher {
                     .await?;
                 if args.details == Some(true) {
                     add_block_details(&client, &session_id, &mut listed, timeout).await;
+                    for block in listed["blocks"].as_array().into_iter().flatten() {
+                        if let (Some(id), Some(cwd)) = (block["block_id"].as_str(), block["cwd"].as_str()) {
+                            self.launched.saw_cwd(&self.principal.id, host, id, cwd);
+                        }
+                    }
                 }
                 return Ok(listed);
             }
@@ -1518,13 +1532,21 @@ impl RexDispatcher {
             .iter()
             .find_map(|key| process.get(*key).filter(|p| p.is_object()));
         if terminal.cwd.is_none() {
-            let cwd = running.and_then(|p| p["cwd"].as_str()).ok_or_else(|| {
-                ToolError::invalid_input(format!(
-                    "rex_terminals_restart: pass `cwd`: {old}'s program has exited, so its \
-                     working directory is gone"
-                ))
-            })?;
-            terminal.cwd = Some(cwd.to_owned());
+            // An exited program's working directory is gone from Rex: use the one this server
+            // last saw it in, or start it as this server first did.
+            match running.and_then(|p| p["cwd"].as_str()) {
+                Some(cwd) => terminal.cwd = Some(cwd.to_owned()),
+                None => match self.launched.cwd(grant, host, &old) {
+                    Some(cwd) => terminal.cwd = Some(cwd),
+                    None if self.launched.get(grant, host, &old).is_some() => {}
+                    None => {
+                        return Err(ToolError::invalid_input(format!(
+                            "rex_terminals_restart: pass `cwd`: {old}'s program has exited, \
+                             so Rex no longer knows its working directory"
+                        )));
+                    }
+                },
+            }
         }
         terminal.keep_open.get_or_insert(true);
         // An exited program's last lines say why it stopped, and they close with its pane.
@@ -2322,6 +2344,7 @@ impl RexDispatcher {
             }
             t::WindowsCreate::NAME => {
                 let args = parse_input::<t::WindowsCreate>(obj)?;
+                let explicit = args.layout.is_some();
                 let layout = match args.layout {
                     Some(explicit) => Value::Object(explicit),
                     None => args.terminal.layout(None),
@@ -2336,6 +2359,9 @@ impl RexDispatcher {
                 let res = client
                     .call("session.new_window", Some(payload), timeout)
                     .await?;
+                if !explicit {
+                    self.record_launch(host, &res, &args.terminal);
+                }
                 emit::<t::WindowsCreate>(RexResponse(res))
             }
             t::HostsPut::NAME => {
@@ -2350,6 +2376,7 @@ impl RexDispatcher {
             }
             t::LayersCreate::NAME => {
                 let args = parse_input::<t::LayersCreate>(obj)?;
+                let explicit = args.layout.is_some();
                 let layout = match args.layout {
                     Some(explicit) => Value::Object(explicit),
                     None => args.terminal.layout(args.label.as_deref()),
@@ -2368,6 +2395,9 @@ impl RexDispatcher {
                 let res = client
                     .call("session.new_layer", Some(payload), timeout)
                     .await?;
+                if !explicit {
+                    self.record_launch(host, &res, &args.terminal);
+                }
                 emit::<t::LayersCreate>(RexResponse(res))
             }
             t::BlocksMove::NAME => {
