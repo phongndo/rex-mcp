@@ -265,7 +265,9 @@ impl InstallEnv {
 
     /// Whether Codex runs MCP tools from its own Code Mode: its `code_mode` feature is on, or
     /// its models run in Code Mode only (`tool_mode` in Codex's model list), as every model
-    /// Codex lists does today. Before Codex has fetched that list, today's models are assumed.
+    /// Codex lists does today. The model is the active profile's, or else the configured one,
+    /// or else any it lists. Without a list that names one, today's models are assumed, unless
+    /// the feature is turned off.
     fn codex_code_mode(&self) -> bool {
         let config = fs::read_to_string(self.codex_dir.join("config.toml"))
             .ok()
@@ -280,11 +282,16 @@ impl InstallEnv {
         {
             return true;
         }
+        // Without a model list that names a model, a feature turned off says Codex predates
+        // Code Mode only.
+        let assumed = feature.is_none_or(|f| {
+            f.as_bool() != Some(false) && f.get("enabled").and_then(|e| e.as_bool()) != Some(false)
+        });
         let Ok(text) = fs::read_to_string(self.codex_dir.join("models_cache.json")) else {
-            return true;
+            return assumed;
         };
         let Ok(cache) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return true;
+            return assumed;
         };
         let models = cache
             .get("models")
@@ -294,17 +301,24 @@ impl InstallEnv {
         let code_mode_only = |m: &serde_json::Value| {
             m.get("tool_mode").and_then(|t| t.as_str()) == Some("code_mode_only")
         };
-        let configured = config
-            .as_ref()
-            .and_then(|doc| doc.get("model"))
-            .and_then(|m| m.as_str());
-        match configured.and_then(|slug| models.iter().find(|m| m["slug"] == slug)) {
-            Some(model) => code_mode_only(model),
-            None => models
-                .iter()
-                .filter(|m| m["visibility"] == "list")
-                .any(code_mode_only),
+        let configured = config.as_ref().and_then(|doc| {
+            let profile = doc
+                .get("profile")
+                .and_then(|p| p.as_str())
+                .and_then(|name| doc.get("profiles")?.get(name)?.get("model")?.as_str());
+            profile.or_else(|| doc.get("model")?.as_str())
+        });
+        if let Some(model) = configured.and_then(|slug| models.iter().find(|m| m["slug"] == slug)) {
+            return code_mode_only(model);
         }
+        let mut listed = models
+            .iter()
+            .filter(|m| m["visibility"] == "list")
+            .peekable();
+        if listed.peek().is_none() {
+            return assumed;
+        }
+        listed.any(code_mode_only)
     }
 }
 
@@ -1281,6 +1295,23 @@ mod tests {
         assert_eq!(mode(InstallTarget::Codex), "tools");
         fs::write(env.codex_dir.join("config.toml"), "model = \"old\"\n").unwrap();
         assert_eq!(mode(InstallTarget::Codex), "codemode");
+        // The active profile's model wins over the top-level one.
+        fs::write(
+            env.codex_dir.join("config.toml"),
+            "model = \"old\"\nprofile = \"fresh\"\n[profiles.fresh]\nmodel = \"new\"\n",
+        )
+        .unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "tools");
+        // A list that names no model is no evidence against today's models.
+        fs::write(env.codex_dir.join("config.toml"), "").unwrap();
+        fs::write(env.codex_dir.join("models_cache.json"), r#"{"models":[]}"#).unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "tools");
+        fs::write(
+            env.codex_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"old","visibility":"list","tool_mode":"direct"},
+                          {"slug":"new","visibility":"list","tool_mode":"code_mode_only"}]}"#,
+        )
+        .unwrap();
         fs::write(
             env.codex_dir.join("config.toml"),
             "model = \"old\"\n[features.code_mode]\nenabled = true\n",
@@ -1293,6 +1324,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mode(InstallTarget::Codex), "tools");
+        // Without a model list, a feature turned off is believed; with one, the list decides.
+        fs::write(
+            env.codex_dir.join("config.toml"),
+            "[features]\ncode_mode = false\n",
+        )
+        .unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "tools");
+        fs::write(env.codex_dir.join("models_cache.json"), r#"{"models":[]}"#).unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "codemode");
+        fs::remove_file(env.codex_dir.join("models_cache.json")).unwrap();
+        assert_eq!(mode(InstallTarget::Codex), "codemode");
     }
 
     #[test]
