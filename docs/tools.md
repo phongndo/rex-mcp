@@ -171,6 +171,8 @@ Choosing the program with `command`, `shell` or `pathPrepend`, or typing with `i
 
 `terminals_waitForOutput` takes its pattern as `match` (or `pattern`): a plain string is text the line must contain, and `{ type: "regex", value, flags }` is a regular expression. `{ type: "substring", value }`, `{ substring }` and `{ regex }` work too.
 
+A pane started on a program closes when the program exits, unless `keepOpen` (or a quick failure) keeps it. For the panes it starts that way, rex-mcp keeps the session's events, so a `terminals_waitForOutput` or `terminals_waitForExit` that finds the pane gone still resolves to its exit, and `blocks_close` returns `{ already_closed: true }`. This holds only for the grant that started the pane; for any other the pane is just gone (`RexNotFound`).
+
 Waits are driven by Rex's output stream, not by polling. Regular expressions use the Rust `regex` crate, which runs in linear time. A wait that runs out of time returns `{ timedOut: true }`, not an error. If the connection to Rex drops during `terminals_waitForExit` or `events_waitFor`, the wait fails with `RexConnectionLost` rather than waiting out its timeout.
 
 `events_waitFor` returns a `cursor` with every result, including a timeout. Pass it back as `after` to get the next matching event, even one that arrived between the two calls:

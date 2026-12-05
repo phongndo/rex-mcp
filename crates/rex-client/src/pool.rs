@@ -67,6 +67,13 @@ pub enum OutputWait {
 }
 
 /// Result of downloading a file from a terminal's machine via `rex.data.bytes.v1`.
+/// A block Rex has closed, as its kept events tell it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RexClosedBlock {
+    /// Its program's exit code, when Rex reported the program's exit before the close.
+    pub exit_code: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RexDownloadedFile {
     pub info: RexFileInfo,
@@ -940,6 +947,48 @@ impl RexHostClient {
                         return Err(RexError::BlockClosed(block_id.to_owned()));
                     }
                 }
+            }
+        }
+    }
+
+    /// Starts keeping `session_id`'s events, so how a block there ended can still be read once
+    /// Rex has closed it: a pane started on a program closes when the program exits.
+    pub async fn keep_exits(&self, session_id: &str) -> Result<(), RexError> {
+        let log = &self.events;
+        self.recording
+            .call_once(|| crate::event_log::spawn_recorder(&self.control, log));
+        self.control.ensure_attached(session_id).await
+    }
+
+    /// How `block_id` ended, once the kept events say Rex closed it, waiting up to `wait` for
+    /// its close to arrive. `None` when no close of it is kept: it may still be open, or it
+    /// closed before its session's events were kept.
+    pub async fn closed_block(&self, block_id: &str, wait: Duration) -> Option<RexClosedBlock> {
+        let log = &self.events;
+        let deadline = Instant::now() + wait;
+        let find = |name: &str| {
+            log.scan(log.first(), |ev| {
+                event_matches(ev, Some(name), None, Some(block_id))
+            })
+            .hit
+        };
+        loop {
+            // Register for the next event before scanning, so none slips between the two.
+            let changed = log.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if find("block_closed").is_some() {
+                let exit_code = find("child_exited").and_then(|(_, ev)| {
+                    ev.view()
+                        .and_then(|v| v.fields.get("exit_code").and_then(Value::as_i64))
+                });
+                return Some(RexClosedBlock { exit_code });
+            }
+            if tokio::time::timeout_at(deadline.into(), changed)
+                .await
+                .is_err()
+            {
+                return None;
             }
         }
     }

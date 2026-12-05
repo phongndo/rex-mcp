@@ -1056,6 +1056,77 @@ async fn agents_tools_drive_a_program_that_reports_its_status() {
 
 /// A restarted terminal takes the old one's place, label and zoom, keeps its directory while
 /// its program runs, and hands back what an exited program printed.
+/// A pane started on a program closes when the program exits. A wait or close on it after
+/// that, from the grant that started it, answers with the exit rather than "not found".
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_program_pane_that_closed_on_exit_still_answers_its_starter() {
+    let Some(live) = live() else { return };
+    with_session(live, |live, session, scratch| async move {
+        // An agent in the session, which leaves the session out as agents do.
+        let agent = live.at(&session, &scratch);
+        let split = agent
+            .dispatch(
+                "blocks_splitBeside",
+                json!({ "sessionId": session, "label": "repl",
+                    "command": ["sh", "-c", "read line; exit 0"] }),
+            )
+            .await
+            .unwrap();
+        let block = split["block_ids"][0].as_str().unwrap().to_owned();
+        let typed = agent
+            .dispatch(
+                "terminals_writeLine",
+                json!({ "blockId": block, "text": "quit" }),
+            )
+            .await
+            .unwrap();
+        // As agents do: wait on a line that never comes, to learn it exited, then tidy up.
+        let waited = agent
+            .dispatch(
+                "terminals_waitForOutput",
+                json!({ "blockId": block, "match": "never printed",
+                    "since": typed["markId"], "timeoutMs": 5000 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waited["exit"]["exitCode"], 0, "{waited}");
+        let exited = agent
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "blockId": block, "timeoutMs": 5000 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exited["exit"]["exitCode"], 0, "{exited}");
+        let closed = agent
+            .dispatch("blocks_close", json!({ "blockId": block }))
+            .await
+            .unwrap();
+        assert_eq!(closed["already_closed"], true, "{closed}");
+
+        // Another grant didn't start it: the pane is just gone.
+        let other = &live.full;
+        let error = other
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "sessionId": session, "blockId": block, "timeoutMs": 2000 }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "RexNotFound", "{error}");
+        let error = other
+            .dispatch(
+                "blocks_close",
+                json!({ "sessionId": session, "blockId": block }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "RexNotFound", "{error}");
+    })
+    .await;
+}
+
 /// Without a command, a restart reruns the running program's own command line, read from
 /// /proc, for a pane another server started; and it refuses when that might not rerun it.
 #[tokio::test]

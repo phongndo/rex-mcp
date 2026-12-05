@@ -1845,7 +1845,7 @@ tools! {
         errors: [RexDataRejected, RexDataStreamFailed, RexBlockClosed], rex_api: true, structured: true,
     }
     TerminalsWaitForOutput = "terminals_waitForOutput" {
-        "Zero-polling wait until a terminal line matches a substring or ReDoS-safe regex. Pass `since` (markId) to ignore prior scrollback and echoed commands. Resolves to { timedOut: false, match }, to { timedOut: false, exit: { exitCode } } when the program exits before any line matches, or to { timedOut: true }: check which before reading `match`.",
+        "Zero-polling wait until a terminal line matches a substring or ReDoS-safe regex. Pass `since` (markId) to ignore prior scrollback and echoed commands. Resolves to { timedOut: false, match }, to { timedOut: false, exit: { exitCode } } when the program exits before any line matches, or to { timedOut: true }: check which before reading `match`. A pane you started on a program closes when it exits; waiting on it after that still resolves to its exit.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
         input: WaitForOutputArgs, output: Wait<OutputOutcome>,
@@ -1881,7 +1881,7 @@ tools! {
         errors: [RexDataRejected, RexDataStreamFailed], rex_api: true, structured: true,
     }
     TerminalsWaitForExit = "terminals_waitForExit" {
-        "Wait for a terminal's program to exit. Resolves to { timedOut: false, exit: { exitCode } } (any exit code, including non-zero) or { timedOut: true }. Fails with RexConnectionLost if the connection to Rex drops and RexBlockClosed if the pane closes first.",
+        "Wait for a terminal's program to exit. Resolves to { timedOut: false, exit: { exitCode } } (any exit code, including non-zero) or { timedOut: true }. Fails with RexConnectionLost if the connection to Rex drops and RexBlockClosed if the pane closes first, except a pane you started on a program, which closes when it exits: that resolves to its exit, even after it has closed.",
         scope: RexRead, mutation: false, destructive: false,
         kind: Composed,
         input: WaitForExitArgs, output: Wait<Exited>,
@@ -2047,7 +2047,7 @@ tools! {
     }
     // --- Blocks & Layers ---
     BlocksClose = "blocks_close" {
-        "Close a block (pane) and end its program.",
+        "Close a block (pane) and end its program. A pane you started on a program closes itself when the program exits; closing it after that returns { already_closed: true }.",
         scope: RexSessionAdmin, mutation: true, destructive: true,
         kind: ControlMethod("block.close"),
         input: LooseBlockArgs, output: RexResponse,

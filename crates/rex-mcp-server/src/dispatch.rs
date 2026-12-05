@@ -236,13 +236,151 @@ impl RexDispatcher {
     }
 
     /// Remembers how the one terminal a create call opened was started, for a later restart.
-    fn record_launch(&self, host: &str, res: &Value, terminal: &t::TerminalOptions) {
+    async fn record_launch(
+        &self,
+        client: &rex_client::RexHostClient,
+        host: &str,
+        session_id: &str,
+        res: &Value,
+        terminal: &t::TerminalOptions,
+    ) {
         if let Some([block]) = res["block_ids"].as_array().map(Vec::as_slice)
             && let Some(block) = block.as_str()
         {
-            self.launched
-                .record(&self.principal.id, host, block, terminal);
+            self.launched_pane(client, host, session_id, block, terminal)
+                .await;
         }
+    }
+
+    /// Remembers how `block` was started, and, when it runs a program, keeps its session's
+    /// events: the pane closes when the program exits, and a later wait or close on it is
+    /// answered from them.
+    async fn launched_pane(
+        &self,
+        client: &rex_client::RexHostClient,
+        host: &str,
+        session_id: &str,
+        block: &str,
+        terminal: &t::TerminalOptions,
+    ) {
+        self.launched
+            .record(&self.principal.id, host, block, terminal);
+        if terminal.command.as_ref().is_some_and(|c| !c.is_empty()) {
+            // Without them a closed pane's calls fail as before; that isn't worth failing for.
+            let _ = client.keep_exits(session_id).await;
+        }
+    }
+
+    /// `terminals_waitForOutput`, kept out of `dispatch_composed` so its stack frame stays small.
+    async fn wait_for_output(
+        &self,
+        client: &rex_client::RexHostClient,
+        host: &str,
+        args: &t::WaitForOutputArgs,
+    ) -> Result<Wait<t::OutputOutcome>, ToolError> {
+        let b = &args.target;
+        let found = match client
+            .wait_for_output(
+                &b.session_id,
+                &b.block_id,
+                &args.pattern.0,
+                args.since.as_deref(),
+                args.lines,
+                args.timeout_ms.duration(),
+            )
+            .await
+        {
+            Err(e) if gone(&e) => Some(OutputWait::Exited(
+                self.exit_after_close(client, host, &b.block_id, e).await?,
+            )),
+            found => found?,
+        };
+        Ok(Wait::from_option(found.map(|found| match found {
+            OutputWait::Matched(found) => t::OutputOutcome::Matched(t::Matched {
+                timed_out: Bool,
+                found,
+            }),
+            OutputWait::Exited(code) => t::OutputOutcome::Exited(t::Exited::new(code)),
+        })))
+    }
+
+    /// `terminals_waitForExit`, kept out of `dispatch_composed` so its stack frame stays small.
+    async fn wait_for_exit(
+        &self,
+        client: &rex_client::RexHostClient,
+        host: &str,
+        args: &t::WaitForExitArgs,
+    ) -> Result<Wait<t::Exited>, ToolError> {
+        let b = &args.target;
+        let code = match client
+            .wait_for_exit(&b.session_id, &b.block_id, args.timeout_ms.duration())
+            .await
+        {
+            Err(e) if gone(&e) => Some(self.exit_after_close(client, host, &b.block_id, e).await?),
+            code => code?,
+        };
+        Ok(Wait::from_option(code.map(t::Exited::new)))
+    }
+
+    /// The exit code of a pane this grant started on a program, for a wait that found it gone
+    /// (`e`): such a pane closes when its program exits. `e` itself for any other pane.
+    async fn exit_after_close(
+        &self,
+        client: &rex_client::RexHostClient,
+        host: &str,
+        block: &str,
+        e: rex_client::RexError,
+    ) -> Result<i64, ToolError> {
+        match self.closed_launch(client, host, block).await {
+            Some(rex_client::RexClosedBlock {
+                exit_code: Some(code),
+            }) => Ok(code),
+            _ => Err(e.into()),
+        }
+    }
+
+    /// Calls Rex's `method` for a Rex-method operation. Closing a pane this grant started on a
+    /// program, after it closed itself when the program exited, is already done.
+    async fn call_closing(
+        &self,
+        client: &rex_client::RexHostClient,
+        host: &str,
+        op: &str,
+        method: &str,
+        payload: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<Value, ToolError> {
+        let closing = (op == t::BlocksClose::NAME)
+            .then(|| {
+                payload
+                    .as_ref()?
+                    .get("block_id")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .flatten();
+        match client.call(method, payload, timeout).await {
+            Err(e) if gone(&e) && closing.is_some() => {
+                let block = closing.unwrap_or_default();
+                match self.closed_launch(client, host, &block).await {
+                    Some(_) => Ok(json!({ "block_id": block, "already_closed": true })),
+                    None => Err(e.into()),
+                }
+            }
+            res => Ok(res?),
+        }
+    }
+
+    /// How a pane this grant started on a program ended, once Rex has closed it, for a wait or
+    /// close that found it gone. `None` for another grant's pane, or one not seen closing.
+    async fn closed_launch(
+        &self,
+        client: &rex_client::RexHostClient,
+        host: &str,
+        block: &str,
+    ) -> Option<rex_client::RexClosedBlock> {
+        self.launched.get(&self.principal.id, host, block)?;
+        client.closed_block(block, CLOSE_EVENT_WAIT).await
     }
 
     /// Authorizes and executes a single Rex operation by name (`rex_<op>` or `<op>`).
@@ -929,7 +1067,15 @@ impl RexDispatcher {
                     },
                     _ => None,
                 };
-                let res = client.call(method, payload_opt, timeout).await?;
+                let res = Box::pin(self.call_closing(
+                    &client,
+                    host,
+                    op.name,
+                    method,
+                    payload_opt,
+                    timeout,
+                ))
+                .await?;
                 drop(turn);
                 // Hosts named by label resolve through the local host list: drop the cached
                 // routes when it changes.
@@ -1706,7 +1852,8 @@ impl RexDispatcher {
                 )
             })?
             .to_owned();
-        self.launched.record(grant, host, &new, &terminal);
+        self.launched_pane(client, host, &session_id, &new, &terminal)
+            .await;
 
         // From here both panes exist: an error names them, so the caller can finish the job
         // rather than start another program.
@@ -2449,8 +2596,14 @@ impl RexDispatcher {
                     (explicit, res["block_ids"].as_array().map(Vec::as_slice))
                     && let Some(block) = block.as_str()
                 {
-                    self.launched
-                        .record(&self.principal.id, host, block, &args.terminal);
+                    Box::pin(self.launched_pane(
+                        client,
+                        host,
+                        &args.session_id,
+                        block,
+                        &args.terminal,
+                    ))
+                    .await;
                 }
                 emit::<t::BlocksSplitBeside>(RexResponse(res))
             }
@@ -2472,7 +2625,14 @@ impl RexDispatcher {
                     .call("session.new_window", Some(payload), timeout)
                     .await?;
                 if !explicit {
-                    self.record_launch(host, &res, &args.terminal);
+                    Box::pin(self.record_launch(
+                        client,
+                        host,
+                        &args.session_id,
+                        &res,
+                        &args.terminal,
+                    ))
+                    .await;
                 }
                 emit::<t::WindowsCreate>(RexResponse(res))
             }
@@ -2508,7 +2668,14 @@ impl RexDispatcher {
                     .call("session.new_layer", Some(payload), timeout)
                     .await?;
                 if !explicit {
-                    self.record_launch(host, &res, &args.terminal);
+                    Box::pin(self.record_launch(
+                        client,
+                        host,
+                        &args.session_id,
+                        &res,
+                        &args.terminal,
+                    ))
+                    .await;
                 }
                 emit::<t::LayersCreate>(RexResponse(res))
             }
@@ -2615,26 +2782,8 @@ impl RexDispatcher {
             }
             t::TerminalsWaitForOutput::NAME => {
                 let args = parse_input::<t::TerminalsWaitForOutput>(obj)?;
-                let b = &args.target;
-                let found = client
-                    .wait_for_output(
-                        &b.session_id,
-                        &b.block_id,
-                        &args.pattern.0,
-                        args.since.as_deref(),
-                        args.lines,
-                        args.timeout_ms.duration(),
-                    )
-                    .await?;
-                emit::<t::TerminalsWaitForOutput>(Wait::from_option(found.map(
-                    |found| match found {
-                        OutputWait::Matched(found) => t::OutputOutcome::Matched(t::Matched {
-                            timed_out: Bool,
-                            found,
-                        }),
-                        OutputWait::Exited(code) => t::OutputOutcome::Exited(t::Exited::new(code)),
-                    },
-                )))
+                let waited = Box::pin(self.wait_for_output(client, host, &args)).await?;
+                emit::<t::TerminalsWaitForOutput>(waited)
             }
             t::TerminalsWaitForQuiet::NAME => {
                 let args = parse_input::<t::TerminalsWaitForQuiet>(obj)?;
@@ -2651,11 +2800,8 @@ impl RexDispatcher {
             }
             t::TerminalsWaitForExit::NAME => {
                 let args = parse_input::<t::TerminalsWaitForExit>(obj)?;
-                let b = &args.target;
-                let code = client
-                    .wait_for_exit(&b.session_id, &b.block_id, args.timeout_ms.duration())
-                    .await?;
-                emit::<t::TerminalsWaitForExit>(Wait::from_option(code.map(t::Exited::new)))
+                let waited = Box::pin(self.wait_for_exit(client, host, &args)).await?;
+                emit::<t::TerminalsWaitForExit>(waited)
             }
             t::TerminalsReadTail::NAME => {
                 let args = parse_input::<t::TerminalsReadTail>(obj)?;
@@ -3278,6 +3424,21 @@ const TERMINAL_OPTION_KEYS: &[&str] = &[
 const RUN_TAIL_BYTES: usize = 16 * 1024;
 /// Most bytes of an exited program's output `terminals_restart` returns.
 const RESTART_TAIL_BYTES: usize = 4 * 1024;
+
+/// How long a wait or close that found a pane gone waits for Rex's word that it closed, which
+/// can come just after.
+const CLOSE_EVENT_WAIT: Duration = Duration::from_secs(2);
+
+/// Rex's answer for a pane that is gone, or that closed or lost its program while a call
+/// watched it.
+fn gone(e: &rex_client::RexError) -> bool {
+    matches!(
+        e,
+        rex_client::RexError::NotFound(_)
+            | rex_client::RexError::BlockClosed(_)
+            | rex_client::RexError::TerminalExited { .. }
+    )
+}
 
 /// Where a tool's arguments differ from the Rex method's payload.
 fn adapt_control_payload(op: &str, payload: &mut Map<String, Value>) -> Result<(), ToolError> {
