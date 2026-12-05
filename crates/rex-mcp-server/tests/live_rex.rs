@@ -1057,7 +1057,7 @@ async fn agents_tools_drive_a_program_that_reports_its_status() {
 /// A restarted terminal takes the old one's place, label and zoom, keeps its directory while
 /// its program runs, and hands back what an exited program printed.
 /// Without a command, a restart reruns the running program's own command line, read from
-/// /proc, for a pane another server started; and it refuses when that can't be read surely.
+/// /proc, for a pane another server started; and it refuses when that might not rerun it.
 #[tokio::test]
 #[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
 async fn a_pane_started_elsewhere_restarts_with_its_running_command() {
@@ -1068,14 +1068,9 @@ async fn a_pane_started_elsewhere_restarts_with_its_running_command() {
     }
     with_session(live, |live, session, scratch| async move {
         let other = live.at(&session, &scratch);
-        // `sh` would replace itself with a script's last command, which would then be what
-        // runs; the trailing `:` keeps it in place.
-        let script = "echo started in $(pwd); sleep 60; :";
         for (label, args) in [
-            (
-                "dev",
-                json!({ "command": ["sh", "-c", script], "cwd": "/tmp" }),
-            ),
+            ("dev", json!({ "command": ["sleep", "60"], "cwd": "/tmp" })),
+            ("script", json!({ "command": ["sh", "-c", "sleep 60; :"] })),
             (
                 "quick",
                 json!({ "command": ["sh", "-c", "exit 3"], "keepOpen": true }),
@@ -1087,12 +1082,6 @@ async fn a_pane_started_elsewhere_restarts_with_its_running_command() {
             args["label"] = json!(label);
             other.dispatch("blocks_splitBeside", args).await.unwrap();
         }
-        let wait = json!({ "sessionId": session, "blockId": "dev",
-            "match": "started in", "timeoutMs": 10000 });
-        live.full
-            .dispatch("terminals_waitForOutput", wait)
-            .await
-            .unwrap();
         live.full
             .dispatch(
                 "terminals_waitForExit",
@@ -1111,19 +1100,24 @@ async fn a_pane_started_elsewhere_restarts_with_its_running_command() {
             .unwrap();
         assert_eq!(
             (&restarted["command"], &restarted["commandFrom"]),
-            (&json!(["sh", "-c", script]), &json!("process")),
+            (&json!(["sleep", "60"]), &json!("process")),
             "{restarted}"
         );
-        let again = json!({ "sessionId": session, "blockId": "dev",
-            "match": "started in /tmp", "timeoutMs": 10000 });
-        let matched = live
+        let process = live
             .full
-            .dispatch("terminals_waitForOutput", again)
+            .dispatch(
+                "terminals_process",
+                json!({ "sessionId": session, "blockId": "dev" }),
+            )
             .await
             .unwrap();
-        assert_eq!(matched["timedOut"], false, "{matched}");
+        assert_eq!(process["child"]["cwd"], "/tmp", "{process}");
 
-        for (label, why) in [("quick", "has exited"), ("login", "interactive shell")] {
+        for (label, why) in [
+            ("script", "runs a shell"),
+            ("quick", "has exited"),
+            ("login", "runs a shell"),
+        ] {
             let error = live
                 .full
                 .dispatch(

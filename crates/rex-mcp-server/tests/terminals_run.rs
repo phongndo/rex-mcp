@@ -874,6 +874,27 @@ async fn a_pane_this_server_started_restarts_without_its_command() {
     client.cancel().await.unwrap();
 }
 
+/// Reading a running program's command line reads a file on its machine, so a grant without
+/// rex:files can't restart a pane by it.
+#[tokio::test]
+async fn reading_a_panes_command_line_needs_rex_files() {
+    let (config, _log) = fake_rex(Some(3)).await;
+    let mut principal = Principal::local_stdio(Preset::Full);
+    principal.policy.scopes.remove(&rex_policy::Scope::RexFiles);
+    let result = call_as(
+        config,
+        principal,
+        "rex_terminals_restart",
+        json!({ "sessionId": SESSION, "blockId": "block:dev" }),
+    )
+    .await;
+    assert_eq!(error_code(&result), "RexInvalidInput");
+    assert!(
+        format!("{result:?}").contains("needs rex:files"),
+        "{result:?}"
+    );
+}
+
 /// A restart opens the new terminal before it closes the old one, so a failure never leaves
 /// the program stopped with nothing in its place, and the new one takes the old one's place,
 /// label and zoom.

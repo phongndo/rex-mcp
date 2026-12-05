@@ -1469,14 +1469,11 @@ impl RexDispatcher {
         })
     }
 
-    /// Replaces a terminal with a new one in the same place. Rex can't start a pane's program
-    /// again, so the new pane opens beside the old one, which is then closed, leaving the new
-    /// one its space; it takes the old one's label and zoom. A detached terminal is replaced by
-    /// a detached one.
     /// The command line of the program `block_id` was started on, read from `/proc` on the
-    /// pane's machine, or else why it can't be. Restarting stops that program, so this reads
-    /// only what is surely its whole command: a running program that isn't an interactive shell,
-    /// whose command line is complete and starts with the `argv0` Rex reports for it.
+    /// pane's machine, or else why it can't be. Restarting stops that program even when the new
+    /// one can't start, so this takes only what surely reruns it: a program, not a shell, whose
+    /// command line is complete, starts with the `argv0` Rex reports, and names the file Rex says
+    /// was run. A relative path to it becomes that file, as the folder may have changed.
     async fn running_command(
         &self,
         client: &rex_client::RexHostClient,
@@ -1486,16 +1483,30 @@ impl RexDispatcher {
         timeout: Option<Duration>,
     ) -> Result<Vec<String>, &'static str> {
         const LIMIT: usize = 64 * 1024;
+        if !self.principal.policy.has_scope(rex_policy::Scope::RexFiles) {
+            return Err("reading a program's command line needs rex:files");
+        }
         let child = process
             .get("child")
             .filter(|p| p.is_object())
             .ok_or("its program has exited, so its command line is gone")?;
-        if !self.principal.policy.has_scope(rex_policy::Scope::RexFiles) {
-            return Err("reading a program's command line needs rex:files");
-        }
-        let (Some(pid), Some(argv0)) = (child["pid"].as_u64(), child["argv0"].as_str()) else {
+        let (Some(pid), Some(argv0), Some(invoked)) = (
+            child["pid"].as_u64(),
+            child["argv0"].as_str(),
+            child["invoked_path"]
+                .as_str()
+                .filter(|p| p.starts_with('/')),
+        ) else {
             return Err("Rex doesn't say which process its program is");
         };
+        let file_name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
+        let name = child["name"].as_str().unwrap_or_default();
+        if [name, &file_name(argv0), &file_name(invoked)]
+            .iter()
+            .any(|n| agents::SHELLS.contains(&n.trim_start_matches('-')))
+        {
+            return Err("it runs a shell, whose command line doesn't say what it was running");
+        }
         let bytes = client
             .read_file(
                 session_id,
@@ -1514,23 +1525,22 @@ impl RexDispatcher {
             .filter(|line| line.len() < LIMIT)
             .and_then(|line| line.strip_suffix('\0').map(str::to_owned))
             .map(|line| line.split('\0').map(str::to_owned).collect());
-        let Some(argv) = argv.filter(|argv| argv.first().is_some_and(|a| a == argv0)) else {
-            return Err("its program's command line can't be read whole");
+        let Some(mut argv) = argv.filter(|argv| {
+            argv.first()
+                .is_some_and(|a| a == argv0 && file_name(a) == file_name(invoked))
+        }) else {
+            return Err("its program's command line can't be read whole, or doesn't name it");
         };
-        let name = child["name"].as_str().unwrap_or_default();
-        let shell = argv0
-            .trim_start_matches('-')
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
-        if (agents::SHELLS.contains(&name) || agents::SHELLS.contains(&shell))
-            && !argv.iter().any(|a| a == "-c")
-        {
-            return Err("it runs an interactive shell, which would lose what was typed into it");
+        if argv[0].contains('/') && !argv[0].starts_with('/') {
+            argv[0] = invoked.to_owned();
         }
         Ok(argv)
     }
 
+    /// Replaces a terminal with a new one in the same place. Rex can't start a pane's program
+    /// again, so the new pane opens beside the old one, which is then closed, leaving the new
+    /// one its space; it takes the old one's label and zoom. A detached terminal is replaced by
+    /// a detached one.
     async fn restart_terminal(
         &self,
         host: &str,
