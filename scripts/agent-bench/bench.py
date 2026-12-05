@@ -32,9 +32,11 @@ import json
 import os
 import random
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -53,7 +55,6 @@ WORDS = [
     "kelp", "lagoon", "maple", "nectar", "orchid", "pebble", "quartz", "rowan", "sable", "tundra",
     "umber", "violet", "willow", "yarrow", "zephyr",
 ]
-BASE_PORT = 18300
 
 
 class ToolFailed(Exception):
@@ -63,8 +64,9 @@ class ToolFailed(Exception):
 class Rex:
     """An MCP client for a rex-mcp binary over stdio, in tools mode with the full preset."""
 
-    def __init__(self, binary):
+    def __init__(self, binary, extra_env=None):
         env = {k: v for k, v in os.environ.items() if k not in DRIVER_ENV_DROP}
+        env.update(extra_env or {})
         self.proc = subprocess.Popen(
             [binary, "stdio", "--mode", "tools", "--preset", "full"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -206,11 +208,15 @@ def set_up_home(home, harness, kind, mode, binary, real_home):
 
 
 class Run:
-    """One agent doing one task, and what the task's checks can ask about it."""
+    """One agent doing one task, and what the task's checks can ask about it.
 
-    def __init__(self, bench, arm, task, index, port, label):
-        self.bench, self.arm, self.task, self.index, self.port = bench, arm, task, index, port
-        self.label = label
+    `key` is the same in every bench with the same seed, and seeds the task's fixtures; `label`
+    adds the bench's own namespace, so two benches at once don't share sessions, files on
+    another host, or processes. The port is picked when the run starts, free at the time."""
+
+    def __init__(self, bench, arm, task, index, key, label):
+        self.bench, self.arm, self.task, self.index = bench, arm, task, index
+        self.key, self.label, self.port = key, label, None
         self.work = bench.root / arm / label
         self.project, self.notes = self.work / "project", self.work / "notes"
         self.codex_home = self.work / "codex"
@@ -256,6 +262,18 @@ class Run:
 
     def view(self):
         return self.rex.call("rex_sessions_view", {"sessionId": self.session})
+
+    def agent_exited(self):
+        """Whether the agent's program exited (its pane says so, or is gone), or None when Rex
+        can't be asked."""
+        try:
+            blocks = self.blocks()
+        except ToolFailed:
+            return None
+        for b in blocks:
+            if b.get("blockId") == self.agent_block:
+                return bool(b.get("exited"))
+        return True
 
     def tab_blocks(self, label):
         """The panes of the tab with this label."""
@@ -312,7 +330,8 @@ class Run:
         script = self.project / "helper-agent"
         script.write_text(
             "#!/bin/sh\n# Starts the project's helper agent: Codex, on a small model.\n"
-            f"exec env CODEX_HOME={shlex.quote(str(home))} {shlex.quote(self.bench.codex)} \"$@\"\n"
+            f"exec env CODEX_HOME={shlex.quote(str(home))} REX_BENCH_RUN={shlex.quote(self.label)} "
+            f"{shlex.quote(self.bench.codex)} \"$@\"\n"
         )
         script.chmod(0o755)
         return script
@@ -420,6 +439,8 @@ class Run:
                 "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
                 "--skip-git-repo-check", prompt,
             ]
+        # What the agent starts itself carries this, so cleanup knows it for the run's.
+        argv.insert(1, f"REX_BENCH_RUN={self.label}")
         line = " ".join(shlex.quote(a) for a in argv)
         if b.kinds[self.arm] == "cli":
             # The logging `rex` goes first on PATH; the pane's own PATH finds the real one.
@@ -441,16 +462,18 @@ class Run:
         if self.harness in self.bench.halted:
             outcome.update(passed=False, infra=f"not run: {self.bench.halted[self.harness]}", seconds=0)
             return outcome
-        T.write_fixtures(self.project, self.notes)
-        if self.harness == "claude":
-            self.prepare_claude()
-        elif self.harness == "agy":
-            self.prepare_agy()
-        else:
-            self.prepare_codex_home()
-        self.rex = Rex(self.bench.driver)
         began = time.time()
         try:
+            self.port = self.bench.free_port()
+            outcome["port"] = self.port
+            T.write_fixtures(self.project, self.notes)
+            if self.harness == "claude":
+                self.prepare_claude()
+            elif self.harness == "agy":
+                self.prepare_agy()
+            else:
+                self.prepare_codex_home()
+            self.rex = Rex(self.bench.driver)
             created = self.rex.call("rex_sessions_create", {"label": self.label, "cwd": str(self.notes)})
             self.session = created.get("sessionId") or created.get("session_id")
             self.shell_block = self.blocks()[0]["blockId"]
@@ -464,7 +487,7 @@ class Run:
             self.agent_block = made["blockId"]
             began = time.time()
             deadline = began + self.bench.args.timeout
-            exited = False
+            exited, lost = False, 0
             while not exited and time.time() < deadline:
                 wait = int(min(600, max(1, deadline - time.time())) * 1000)
                 try:
@@ -472,11 +495,22 @@ class Run:
                         "sessionId": self.session, "blockId": self.agent_block, "timeoutMs": wait,
                     })
                     exited = not got.get("timedOut")
+                    lost = 0
                 except ToolFailed as e:
-                    exited = True
+                    # A failed wait says nothing about the agent: ask Rex whether it exited, and
+                    # give up on the run, as the bench's failure, if Rex can't be asked.
                     outcome["exit_note"] = str(e)[:200]
+                    state = self.agent_exited()
+                    if state is None:
+                        lost += 1
+                        if lost >= 3 or self.rex.proc.poll() is not None:
+                            self.infra = f"couldn't wait for the agent: {str(e)[:200]}"
+                            break
+                    exited = bool(state)
+                    if not exited:
+                        time.sleep(2 * max(1, lost))
             outcome["seconds"] = round(time.time() - began)
-            outcome["timed_out"] = not exited
+            outcome["timed_out"] = not exited and not self.infra
             if self.harness == "claude":
                 write_claude_reply(self.work)
             elif self.harness == "agy":
@@ -501,17 +535,20 @@ class Run:
             outcome["passed"] = False
             outcome.setdefault("seconds", round(time.time() - began))
         finally:
-            try:
-                self.task.teardown(self)
-            except Exception as e:  # noqa: BLE001 - cleanup is best effort
-                outcome["teardown_error"] = f"{type(e).__name__}: {e}"[:200]
-            if self.session and not self.bench.args.keep:
+            if self.rex:
                 try:
-                    self.rex.call("rex_sessions_destroy", {"sessionId": self.session})
-                except ToolFailed:
-                    pass
-            self.rex.close()
-            outcome["stray_processes"] = stop_processes_under(self.work)
+                    self.task.teardown(self)
+                except Exception as e:  # noqa: BLE001 - cleanup is best effort
+                    outcome["teardown_error"] = f"{type(e).__name__}: {e}"[:200]
+                if self.session and not self.bench.args.keep:
+                    try:
+                        self.rex.call("rex_sessions_destroy", {"sessionId": self.session})
+                    except ToolFailed:
+                        pass
+                self.rex.close()
+            # A kept session keeps what runs in it, for you to look at.
+            if not self.bench.args.keep:
+                outcome["stray_processes"] = stop_processes_under(self.work, self.label)
         outcome.update(trace_metrics(read_jsonl(self.trace_path)))
         if self.harness == "agy":
             outcome.update(agy_metrics(self.work))
@@ -536,7 +573,8 @@ class Run:
                 refused = [f"first response took {held:.0f}s"]
             if refused:
                 outcome["infra"] = f"codex: requests refused or held ({len(refused)}): {refused[-1][:160]}"
-                self.bench.refused += 1
+            with self.bench.lock:
+                self.bench.refused = self.bench.refused + 1 if refused else 0
                 if self.bench.refused >= 6:
                     self.bench.halted.setdefault(self.harness, outcome["infra"])
         # An agent out of quota or logged out spoils every run after it: say so and stop.
@@ -551,6 +589,7 @@ class Run:
             outcome["infra"] = f"{self.harness}: {error[:200]}"
         helper = self.work / "helper-codex"
         if helper.exists():
+            # Every helper the run started: tasks start two in one home.
             outcome["helper_input_tokens"] = rollout_metrics(helper)["input_tokens"]
         # Codex installs its plugins and caches in every fresh home (about 60 MB a run); the
         # rollouts and config stay.
@@ -559,6 +598,24 @@ class Run:
                 shutil.rmtree(home / junk, ignore_errors=True)
         outcome["reply"] = self.reply[-800:]
         return outcome
+
+
+def traces(binary, root):
+    """Whether `binary` writes a REX_MCP_TRACE: one from before it doesn't, and its runs would
+    count no calls and no failures."""
+    path = root / f".trace-check-{os.getpid()}.jsonl"
+    path.unlink(missing_ok=True)
+    rex = Rex(binary, {"REX_MCP_TRACE": str(path)})
+    try:
+        rex.call("rex_search", {})
+    except ToolFailed:
+        pass
+    finally:
+        rex.close()
+        rex.proc.wait(timeout=10)
+    found = path.exists() and bool(read_jsonl(path))
+    path.unlink(missing_ok=True)
+    return found
 
 
 def read_jsonl(path):
@@ -582,20 +639,21 @@ def trace_metrics(trace):
     mcp = [e for e in trace if e.get("layer") == "mcp"]
     ops = [e for e in trace if e.get("layer") == "op"]
     # A `cli` arm's rex calls, less the session-start hook's.
-    cli = [e for e in trace if e.get("layer") == "cli" and not e.get("name", "").startswith("__internal session-start")]
+    cli = [e for e in trace if e.get("layer") == "cli" and (e.get("args") or [""])[:1] != ["__internal"]]
     # A rex CLI call that SIGPIPE ended, its output piped to `head`, worked (rex_wrapper.py
     # says so itself now; this reads traces written before it did).
     cli = [dict(e, ok=True) if e.get("code") == "exit -13" and not e.get("message") else e for e in cli]
-    mcp += cli
     failures = [e for e in ops + cli if not e.get("ok")]
-    failures += [e for e in mcp if not e.get("ok") and e.get("name") in ("rex_search", "rex_describe")]
-    # A script or rex_call fails when an operation in it does: count the operation, once, and
-    # the tool only when nothing in it failed, as with a script error or bad arguments.
+    # A tool call fails when an operation in it does: count the operation, once, and the call
+    # only when nothing in it failed, as with a script error, bad arguments, or a result too
+    # large to send back.
     for e in mcp:
-        if e.get("name") in ("rex_execute", "rex_call") and not e.get("ok"):
-            end, start = e.get("ts", 0), e.get("ts", 0) - e.get("ms", 0)
+        if not e.get("ok"):
+            # Times are whole milliseconds: a call that took less than one can end in the next.
+            end, start = e.get("ts", 0), e.get("ts", 0) - e.get("ms", 0) - 2
             if not any(not o.get("ok") and start <= o.get("ts", 0) <= end for o in ops):
                 failures.append(e)
+    mcp += cli
     return {
         "calls": len(mcp),
         "ops": len(ops),
@@ -628,26 +686,34 @@ AGENT_BLOCKED = re.compile(
 AGENT_FLAKY = re.compile(r"(API Error|overloaded|internal server error|\b5\d\d\b)", re.IGNORECASE)
 
 
-def stop_processes_under(path):
-    """Stops what a run left running from its own directory, such as the app-server daemon
-    Codex's TUI starts in its home and leaves behind when it exits (a helper agent's): any
-    process whose command line, working directory or HOME is in it."""
+def stop_processes_under(path, marker):
+    """Stops what a run left running, such as the app-server daemon Codex's TUI starts from its
+    home and leaves behind when it exits (a helper agent's): the processes whose environment
+    the run gave them, with HOME or CODEX_HOME in its directory (agy's and Codex's homes) or the
+    run's REX_BENCH_RUN marker (what the agent started itself). A process that only names the
+    directory, such as your `tail -f` of its events, isn't the run's and is left alone.
+
+    Reads /proc: where there is none, as on macOS, whose `ps` doesn't show other processes'
+    environments, nothing is stopped and this returns None."""
+    if not Path("/proc/self/environ").exists():
+        return None
     root = str(path).rstrip("/") + "/"
+    owned = (
+        b"\0HOME=" + root.encode(),
+        b"\0CODEX_HOME=" + root.encode(),
+        b"\0REX_BENCH_RUN=" + marker.encode() + b"\0",
+    )
 
     def left():
         found = []
         for pid in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-            except OSError:
+            if int(pid) == os.getpid():
                 continue
             try:
-                # agy's command line names neither: its working directory or HOME does.
-                cwd = os.readlink(f"/proc/{pid}/cwd") + "/"
-                home = b"HOME=" + root.encode() in Path(f"/proc/{pid}/environ").read_bytes()
+                environ = b"\0" + Path(f"/proc/{pid}/environ").read_bytes() + b"\0"
             except OSError:
-                cwd, home = "", False
-            if int(pid) != os.getpid() and (root in cmd or cwd.startswith(root) or home):
+                continue
+            if any(mark in environ for mark in owned):
                 found.append(int(pid))
         return found
 
@@ -668,13 +734,16 @@ def stop_processes_under(path):
 def rollout_metrics(codex_home):
     """What the agent's client saw: tokens, requests, tool scripts, and errors in them."""
     paths = sorted((codex_home / "sessions").glob("**/rollout-*.jsonl"))
-    total, peak, requests = {}, 0, 0
+    # Each rollout reports its own running total: its last is its total, and a home's total is
+    # the sum of its rollouts' (a task can start two helpers in one home).
+    totals, peak, requests = [], 0, 0
     calls, rex_calls, client_errors, cli = 0, 0, [], []
     inputs, context = {}, {}
     # How long the first model response took: OpenAI can hold an account's requests for
     # minutes without an error.
     started, first_response = None, None
     for path in paths:
+        total = {}
         for row in read_jsonl(path):
             payload = row.get("payload") or {}
             if row.get("type") == "turn_context" and not context:
@@ -708,10 +777,11 @@ def rollout_metrics(codex_home):
                 if "rex" in source and CLIENT_ERROR.search(text[:4000]):
                     found = CLIENT_ERROR.search(text)
                     client_errors.append(text[max(0, found.start() - 200): found.end() + 300])
+        totals.append(total)
     return {
-        "input_tokens": total.get("input_tokens", 0),
-        "cached_tokens": total.get("cached_input_tokens", 0),
-        "output_tokens": total.get("output_tokens", 0),
+        "input_tokens": sum(t.get("input_tokens", 0) for t in totals),
+        "cached_tokens": sum(t.get("cached_input_tokens", 0) for t in totals),
+        "output_tokens": sum(t.get("output_tokens", 0) for t in totals),
         "peak_context": peak,
         "requests": requests,
         "client_calls": calls,
@@ -950,6 +1020,8 @@ def summarize(results):
 
 
 def print_summary(summary, results):
+    # As in summarize and the report: runs an outside cause spoiled are left out.
+    results = [r for r in results if not r.get("infra")]
     cols = ["runs", "pass_rate", "failures_per_run", "client_errors_per_run", "calls_per_run",
             "rex_text_kb_per_run", "input_tokens_per_run", "peak_context_per_run", "seconds_per_run"]
     short = ["runs", "pass", "fail/run", "cerr/run", "calls", "rexKB", "in_tok", "peak", "secs"]
@@ -981,10 +1053,11 @@ def print_summary(summary, results):
             for key, label in (("input_tokens", "input tokens"), ("peak_context", "peak context"),
                                ("requests", "requests"), ("failures", "failed calls"), ("calls", "calls")):
                 diffs = [p[arm].get(key, 0) - p[base].get(key, 0) for p in pairs]
-                mean_base = statistics.mean(p[base].get(key, 0) for p in pairs) or 1
+                mean_base = statistics.mean(p[base].get(key, 0) for p in pairs)
                 se = statistics.stdev(diffs) / len(diffs) ** 0.5
-                print(f"  {label:13} {statistics.mean(diffs):+10.1f} ± {se:8.1f} (SE)"
-                      f"  {100 * statistics.mean(diffs) / mean_base:+6.1f}%")
+                # Against a zero baseline a relative change is undefined: the difference says it.
+                pct = f"{100 * statistics.mean(diffs) / mean_base:+6.1f}%" if mean_base else "   n/a"
+                print(f"  {label:13} {statistics.mean(diffs):+10.1f} ± {se:8.1f} (SE)  {pct}")
     groups = collections.Counter()
     for r in results:
         for f in r.get("failed", []):
@@ -1033,18 +1106,30 @@ class Bench:
         self.root.mkdir(parents=True, exist_ok=True)
         self.homes, self.binaries, self.kinds, self.harness, self.modes = {}, {}, {}, {}, {}
         self.halted = {}
-        # Codex runs whose requests OpenAI refused (rate limits).
+        self.lock = threading.Lock()
+        # Codex runs in a row whose requests OpenAI refused (rate limits).
         self.refused = 0
+        # This bench's own: its runs' labels end with it, and their ports are taken here.
+        self.namespace = secrets.token_hex(2)
+        self.ports = set()
         self.host_sessions, self.host_lock = {}, threading.Lock()
         self.real_rex = shutil.which("rex") or ""
+        # Each bench sets up its arms' homes afresh, even in a work directory used before.
+        homes = self.root / "homes" / self.namespace
         for spec in args.arm:
             name, harness, kind, mode, binary = parse_arm(spec)
             if kind == "cli" and not self.real_rex:
                 sys.exit("bench: a cli arm needs rex on PATH")
+            if binary and not traces(binary, self.root):
+                sys.exit(f"bench: --arm {spec}: this rex-mcp writes no REX_MCP_TRACE, so its calls "
+                         "and failures can't be counted")
             self.binaries[name], self.kinds[name] = binary, kind
             self.harness[name], self.modes[name] = harness, mode
-            self.homes[name] = self.root / "homes" / name
+            self.homes[name] = homes / name
             set_up_home(self.homes[name], harness, kind, mode, binary, self.real_home)
+        if not Path("/proc/self/environ").exists():
+            print("bench: no /proc here, so what a run leaves running (such as Codex's app-server "
+                  "daemons) isn't stopped: look for it when the bench is done", flush=True)
         # Codex is the agent tasks' helper, whatever the arm's agent.
         self.codex = which_agent("codex")
         self.claude = which_agent("claude") if "claude" in self.harness.values() else None
@@ -1052,6 +1137,23 @@ class Bench:
         self.driver = args.driver or next((b for b in self.binaries.values() if b), None)
         if not self.driver:
             sys.exit("bench: pass --driver, a rex-mcp binary to set up sessions with")
+
+    def free_port(self):
+        """A local port nothing listens on now, and that no other run of this bench was given:
+        below the ranges Linux and macOS take outgoing connections' ports from, so none takes
+        it before the run's server binds it."""
+        while True:
+            port = random.randrange(20000, 32000)
+            with self.lock:
+                if port in self.ports:
+                    continue
+                try:
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                self.ports.add(port)
+                return port
 
     def host_session(self, host, rex):
         """The bench's session on another host, for checks and setup; made on first use."""
@@ -1097,8 +1199,8 @@ class Bench:
             for task in chosen:
                 for arm in self.binaries:
                     rng.shuffle(words)
-                    label = f"{words[0]}-{words[1]}-{n}"
-                    jobs.append(Run(self, arm, task, index, BASE_PORT + n, label))
+                    key = f"{words[0]}-{words[1]}-{n}"
+                    jobs.append(Run(self, arm, task, index, key, f"{key}-{self.namespace}"))
                     n += 1
         return jobs
 

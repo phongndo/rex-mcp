@@ -105,11 +105,12 @@ def paired(runs, base, arm, key):
                 bases.append(b)
     if len(diffs) < 2:
         return None
-    mean_base = statistics.mean(bases) or 1.0
+    mean_base = statistics.mean(bases)
     return {
         "diff": statistics.mean(diffs),
         "se": statistics.stdev(diffs) / math.sqrt(len(diffs)),
-        "pct": 100 * statistics.mean(diffs) / mean_base,
+        # Against a zero baseline a relative change is undefined: the report shows the difference.
+        "pct": 100 * statistics.mean(diffs) / mean_base if mean_base else None,
         "n": len(diffs),
     }
 
@@ -405,7 +406,7 @@ function table(head, rows, numeric = []) {
 
 // Header and legend.
 document.getElementById("subtitle").textContent =
-  `${D.runs} runs${D.infra.length ? ` (and ${D.infra.length} left out: a host was unreachable)` : ""} · ${D.arms.length} arms · ${D.tasks.length} tasks · from ${D.sources.join(", ")} · ${D.generated}`;
+  `${D.runs} runs${D.infra.length ? ` (and ${D.infra.length} left out for outside causes, such as a host or quota outage)` : ""} · ${D.arms.length} arms · ${D.tasks.length} tasks · from ${D.sources.join(", ")} · ${D.generated}`;
 const legend = document.getElementById("legend");
 for (const a of D.arms) {
   const s = el("span");
@@ -433,8 +434,11 @@ document.getElementById("theme").addEventListener("click", () => {
       const clear = Math.abs(d.diff) > 2 * d.se;
       const cls = clear ? (better ? "good" : "bad") : "secondary";
       const base = baseOf[a.name];
+      const change = d.pct === null
+        ? `${d.diff >= 0 ? "+" : "−"}${fmtFull(k, Math.abs(d.diff))}`
+        : `${d.pct >= 0 ? "+" : ""}${d.pct.toFixed(1)}%`;
       wrap.append(el("div", { class: cls, title: `paired with ${base} over ${d.n} runs; ± is one standard error` },
-        `${d.pct >= 0 ? "+" : ""}${d.pct.toFixed(1)}% vs ${base}${clear ? "" : " (noise)"}`));
+        `${change} vs ${base}${clear ? "" : " (noise)"}`));
     }
     return wrap;
   })]);
@@ -500,6 +504,11 @@ document.getElementById("theme").addEventListener("click", () => {
   const buttons = document.getElementById("heat-metrics");
   const holder = document.getElementById("heat");
   const toggle = document.getElementById("heat-table-toggle");
+  // With every run left out there is nothing to map; the failed checks below say why.
+  if (!D.metrics.length) {
+    holder.replaceChildren(el("p", { class: "secondary" }, "No scored runs."));
+    return;
+  }
   let current = D.metrics.find((m) => m.key === "input_tokens") ? "input_tokens" : D.metrics[0].key;
   let asTable = false;
   function render() {

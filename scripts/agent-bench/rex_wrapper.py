@@ -32,12 +32,13 @@ def main():
     code, error = done.returncode, done.stderr.decode(errors="replace").strip()
     trace = os.environ.get("REX_BENCH_CLI_TRACE")
     if trace:
-        # The command's name: its leading words, up to the first ID, path or value.
+        # The command's name: its leading words, up to the first ID, path or value. Rex's own
+        # hooks run `rex __internal …`, which the bench leaves out of the agent's calls.
         words = []
         for a in args:
             if a.startswith("-"):
                 continue
-            if not re.fullmatch(r"[a-z][a-z-]*", a) or len(words) == 2:
+            if not re.fullmatch(r"(__)?[a-z][a-z-]*", a) or len(words) == 2:
                 break
             words.append(a)
         # `rex wait`, and `rex run` or `rex split` with --wait, exit with the program's status
@@ -57,6 +58,12 @@ def main():
         }
         with open(trace, "a") as f:
             f.write(json.dumps(entry) + "\n")
+    if code < 0:
+        # Killed by a signal, such as SIGPIPE under `| head`: end the same way, so the shell
+        # sees what it would have seen without the wrapper.
+        signal.signal(-code, signal.SIG_DFL)
+        os.kill(os.getpid(), -code)
+        sys.exit(128 - code)
     sys.exit(code)
 
 

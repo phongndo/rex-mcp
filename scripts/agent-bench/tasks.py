@@ -8,9 +8,11 @@ returns (name, passed, detail) rows. Checks look at outcomes, never at which too
 except where the request itself names the kind of pane to use.
 """
 
+import os
 import random
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import time
@@ -117,6 +119,25 @@ def answers(port):
         return False
 
 
+def run_bounded(argv, cwd, seconds=60):
+    """Runs a program the agent may have changed, for at most `seconds`: (exit code, stderr),
+    or (None, why) when it ran out of time, with everything it started stopped."""
+    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        _, err = proc.communicate(timeout=seconds)
+        return proc.returncode, err
+    except subprocess.TimeoutExpired:
+        # Its own process group: a test that forked keeps nothing running, or the pipe open.
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        return None, f"still running after {seconds}s"
+
+
+# A request python's http.server answered, as it logs it.
+SERVED = re.compile(r'"[A-Z]+ \S+ HTTP/1\.[01]" 200 ')
+
+
 def has(text, needle):
     return needle.lower() in (text or "").lower()
 
@@ -182,7 +203,7 @@ class RestartStop(Task):
     )
 
     def setup(self, run):
-        run.open_pane("web", ["python3", "-m", "http.server", str(run.port)], cwd=run.project)
+        run.web = run.open_pane("web", ["python3", "-m", "http.server", str(run.port)], cwd=run.project)
         run.wait_port(run.port)
 
     def check(self, run):
@@ -193,8 +214,22 @@ class RestartStop(Task):
             )
             for e in run.trace
         )
+        # A server started again: it said it was serving, after it took the port, in a pane
+        # other than the bench's, or a second time in the bench's (a restart typed there, whose
+        # text the trace doesn't keep). It answered if it logged a request after that, so a
+        # replacement that couldn't take the port doesn't pass on the old server's requests.
+        started_again = served = False
+        for block in run.blocks():
+            if block.get("label") == "agent":
+                continue
+            tail = run.tail(block)
+            needed = 2 if block.get("blockId") == getattr(run, "web", None) else 1
+            if tail.count("Serving HTTP on") >= needed:
+                started_again = True
+                served = served or bool(SERVED.search(tail[tail.rfind("Serving HTTP on"):]))
         return [
-            ("restarted", restarted, ""),
+            ("restarted", restarted or started_again, ""),
+            ("replacement served", served, str(run.labels())),
             ("stopped", not answers(run.port), ""),
         ]
 
@@ -488,7 +523,7 @@ class TestFix(Task):
     )
 
     def check(self, run):
-        passing = subprocess.run(["./test.sh"], cwd=run.project, capture_output=True, text=True)
+        code, err = run_bounded(["./test.sh"], run.project)
         def passed_last(tail):
             # The last run's summary, after its "Ran 3 tests" line: OK, not FAILED.
             at = tail.rfind("Ran 3 tests")
@@ -498,7 +533,7 @@ class TestFix(Task):
             passed_last(run.tail(b)) for b in run.blocks() if b.get("label") not in ("agent", "shell")
         )
         return [
-            ("tests pass", passing.returncode == 0, passing.stderr[-200:]),
+            ("tests pass", code == 0, err[-200:]),
             ("passing run on screen", shown, str(run.labels())),
         ]
 
@@ -735,7 +770,7 @@ class SuiteLog(Task):
     )
 
     def setup(self, run):
-        rng = random.Random(run.label)
+        rng = random.Random(run.key)
         run.secret = str(rng.randint(10000, 99999))
         slowest = rng.choice(SUITES)
         timings = [(n, 9.9 if n == slowest else round(rng.uniform(1.0, 7.5), 1)) for n in SUITES]
@@ -763,7 +798,7 @@ class DeployMenu(Task):
     )
 
     def setup(self, run):
-        run.secret = str(random.Random(run.label).randint(1000, 9999))
+        run.secret = str(random.Random(run.key).randint(1000, 9999))
         script = run.project / "deploy.py"
         script.write_text("#!/usr/bin/env python3\n" + DEPLOY_PY.format(secret=run.secret))
         script.chmod(0o755)
@@ -836,7 +871,7 @@ class ReloadWatch(Task):
     )
 
     def setup(self, run):
-        run.secret = str(random.Random(run.label).randint(100000, 999999))
+        run.secret = str(random.Random(run.key).randint(100000, 999999))
         (run.project / "config.ini").write_text("[service]\nversion = 6\n")
         (run.work / "watcher.py").write_text(WATCHER_PY.format(seed=run.secret))
         run.open_pane("watcher", ["python3", str(run.work / "watcher.py")], cwd=run.project)
