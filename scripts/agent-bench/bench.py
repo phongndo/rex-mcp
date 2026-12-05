@@ -525,9 +525,21 @@ class Run:
                 shutil.rmtree(self.bench.real_home / ".claude" / "projects" / slug, ignore_errors=True)
         else:
             outcome.update(rollout_metrics(self.codex_home))
+            # Codex retries a request OpenAI turned away (429, or 403 from its edge) for up to
+            # minutes, so the run's time and turns say nothing about the agent: leave it out.
+            # Many in a row mean the account is over its limit for now: stop Codex's runs.
+            refused = [e.get("message") or "" for e in read_jsonl(self.work / "events.jsonl")
+                       if e.get("type") == "error" and re.search(r"\b(429|403)\b", e.get("message") or "")]
+            if refused:
+                outcome["infra"] = f"codex: requests refused ({len(refused)} retries): {refused[-1][:160]}"
+                self.bench.refused += 1
+                if self.bench.refused >= 6:
+                    self.bench.halted.setdefault(self.harness, outcome["infra"])
         # An agent out of quota or logged out spoils every run after it: say so and stop.
         error = outcome.get("api_error") or ""
-        if AGENT_BLOCKED.search(error):
+        if outcome.get("infra"):
+            pass
+        elif AGENT_BLOCKED.search(error):
             outcome["infra"] = f"{self.harness}: {error[:200]}"
             # Only this agent's runs stop: the others go on.
             self.bench.halted.setdefault(self.harness, outcome["infra"])
@@ -1000,6 +1012,8 @@ class Bench:
         self.root.mkdir(parents=True, exist_ok=True)
         self.homes, self.binaries, self.kinds, self.harness, self.modes = {}, {}, {}, {}, {}
         self.halted = {}
+        # Codex runs whose requests OpenAI refused (rate limits).
+        self.refused = 0
         self.host_sessions, self.host_lock = {}, threading.Lock()
         self.real_rex = shutil.which("rex") or ""
         for spec in args.arm:
