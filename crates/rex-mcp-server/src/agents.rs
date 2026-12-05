@@ -27,7 +27,7 @@ const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 const RESUME_WITHHELD: &str = "reading resume commands needs rex:files";
 /// Programs that, when they take over the foreground from an agent, mean the agent quit back to
 /// its shell.
-const SHELLS: &[&str] = &[
+pub(crate) const SHELLS: &[&str] = &[
     "zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "pwsh", "xonsh", "elvish",
 ];
 

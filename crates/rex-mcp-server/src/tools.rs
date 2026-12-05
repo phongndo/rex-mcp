@@ -997,8 +997,8 @@ pub struct RestartArgs {
     /// The terminal to restart: its ID (block:<uuid>), its label, or the end of its ID.
     pub block_id: Id,
     /// A shell command line, run with `sh -c`, such as "npm run dev". Pass this or `command`,
-    /// unless this server started the pane with a command: Rex doesn't keep the command a pane
-    /// was started with, so this server remembers the panes it starts.
+    /// or neither to rerun the pane's own: the command this server started it with, or else the
+    /// running program's command line, read on its machine.
     pub script: Option<String>,
     /// How the new terminal starts. `cwd` defaults to the old program's working directory, or,
     /// once it has exited, the one this server last saw it in. `keepOpen` defaults to true, so
@@ -1018,8 +1018,13 @@ pub struct RestartResult {
     /// The new pane, in the old one's place.
     pub block_id: String,
     /// The command the new pane runs: the one passed, or the one the old pane was started with
-    /// when this server started it.
+    /// when this server started it, or else the one its program is running, read on its machine.
     pub command: Vec<String>,
+    /// Where the command came from when none was passed: `started`, how this server started
+    /// the pane, or `process`, the running program's command line, without the environment
+    /// it was started with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_from: Option<&'static str>,
     /// The pane that was closed.
     pub previous_block_id: String,
     /// The new pane's label.
@@ -1854,7 +1859,7 @@ tools! {
         errors: [RexBlockClosed, RexProgramNotFound], rex_api: true, structured: true,
     }
     TerminalsRestart = "terminals_restart" {
-        "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label and zoom, then closes the old one, stopping its program if it still runs. Rex doesn't keep the command a pane was started with: leave it out only for a pane this server started with one, which reruns that, and pass it otherwise. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
+        "Restart a terminal's program, such as a dev server that crashed or needs a fresh start: opens a new terminal running `command` (argv) or `script` (a shell line) in the old one's place, with its label and zoom, then closes the old one, stopping its program if it still runs. Leave the command out to rerun the pane's own: the one this server started it with, or else the running program's command line, read on its machine (Linux, and only for a program the pane was started on, not a shell); pass it otherwise, as Rex doesn't keep a pane's command. `cwd` defaults to the old program's working directory. When the old program had exited, the result has its exit code and last lines.",
         scope: RexSessionAdmin, mutation: true, destructive: true,
         kind: Composed,
         input: RestartArgs, output: RestartResult,

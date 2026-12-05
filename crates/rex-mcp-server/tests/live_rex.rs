@@ -1056,6 +1056,91 @@ async fn agents_tools_drive_a_program_that_reports_its_status() {
 
 /// A restarted terminal takes the old one's place, label and zoom, keeps its directory while
 /// its program runs, and hands back what an exited program printed.
+/// Without a command, a restart reruns the running program's own command line, read from
+/// /proc, for a pane another server started; and it refuses when that can't be read surely.
+#[tokio::test]
+#[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
+async fn a_pane_started_elsewhere_restarts_with_its_running_command() {
+    let Some(live) = live() else { return };
+    if !std::path::Path::new("/proc/self/cmdline").exists() {
+        eprintln!("skipping: no /proc on this machine");
+        return;
+    }
+    with_session(live, |live, session, scratch| async move {
+        let other = live.at(&session, &scratch);
+        // `sh` would replace itself with a script's last command, which would then be what
+        // runs; the trailing `:` keeps it in place.
+        let script = "echo started in $(pwd); sleep 60; :";
+        for (label, args) in [
+            (
+                "dev",
+                json!({ "command": ["sh", "-c", script], "cwd": "/tmp" }),
+            ),
+            (
+                "quick",
+                json!({ "command": ["sh", "-c", "exit 3"], "keepOpen": true }),
+            ),
+            ("login", json!({})),
+        ] {
+            let mut args = args;
+            args["sessionId"] = json!(session);
+            args["label"] = json!(label);
+            other.dispatch("blocks_splitBeside", args).await.unwrap();
+        }
+        let wait = json!({ "sessionId": session, "blockId": "dev",
+            "match": "started in", "timeoutMs": 10000 });
+        live.full
+            .dispatch("terminals_waitForOutput", wait)
+            .await
+            .unwrap();
+        live.full
+            .dispatch(
+                "terminals_waitForExit",
+                json!({ "sessionId": session, "blockId": "quick", "timeoutMs": 10000 }),
+            )
+            .await
+            .unwrap();
+
+        let restarted = live
+            .full
+            .dispatch(
+                "terminals_restart",
+                json!({ "sessionId": session, "blockId": "dev" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (&restarted["command"], &restarted["commandFrom"]),
+            (&json!(["sh", "-c", script]), &json!("process")),
+            "{restarted}"
+        );
+        let again = json!({ "sessionId": session, "blockId": "dev",
+            "match": "started in /tmp", "timeoutMs": 10000 });
+        let matched = live
+            .full
+            .dispatch("terminals_waitForOutput", again)
+            .await
+            .unwrap();
+        assert_eq!(matched["timedOut"], false, "{matched}");
+
+        for (label, why) in [("quick", "has exited"), ("login", "interactive shell")] {
+            let error = live
+                .full
+                .dispatch(
+                    "terminals_restart",
+                    json!({ "sessionId": session, "blockId": label }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error.message.contains("pass `command`") && error.message.contains(why),
+                "{label}: {error}"
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs a real Rex server; set REX_MCP_LIVE=1"]
 async fn a_restarted_terminal_takes_the_old_ones_place() {
@@ -1065,13 +1150,16 @@ async fn a_restarted_terminal_takes_the_old_ones_place() {
             let live = live.clone();
             Box::pin(async move { live.full.dispatch(name, args).await })
         };
-        let split = call(
-            "blocks_splitBeside",
-            json!({ "sessionId": session, "label": "dev", "placement": "right",
+        // Another server starts it, so this one doesn't know the directory it started in.
+        let split = live
+            .at(&session, &scratch)
+            .dispatch(
+                "blocks_splitBeside",
+                json!({ "sessionId": session, "label": "dev", "placement": "right",
             "cwd": "/tmp", "command": ["sh", "-c", "echo first run; exit 4"], "keepOpen": true }),
-        )
-        .await
-        .unwrap();
+            )
+            .await
+            .unwrap();
         let first = split["block_ids"][0].as_str().unwrap().to_owned();
         call(
             "terminals_waitForExit",

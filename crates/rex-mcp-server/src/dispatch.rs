@@ -1466,6 +1466,64 @@ impl RexDispatcher {
     /// again, so the new pane opens beside the old one, which is then closed, leaving the new
     /// one its space; it takes the old one's label and zoom. A detached terminal is replaced by
     /// a detached one.
+    /// The command line of the program `block_id` was started on, read from `/proc` on the
+    /// pane's machine, or else why it can't be. Restarting stops that program, so this reads
+    /// only what is surely its whole command: a running program that isn't an interactive shell,
+    /// whose command line is complete and starts with the `argv0` Rex reports for it.
+    async fn running_command(
+        &self,
+        client: &rex_client::RexHostClient,
+        session_id: &str,
+        block_id: &str,
+        process: &Value,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<String>, &'static str> {
+        const LIMIT: usize = 64 * 1024;
+        let child = process
+            .get("child")
+            .filter(|p| p.is_object())
+            .ok_or("its program has exited, so its command line is gone")?;
+        if !self.principal.policy.has_scope(rex_policy::Scope::RexFiles) {
+            return Err("reading a program's command line needs rex:files");
+        }
+        let (Some(pid), Some(argv0)) = (child["pid"].as_u64(), child["argv0"].as_str()) else {
+            return Err("Rex doesn't say which process its program is");
+        };
+        let bytes = client
+            .read_file(
+                session_id,
+                block_id,
+                &format!("/proc/{pid}/cmdline"),
+                None,
+                Some(LIMIT),
+                None,
+                timeout,
+            )
+            .await
+            .map_err(|_| "its program's command line can't be read there (Linux only)")?
+            .bytes;
+        let argv: Option<Vec<String>> = String::from_utf8(bytes)
+            .ok()
+            .filter(|line| line.len() < LIMIT)
+            .and_then(|line| line.strip_suffix('\0').map(str::to_owned))
+            .map(|line| line.split('\0').map(str::to_owned).collect());
+        let Some(argv) = argv.filter(|argv| argv.first().is_some_and(|a| a == argv0)) else {
+            return Err("its program's command line can't be read whole");
+        };
+        let name = child["name"].as_str().unwrap_or_default();
+        let shell = argv0
+            .trim_start_matches('-')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        if (agents::SHELLS.contains(&name) || agents::SHELLS.contains(&shell))
+            && !argv.iter().any(|a| a == "-c")
+        {
+            return Err("it runs an interactive shell, which would lose what was typed into it");
+        }
+        Ok(argv)
+    }
+
     async fn restart_terminal(
         &self,
         host: &str,
@@ -1485,20 +1543,20 @@ impl RexDispatcher {
         let old = args.block_id.to_string();
         let grant = self.principal.id.as_str();
         let mut terminal = args.terminal;
+        // Without a command: how this server started the pane, or else, once the pane is
+        // looked up, its running program's command line.
+        let mut command_from = None;
         match (&args.script, &terminal.command) {
             (Some(script), None) => {
                 terminal.command = Some(vec!["sh".into(), "-c".into(), script.clone()]);
             }
             (None, Some(_)) => {}
             (None, None) => match self.launched.get(grant, host, &old) {
-                Some(started) => terminal = terminal.or(started),
-                None => {
-                    return Err(ToolError::invalid_input(format!(
-                        "rex_terminals_restart: pass `command` or `script`: Rex doesn't keep the \
-                         command a pane was started with, and {old} wasn't started by this \
-                         server"
-                    )));
+                Some(started) => {
+                    terminal = terminal.or(started);
+                    command_from = Some("started");
                 }
+                None => command_from = Some("process"),
             },
             (Some(_), Some(_)) => {
                 return Err(ToolError::invalid_input(
@@ -1534,6 +1592,20 @@ impl RexDispatcher {
         let running = ["foreground", "child"]
             .iter()
             .find_map(|key| process.get(*key).filter(|p| p.is_object()));
+        if command_from == Some("process") {
+            match self
+                .running_command(client, &session_id, &old, &process, timeout)
+                .await
+            {
+                Ok(argv) => terminal.command = Some(argv),
+                Err(why) => {
+                    return Err(ToolError::invalid_input(format!(
+                        "rex_terminals_restart: pass `command` or `script`: {old} wasn't started \
+                         by this server, and {why}"
+                    )));
+                }
+            }
+        }
         if terminal.cwd.is_none() {
             // An exited program's working directory is gone from Rex: use the one this server
             // last saw it in, or start it as this server first did.
@@ -1659,6 +1731,7 @@ impl RexDispatcher {
         Ok(t::RestartResult {
             block_id: new,
             command: terminal.command.unwrap_or_default(),
+            command_from,
             previous_block_id: old,
             label,
             previous_exit_code,
