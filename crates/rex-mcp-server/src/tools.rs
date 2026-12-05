@@ -1390,9 +1390,27 @@ pub struct FetchArgs {
     pub options: CallOptions,
 }
 
+/// What a fetch got: a response, or a connection nothing accepted.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FetchOutcome {
+    Response(FetchResult),
+    /// Nothing is listening on the port: no server runs there, such as one just stopped.
+    Refused(Refused),
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Refused {
+    pub refused: Bool<true>,
+    /// Such as "nothing is listening on 127.0.0.1:3000".
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchResult {
+    pub refused: Bool<false>,
     pub status: u16,
     pub status_text: Option<String>,
     /// Response headers; repeated headers are joined with ", ".
@@ -2209,10 +2227,10 @@ tools! {
     }
     // --- Tunnels ---
     TunnelsFetch = "tunnels_fetch" {
-        "Send one HTTP/1.1 request to a port on the Rex host's machine through a temporary Rex tunnel, e.g. to check a dev server started in a terminal (`port` 3000, `path` \"/health\"). targetHost defaults to 127.0.0.1 on that machine. Redirects are not followed. Returns status, headers, and the body (utf8, or base64 when binary) up to maxBytes.",
+        "Send one HTTP/1.1 request to a port on the Rex host's machine through a temporary Rex tunnel, e.g. to check a dev server started in a terminal (`port` 3000, `path` \"/health\"). targetHost defaults to 127.0.0.1 on that machine. Redirects are not followed. Returns { refused: false, status, headers, body } (utf8, or base64 when binary) up to maxBytes, or { refused: true, message } when nothing is listening on the port, as after stopping a server: check `refused` before reading `status`.",
         scope: RexWrite, mutation: true, destructive: false,
         kind: Composed,
-        input: FetchArgs, output: FetchResult,
+        input: FetchArgs, output: FetchOutcome,
         errors: [RexTunnelFailed, RexDataRejected, RexDataStreamFailed], rex_api: true, structured: false,
     }
     TunnelsForward = "tunnels_forward" {

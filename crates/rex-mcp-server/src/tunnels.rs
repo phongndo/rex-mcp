@@ -23,7 +23,8 @@ use uuid::Uuid;
 use crate::error::{ErrorCode, ToolError};
 use crate::schema::Bool;
 use crate::tools::{
-    BodyEncoding, FetchArgs, FetchResult, ForwardArgs, ForwardClosed, ForwardList, ForwardSummary,
+    BodyEncoding, FetchArgs, FetchOutcome, FetchResult, ForwardArgs, ForwardClosed, ForwardList,
+    ForwardSummary, Refused,
 };
 
 const DEFAULT_FETCH_BYTES: u64 = 1 << 20;
@@ -91,7 +92,7 @@ fn host_port(host: &str, port: u16) -> String {
 pub(crate) async fn fetch(
     client: Arc<RexHostClient>,
     args: &FetchArgs,
-) -> Result<FetchResult, ToolError> {
+) -> Result<FetchOutcome, ToolError> {
     let session = args.session_id.as_str();
     let host = target_host(args.target_host.as_deref())?;
     let port = nonzero_port(args.port)?;
@@ -179,15 +180,18 @@ pub(crate) async fn fetch(
                     None => false,
                 };
                 let target = host_port(host, port);
-                return Err(if refused {
-                    tunnel_failed(format!(
-                        "nothing is listening on {target}: the connection was refused, so no \
-                         server is running there"
-                    ))
-                    .with("refused", true)
+                // A refused connection answers "is a server there?": no. It's a result, so a
+                // check that a stopped server is gone doesn't fail.
+                return if refused {
+                    Ok(FetchOutcome::Refused(Refused {
+                        refused: Bool,
+                        message: format!("nothing is listening on {target}"),
+                    }))
                 } else {
-                    tunnel_failed(format!("no HTTP response from {target}: {e}"))
-                });
+                    Err(tunnel_failed(format!(
+                        "no HTTP response from {target}: {e}"
+                    )))
+                };
             }
         };
         let status = response.status();
@@ -225,7 +229,8 @@ pub(crate) async fn fetch(
             Ok(text) => (BodyEncoding::Utf8, text),
             Err(e) => (BodyEncoding::Base64, STANDARD.encode(e.into_bytes())),
         };
-        Ok::<_, ToolError>(FetchResult {
+        Ok::<_, ToolError>(FetchOutcome::Response(FetchResult {
+            refused: Bool,
             status: status.as_u16(),
             status_text: status.canonical_reason().map(str::to_owned),
             headers,
@@ -233,7 +238,7 @@ pub(crate) async fn fetch(
             body,
             bytes_read: size,
             truncated,
-        })
+        }))
     };
     let result = tokio::time::timeout(timeout, exchange)
         .await

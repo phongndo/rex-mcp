@@ -358,6 +358,21 @@ async fn tunnels_reach_a_dev_server_in_the_session() {
             .await
             .unwrap();
         assert_eq!(missing["status"], 404);
+        assert_eq!(missing["refused"], false, "{missing}");
+        // A port nothing listens on is an answer, not a failure: as after stopping a server.
+        let idle = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = idle.local_addr().unwrap().port();
+        drop(idle);
+        let refused = live
+            .full
+            .dispatch(
+                "tunnels_fetch",
+                json!({ "sessionId": session, "port": free }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused["refused"], true, "{refused}");
+        assert!(refused.get("status").is_none(), "{refused}");
 
         let forward = live
             .full
