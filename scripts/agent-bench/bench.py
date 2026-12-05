@@ -27,6 +27,7 @@ and Claude Code or agy logged in for their arms; every run costs tokens.
 import argparse
 import collections
 import concurrent.futures
+import datetime
 import json
 import os
 import random
@@ -530,8 +531,11 @@ class Run:
             # Many in a row mean the account is over its limit for now: stop Codex's runs.
             refused = [e.get("message") or "" for e in read_jsonl(self.work / "events.jsonl")
                        if e.get("type") == "error" and re.search(r"\b(429|403)\b", e.get("message") or "")]
+            held = outcome.get("first_response_seconds") or 0
+            if held > 120 and not refused:
+                refused = [f"first response took {held:.0f}s"]
             if refused:
-                outcome["infra"] = f"codex: requests refused ({len(refused)} retries): {refused[-1][:160]}"
+                outcome["infra"] = f"codex: requests refused or held ({len(refused)}): {refused[-1][:160]}"
                 self.bench.refused += 1
                 if self.bench.refused >= 6:
                     self.bench.halted.setdefault(self.harness, outcome["infra"])
@@ -667,12 +671,20 @@ def rollout_metrics(codex_home):
     total, peak, requests = {}, 0, 0
     calls, rex_calls, client_errors, cli = 0, 0, [], []
     inputs, context = {}, {}
+    # How long the first model response took: OpenAI can hold an account's requests for
+    # minutes without an error.
+    started, first_response = None, None
     for path in paths:
         for row in read_jsonl(path):
             payload = row.get("payload") or {}
             if row.get("type") == "turn_context" and not context:
                 context = payload
             kind = payload.get("type")
+            stamp = row.get("timestamp")
+            if kind == "task_started" and stamp and not started:
+                started = stamp
+            if kind == "token_count" and payload.get("info") and stamp and not first_response:
+                first_response = stamp
             if kind == "token_count" and payload.get("info"):
                 info = payload["info"]
                 total = info.get("total_token_usage") or total
@@ -709,7 +721,16 @@ def rollout_metrics(codex_home):
         "rex_cli": cli[:5],
         "model": context.get("model"),
         "effort": context.get("effort"),
+        "first_response_seconds": seconds_between(started, first_response),
     }
+
+
+def seconds_between(start, end):
+    """Seconds between two ISO timestamps, or None when either is missing."""
+    if not start or not end:
+        return None
+    parse = lambda t: datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
+    return round((parse(end) - parse(start)).total_seconds(), 1)
 
 
 def codex_tier(tier):
