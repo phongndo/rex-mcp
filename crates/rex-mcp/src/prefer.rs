@@ -530,6 +530,8 @@ metadata:
 
 Use the rex MCP server for Rex work. Start with `rex_search({})`: it lists the tools your grant allows and `here`, the session and pane you're in. `rex_describe` gives a tool's schema. Call the tools directly when they're exposed, or through `rex_execute` in Code Mode.
 
+When you call tools from a script, as in Code Mode or Codex's `exec`, put the steps whose inputs you already know in one script and print only what you need: for example, open a tab with its command, wait for it to exit, read its output and close it in one go, rather than one call per turn. A server you just started isn't listening yet: wait for its ready line with `rex_terminals_waitForOutput` before you fetch from it.
+
 The tools use Rex's words, as `rex_<namespace>_<operation>`, where the namespace is what the tool acts on:
 
 - A **session** is a workspace, a **window** is a tab, a **block** is a pane, a **terminal** is a block that runs a shell or a program, and a **layer** is a floating pane. The name any of them shows is its **label**, so renaming is `setLabel`.
