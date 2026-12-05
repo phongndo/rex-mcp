@@ -8,7 +8,7 @@ rex-mcp is a single Rust binary. It has no runtime dependencies and runs on macO
 
 - **Terminal control.** Create sessions, windows and panes, type into terminals, read their output and inspect running programs.
 - **Reliable waits.** Wait for a pattern, for quiet, or for a program to exit, without polling. Marks keep waits from matching old scrollback or the command you just typed.
-- **Code Mode.** By default, agents write a short TypeScript script that runs several Rex operations in one call, inside a sandbox with memory, time and instruction limits.
+- **Code Mode.** By default, agents run one Rex operation, or several independent ones, with `rex_call`, and write a short TypeScript script that runs several dependent operations in one call, inside a sandbox with memory, time and instruction limits.
 - **Local and remote.** Use it over stdio from a local agent, or over HTTPS from a remote one with OAuth 2.1 or scoped tokens. One command exposes it over Tailscale.
 - **Permissions.** Each client gets a preset that limits what it can do and which sessions it can touch. A remote agent can ask you to approve a single call instead of needing a broader grant.
 - **Files, tunnels and events.** Read and upload files, send HTTP requests to a dev server on the Rex machine, forward ports, and receive events by signed webhook.
@@ -85,7 +85,7 @@ Setup keeps your comments and other settings, and running it again brings out-of
 Any MCP client can also run the server over stdio directly:
 
 ```sh
-rex-mcp stdio                # Code Mode: rex_search, rex_describe, rex_execute
+rex-mcp stdio                # Code Mode: rex_search, rex_describe, rex_call, rex_execute
 rex-mcp stdio --mode tools   # every operation as its own tool
 ```
 

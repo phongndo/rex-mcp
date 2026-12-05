@@ -196,10 +196,35 @@ async fn scripted(config: RexConfig, preset: Preset, tool: &str, args: Value) ->
     }
 }
 
+/// Calls the same tool through Code Mode's `rex_call`, which runs one operation without a script.
+async fn called(config: RexConfig, preset: Preset, tool: &str, args: Value) -> Outcome {
+    let client = connect(ExposureMode::CodeMode, config, preset).await;
+    let result = call(&client, "rex_call", json!({ "name": tool, "args": args })).await;
+    client.cancel().await.unwrap();
+    outcome(&result)
+}
+
+/// A call's result as an Outcome: the tagged error, or the value its text holds.
+fn outcome(result: &CallToolResult) -> Outcome {
+    let text = result.content[0].as_text().unwrap().text.clone();
+    if result.is_error == Some(true) {
+        let error = result.meta.as_ref().unwrap().0[META_ERROR].clone();
+        assert_eq!(
+            error["message"], text,
+            "the text is the tagged error's message"
+        );
+        Outcome::Err(error)
+    } else {
+        Outcome::Ok(serde_json::from_str(&text).unwrap())
+    }
+}
+
 async fn both(script: Script, preset: Preset, tool: &str, args: Value) -> Outcome {
     let direct = direct(fake_rex(script).await, preset, tool, args.clone()).await;
-    let scripted = scripted(fake_rex(script).await, preset, tool, args).await;
+    let scripted = scripted(fake_rex(script).await, preset, tool, args.clone()).await;
     assert_eq!(direct, scripted, "Tools mode and Code Mode disagree");
+    let called = called(fake_rex(script).await, preset, tool, args).await;
+    assert_eq!(direct, called, "Tools mode and rex_call disagree");
     direct
 }
 
@@ -424,8 +449,8 @@ async fn tools_list_and_rex_describe_expose_the_same_schemas_and_errors() {
             .iter()
             .map(|t| t.name.as_ref())
             .collect::<Vec<_>>(),
-        ["rex_search", "rex_describe", "rex_execute"],
-        "Code Mode stays the three meta tools"
+        ["rex_search", "rex_describe", "rex_call", "rex_execute"],
+        "Code Mode stays the four meta tools"
     );
 
     let names: Vec<String> = listed
@@ -575,4 +600,102 @@ async fn search_and_describe_reject_arguments_they_do_not_take() {
     )
     .await;
     assert_ne!(described.is_error, Some(true), "{}", text(&described));
+}
+
+#[tokio::test]
+async fn rex_call_runs_independent_calls_and_reports_each_one() {
+    let client = connect(
+        ExposureMode::CodeMode,
+        fake_rex(Script::KeepsRunning).await,
+        Preset::ReadOnly,
+    )
+    .await;
+    let result = call(
+        &client,
+        "rex_call",
+        json!({ "calls": [
+            { "name": "rex_terminals_waitForExit", "args": wait_args(50) },
+            { "name": "terminals_writeLine", "args": { "sessionId": SESSION, "blockId": BLOCK, "text": "ls" } },
+        ] }),
+    )
+    .await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let Outcome::Ok(out) = outcome(&result) else {
+        panic!("a list of calls succeeds as a whole");
+    };
+    let results = out["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "rex_terminals_waitForExit");
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["value"]["timedOut"], true);
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(
+        results[1]["error"]["code"], "PolicyDenied",
+        "each call is checked against the grant"
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn rex_call_says_how_to_call_it() {
+    let client = connect(
+        ExposureMode::CodeMode,
+        fake_rex(Script::KeepsRunning).await,
+        Preset::Full,
+    )
+    .await;
+    let refused = |args: Value| {
+        let client = &client;
+        async move {
+            let result = call(client, "rex_call", args).await;
+            match outcome(&result) {
+                Outcome::Err(error) => error,
+                Outcome::Ok(value) => panic!("expected a failure, got {value}"),
+            }
+        }
+    };
+    for args in [
+        json!({}),
+        json!({ "calls": [] }),
+        json!({ "name": "rex_sessions_list", "calls": [{ "name": "rex_sessions_list" }] }),
+    ] {
+        let error = refused(args.clone()).await;
+        assert_eq!(error["code"], "RexInvalidInput", "{args}");
+        assert!(
+            error["message"].as_str().unwrap().contains("rex_call"),
+            "{error}"
+        );
+    }
+    let error = refused(json!({ "name": "rex_execute", "args": { "code": "return 1" } })).await;
+    assert_eq!(error["code"], "RexInvalidInput");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("call it directly"),
+        "{error}"
+    );
+    let error = refused(json!({ "name": "rex_terminal_run", "args": {} })).await;
+    assert_eq!(error["code"], "RexInvalidInput");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("rex_terminals_run"),
+        "an unknown name suggests the nearest: {error}"
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn tools_mode_has_no_rex_call() {
+    let client = connect(
+        ExposureMode::Tools,
+        fake_rex(Script::KeepsRunning).await,
+        Preset::Full,
+    )
+    .await;
+    let listed = client.list_all_tools().await.unwrap();
+    assert!(!listed.iter().any(|t| t.name == "rex_call"));
+    client.cancel().await.unwrap();
 }

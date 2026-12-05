@@ -4,7 +4,7 @@ rex-mcp exposes Rex operations in two modes.
 
 | Mode | Tools the client sees | Use for |
 |---|---|---|
-| `codemode` (default) | `rex_search`, `rex_describe`, `rex_execute` | Most clients |
+| `codemode` (default) | `rex_search`, `rex_describe`, `rex_call`, `rex_execute` | Most clients |
 | `tools` | One tool per operation, such as `rex_sessions_list` | Clients that already run their own Code Mode |
 
 Each client sees only the operations its preset allows. `rex_search` and `rex_describe` list them with their schemas and required scopes.
@@ -24,6 +24,7 @@ A failure has a stable code, a readable message and, for some codes, details:
 
 | Where | What you get |
 |---|---|
+| `rex_call` | The operation's own result, or a failure shaped as in `tools` mode. With `calls`, each call's `{ name, ok, value }` or `{ name, ok: false, error }`, where `error` is the tagged object. |
 | Code Mode | A thrown `RexToolError`. Switch on `e.code` (also available as `e._tag`). `e.message` is `"<code>: <text>"`. Details are own properties, such as `e.exitCode` or `e.approvalId`. |
 | `tools` mode | A result with `isError: true` whose text is `"<code>: <text>"`, and the same tagged object in `_meta["rex-mcp/error"]`. |
 
@@ -82,6 +83,8 @@ Operations also answer to the names agents tend to guess: `panes_*` and `tabs_*`
 - **Limited grants:** a grant limited to some sessions matches only the sessions it may use. A label of any other session reads as not found. In a session it may not use, it can't look up block or window names at all. With full IDs, the call can still ask for approval, so an approval always names a fixed target.
 
 ## Code Mode
+
+`rex_call` runs one operation without a script: `rex_call({ name: "rex_terminals_run", args: { script: "ls", timeoutMs: 10000 } })` returns the operation's result, or fails with its error, as a `tools`-mode call would. `rex_call({ calls: [{ name, args }, ...] })` runs up to 16 independent operations at once and returns `{ results }`, one `{ name, ok, value | error }` per call in order. Each call is checked against the grant and can ask for approval like any other.
 
 `rex_execute` runs a JavaScript or TypeScript function body. Use `await` at the top level and `return` the result. Inside the script:
 

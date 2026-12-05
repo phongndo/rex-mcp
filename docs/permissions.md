@@ -1,6 +1,6 @@
 # Permissions
 
-Every client of rex-mcp has a grant: a set of scopes, the Rex hosts it may use, and the sessions it may touch. rex-mcp checks the grant before each Rex call. This applies to direct tool calls, to every call a `rex_execute` script makes, and to the events webhooks deliver.
+Every client of rex-mcp has a grant: a set of scopes, the Rex hosts it may use, and the sessions it may touch. rex-mcp checks the grant before each Rex call. This applies to direct tool calls, to each call `rex_call` runs, to every call a `rex_execute` script makes, and to the events webhooks deliver.
 
 ## Scopes
 

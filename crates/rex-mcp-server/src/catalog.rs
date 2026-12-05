@@ -32,7 +32,7 @@ pub const REX_INSTRUCTIONS: &str = concat!(
     common_instructions!(),
     r#"
 
-Code Mode: rex_search, rex_describe and rex_execute are the only tools. Call every other operation inside a rex_execute script, as `await tools.rex_terminals_run({ script: "cargo test", timeoutMs: 600000 })`; one script can make several calls and return just what you need. `here` is your location and `sleep(ms)` pauses. A failed call throws a RexToolError with `e.code`. rex_describe gives a tool's schema."#
+Code Mode: rex_search, rex_describe, rex_call and rex_execute are the only tools. Run one operation with rex_call, as `rex_call({ name: "rex_terminals_run", args: { script: "cargo test", timeoutMs: 600000 } })`, or several independent ones at once with `rex_call({ calls: [{ name, args }, ...] })`. When a step needs another's result or a wait in between, write a rex_execute script, where each operation is a function, as `await tools.rex_terminals_run({ ... })`; one script can make several calls and return just what you need. In a script, `here` is your location, `sleep(ms)` pauses, and a failed call throws a RexToolError with `e.code`. rex_describe gives a tool's schema."#
 );
 
 /// The instructions in tools mode, where every operation is its own tool.

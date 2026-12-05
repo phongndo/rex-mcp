@@ -528,7 +528,7 @@ metadata:
 ---
 <!-- Installed by "rex-mcp setup --prefer-mcp". Remove it with "rex-mcp setup --prefer-mcp=false". -->
 
-Use the rex MCP server for Rex work. Start with `rex_search({})`: it lists the tools your grant allows and `here`, the session and pane you're in. `rex_describe` gives a tool's schema. Call the tools directly when they're exposed, or through `rex_execute` in Code Mode.
+Use the rex MCP server for Rex work. Start with `rex_search({})`: it lists the tools your grant allows and `here`, the session and pane you're in. `rex_describe` gives a tool's schema. Call the tools directly when they're exposed. In Code Mode, run one step, or several that don't depend on each other, with `rex_call`, and a script of dependent steps with `rex_execute`.
 
 When you call tools from a script, as in Code Mode or Codex's `exec`, put the steps whose inputs you already know in one script and print only what you need: for example, open a tab with its command, wait for it to exit, read its output and close it in one go, rather than one call per turn. A server you just started isn't listening yet: wait for its ready line with `rex_terminals_waitForOutput` before you fetch from it.
 

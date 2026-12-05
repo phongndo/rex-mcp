@@ -19,7 +19,9 @@ use crate::catalog::{OperationSpec, build_catalog};
 use crate::dispatch::RexDispatcher;
 use crate::error::{ErrorCode, ToolError, error_schema};
 use crate::schema;
-use crate::tools::{DescribeArgs, EXECUTE_ERRORS, ExecuteArgs, ExecuteResult, SearchArgs};
+use crate::tools::{
+    CallArgs, DescribeArgs, EXECUTE_ERRORS, ExecuteArgs, ExecuteResult, MAX_CALLS, SearchArgs,
+};
 use crate::webhooks::WebhookBroker;
 
 /// `_meta` key on a tool listing: the codes the tool can fail with.
@@ -122,6 +124,7 @@ impl RexMcpHandler {
         match self.mode {
             ExposureMode::CodeMode => {
                 tools.push(rex_describe_tool());
+                tools.push(rex_call_tool(&self.catalog, principal));
                 tools.push(rex_execute_tool(&self.catalog, principal));
             }
             ExposureMode::Tools => {
@@ -303,6 +306,10 @@ impl RexMcpHandler {
                     tool_calls: out.tool_calls,
                 })
                 .map_err(|e| ToolError::internal(e.to_string()))
+            }
+            "rex_call" if self.mode == ExposureMode::CodeMode => {
+                let args: CallArgs = serde_json::from_value(args).map_err(invalid)?;
+                run_calls(args, dispatcher).await
             }
             other if self.mode == ExposureMode::Tools => dispatcher.dispatch(other, args).await,
             _ => Err(ToolError::invalid_input(
@@ -507,6 +514,95 @@ fn rex_describe_tool() -> Tool {
     tool
 }
 
+/// The meta tools, which `rex_call` doesn't run: they are called directly.
+const META_TOOLS: [&str; 4] = ["rex_search", "rex_describe", "rex_call", "rex_execute"];
+
+/// `rex_call`: one operation, whose result or error is the call's own, or several independent
+/// ones at once, each with its own result. Every one goes through `dispatch`, as a Tools-mode
+/// call does, so grants, approvals and the trace treat them alike.
+async fn run_calls(args: CallArgs, dispatcher: &RexDispatcher) -> Result<Value, ToolError> {
+    let usage = "pass `name` and `args` for one call, such as { name: \"rex_terminals_run\", \
+                 args: { script: \"ls\", timeoutMs: 10000 } }, or `calls`, a list of { name, args }, \
+                 for several independent calls at once";
+    let meta = |name: &str| {
+        let bare = name.trim();
+        META_TOOLS.contains(&bare).then(|| {
+            ToolError::invalid_input(format!(
+                "rex_call: {bare} is a tool of its own: call it directly"
+            ))
+        })
+    };
+    match (args.name, args.calls) {
+        (Some(name), None) => {
+            if let Some(error) = meta(&name) {
+                return Err(error);
+            }
+            dispatcher
+                .dispatch(&name, Value::Object(args.args.unwrap_or_default()))
+                .await
+        }
+        (None, Some(calls)) if args.args.is_none() => {
+            if calls.is_empty() || calls.len() > MAX_CALLS {
+                return Err(ToolError::invalid_input(format!(
+                    "rex_call: `calls` takes 1 to {MAX_CALLS} calls, not {}; for more, or for \
+                     calls that depend on each other, use rex_execute",
+                    calls.len()
+                )));
+            }
+            let runs = calls.iter().map(|call| async move {
+                match meta(&call.name) {
+                    Some(error) => Err(error),
+                    None => {
+                        dispatcher
+                            .dispatch(&call.name, Value::Object(call.args.clone()))
+                            .await
+                    }
+                }
+            });
+            let done = futures_util::future::join_all(runs).await;
+            let results: Vec<Value> = calls
+                .iter()
+                .zip(done)
+                .map(|(call, result)| match result {
+                    Ok(value) => json!({ "name": call.name, "ok": true, "value": value }),
+                    Err(error) => {
+                        json!({ "name": call.name, "ok": false, "error": error.to_json() })
+                    }
+                })
+                .collect();
+            Ok(json!({ "results": results }))
+        }
+        _ => Err(ToolError::invalid_input(format!("rex_call: {usage}"))),
+    }
+}
+
+/// What a tool that can run any permitted operation may do: the sum of their effects.
+fn permitted_annotations(catalog: &[OperationSpec], principal: &Principal) -> ToolAnnotations {
+    let mut permitted = catalog
+        .iter()
+        .filter(|op| principal.policy.has_scope(op.scope));
+    ToolAnnotations::new()
+        .read_only(permitted.clone().all(OperationSpec::read_only))
+        .destructive(permitted.clone().any(|op| op.destructive))
+        .open_world(permitted.any(OperationSpec::open_world))
+}
+
+fn rex_call_tool(catalog: &[OperationSpec], principal: &Principal) -> Tool {
+    let mut tool = Tool::new(
+        "rex_call",
+        "Run one rex_* tool without a script: rex_call({ name: \"rex_terminals_run\", args: { script: \"ls\", timeoutMs: 10000 } }) returns that tool's result, or fails with its error code. For several independent calls at once, pass { calls: [{ name, args }, ...] } (up to 16): you get { results: [{ name, ok, value | error }] } in the same order. When a step needs another's result, or a wait in between, use rex_execute.",
+        json_object(schema::input_schema::<CallArgs>()),
+    );
+    let mut meta = tool_meta(ErrorCode::ALL, None);
+    meta.0.insert(
+        "rex-mcp/toolErrorSchema".into(),
+        error_schema(ErrorCode::ALL),
+    );
+    tool.meta = Some(meta);
+    tool.annotations = Some(permitted_annotations(catalog, principal));
+    tool
+}
+
 fn rex_execute_tool(catalog: &[OperationSpec], principal: &Principal) -> Tool {
     let mut tool = Tool::new(
         "rex_execute",
@@ -521,15 +617,7 @@ fn rex_execute_tool(catalog: &[OperationSpec], principal: &Principal) -> Tool {
         error_schema(ErrorCode::ALL),
     );
     tool.meta = Some(meta);
-    let mut permitted = catalog
-        .iter()
-        .filter(|op| principal.policy.has_scope(op.scope));
-    tool.annotations = Some(
-        ToolAnnotations::new()
-            .read_only(permitted.clone().all(OperationSpec::read_only))
-            .destructive(permitted.clone().any(|op| op.destructive))
-            .open_world(permitted.any(OperationSpec::open_world)),
-    );
+    tool.annotations = Some(permitted_annotations(catalog, principal));
     tool
 }
 

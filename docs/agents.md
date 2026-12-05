@@ -39,7 +39,7 @@ Configs get the absolute path of the `rex-mcp` on your `PATH`, because apps open
 
 Setup honours `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `PI_CODING_AGENT_DIR` and `XDG_CONFIG_HOME`. On Linux, Claude Desktop reads `~/.config/Claude/claude_desktop_config.json`.
 
-In **tools** mode the agent sees every Rex operation as its own tool and wraps them in its own Code Mode. In **codemode** mode it gets `rex_search`, `rex_describe` and `rex_execute`. See [Tools](tools.md).
+In **tools** mode the agent sees every Rex operation as its own tool and wraps them in its own Code Mode. In **codemode** mode it gets `rex_search`, `rex_describe`, `rex_call` and `rex_execute`. See [Tools](tools.md).
 
 Where an agent has a tool-call timeout setting, setup raises it to at least 10 minutes so long waits finish. Zed caps it at 10 minutes. Claude Desktop, Cursor and Amp have no such setting, so their own limits apply.
 
